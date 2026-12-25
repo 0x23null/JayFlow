@@ -348,7 +348,9 @@ pub fn run_with_gui_consent(
         // (public #2555). Nothing read here is acted on before the yes.
         gate.check(&recipients, &mut output, &mut || c.keep_alive(KEEP_ALIVE_READ))?;
     }
-    let sent = c.capture_once()?;
+    output("stage: capturing first screen frame".into());
+    let sent = c.capture_once().map_err(|e|format!("Screen capture failed: {e}"))?;
+    if sent {output("stage: first screen frame captured".into());}
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
     }
@@ -357,7 +359,8 @@ pub fn run_with_gui_consent(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
+    c.send_text(text).map_err(|e|format!("Could not send request to brain: {e}"))?;
+    output("stage: request sent to AI".into());
     let start = Instant::now();
     let outcome = wait_for_task_stream(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut output);
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -453,6 +456,7 @@ fn wait_for_task_stream<T: Transport>(
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     let mut count = 0usize;
+    let mut last_error: Option<String> = None;
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -476,13 +480,17 @@ fn wait_for_task_stream<T: Transport>(
             Some(BrainEvent::Say(say)) => output(format!("reply: {}", say.text)),
             Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
                 "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
+                "stopped" => return Err(last_error.unwrap_or_else(|| "task stopped".into())),
                 _ => {}
             },
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
-            Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => return Err(e.message),
+            Some(BrainEvent::Error(e)) => {
+                output(format!("brain error [{}]: {}",e.code,e.message));
+                if REFUSED_REQUEST.contains(&e.code.as_str()){return Err(e.message)}
+                last_error=Some(format!("AI error [{}]: {}",e.code,e.message));
+            }
             _ => {}
         }
         // A read can cross both the refresh interval and the task timeout.
@@ -492,11 +500,11 @@ fn wait_for_task_stream<T: Transport>(
         }
         let interval = if c.cfg.mode == Mode::Drive {Duration::from_millis(350)}else{Duration::from_secs(1)};
         if now.saturating_sub(last_frame) >= interval || (c.cfg.mode==Mode::Drive && fresh_action) {
-            c.capture_once()?;
+            c.capture_once().map_err(|e|format!("Screen refresh failed: {e}"))?;
             last_frame = elapsed();
         }
     }
-    Err(TASK_TIMEOUT.into())
+    Err(last_error.unwrap_or_else(|| TASK_TIMEOUT.into()))
 }
 
 #[cfg(test)]
@@ -1129,6 +1137,22 @@ mod tests {
         assert_eq!(messages, vec!["progress: Planning"]);
     }
 
+    #[test]
+    fn jayflow_reports_real_brain_error_when_task_stops() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let (transport, mut brain) = mem_pair();
+        let mut client = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &json!({"session":"s_1","brain":"test"}))).unwrap();
+        client.start(Duration::from_secs(1)).unwrap();
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 0.1, 2, &json!({"code":"provider_error","message":"quota exhausted"}))).unwrap();
+        brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 0.2, 3, &json!({"task_id":1,"state":"stopped","title":"test"}))).unwrap();
+        let mut messages=Vec::new();
+        let result=wait_for_task_stream(&mut client,Duration::from_secs(5),||Duration::ZERO,&mut |s|messages.push(s));
+        assert_eq!(result,Err("AI error [provider_error]: quota exhausted".into()));
+        assert!(messages.iter().any(|s|s.contains("quota exhausted")));
+    }
     #[test]
     fn refresh_only_while_the_task_is_pending() {
         use crate::protocol::{encode, ev};

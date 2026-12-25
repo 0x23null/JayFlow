@@ -1,4 +1,4 @@
-JAYFLOW AIO 0.2 — WINDOWS x64 (BETA)
+JAYFLOW AIO 0.2.1 — WINDOWS x64 (BETA)
 ====================================
 Chỉ cần một EXE. Không cần giải nén ZIP, không cần cài Freefall hay Python.
 Lần mở đầu app tự chuẩn bị runtime trong thư mục riêng của người dùng.
@@ -20,3 +20,5 @@ Lần mở đầu app tự chuẩn bị runtime trong thư mục riêng của ng
    Dùng Notepad với nội dung giả; không mở dữ liệu hoặc mật khẩu cá nhân.
    Chưa đạt toàn bộ Skydive: chưa có vẽ annotation native, live voice
    liên tục, chỉnh lệnh giữa tác vụ, đa màn hình và benchmark tốc độ.
+
+Cập nhật 0.2.1: khi tác vụ kết thúc, cửa sổ chụp màn hình được. Nếu lỗi, bấm Sao chép lỗi để lấy chẩn đoán. Kiểm tra nội dung rồi gửi. Bản cập nhật dùng key mã hóa đã lưu trước đó; không nhúng key mới vào EXE.

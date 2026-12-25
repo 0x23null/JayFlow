@@ -93,9 +93,10 @@ impl Hotkey {
     }
 }
 #[cfg(windows)]
-pub fn protect_own_window() -> bool {
+pub fn set_capture_protection(enabled: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetWindowThreadProcessId, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        WDA_NONE,
     };
     let name: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
     unsafe {
@@ -105,11 +106,19 @@ pub fn protect_own_window() -> bool {
         }
         let mut pid = 0;
         GetWindowThreadProcessId(w, &mut pid);
-        pid == std::process::id() && SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0
+        pid == std::process::id()
+            && SetWindowDisplayAffinity(
+                w,
+                if enabled {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                },
+            ) != 0
     }
 }
 #[cfg(not(windows))]
-pub fn protect_own_window() -> bool {
+pub fn set_capture_protection(_enabled: bool) -> bool {
     true
 }
 

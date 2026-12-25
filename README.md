@@ -1,8 +1,8 @@
-# JayFlow AIO v0.2 — private Windows proof of concept
+# JayFlow AIO v0.2.1 — Windows proof of concept
 
 A model-agnostic Windows desktop agent inspired by the interaction model of
 Skydive and built on Freefall's Windows Rust client and Python brain.
-**Not production-ready Skydive parity.** This is the next functional test build.
+**Not production-ready Skydive parity.** This is a functional test build; 0.2.1 improves diagnostics for Windows testing.
 
 ## Use
 - Run the Windows AIO EXE alone. The verified Python brain is compressed in
@@ -60,7 +60,9 @@ The original Freefall MIT license and runtime licenses are retained. See
 Cloud tests cover the portable extraction, provider validation, audio WAV encoding,
 offline demo/stop, Freefall protocol and consent gates, and explicit GUI
 authorization for Drive. A Windows cross-build verifies the native calls type-check
-and link. The cloud computer runs Linux, so native screen capture, mouse,
+and link. The first Windows run authenticated the local brain and accepted Google screen consent, but the user reported a failed task. Version 0.2.1 restores normal screenshot behavior when idle and includes a copy-diagnostics button, first-frame/request stage logs, and the last real brain error instead of a generic stopped status.
+
+The cloud computer runs Linux, so native screen capture, mouse,
 keyboard, microphone, hotkey and DPAPI behavior need a real Windows test.
 No measured real Windows latency or guaranteed task correctness yet.
 Native ink annotations, multimodal continuous conversation, concurrent correction

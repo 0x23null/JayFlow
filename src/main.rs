@@ -308,6 +308,7 @@ impl App {
                             } else {
                                 "Không thực hiện được".into()
                             };
+                            self.log.push(format!("ERROR: {e}"));
                             self.answer = e;
                             self.error = true;
                         }
@@ -428,7 +429,7 @@ impl App {
                     egui::ScrollArea::vertical()
                         .max_height(110.)
                         .show(ui, |ui| {
-                            ui.label(Rich::new(&self.answer).size(13.).color(TEXT));
+                            ui.add(egui::Label::new(Rich::new(&self.answer).size(13.).color(TEXT)).selectable(true));
                         });
                     if !self.log.is_empty() {
                         ui.horizontal(|ui| {
@@ -441,6 +442,10 @@ impl App {
                                 .clicked()
                             {
                                 self.details = !self.details;
+                            }
+                            if ui.small_button("Sao chép lỗi").on_hover_text("Sao chép thông báo và chi tiết phiên; kiểm tra dữ liệu nhạy cảm trước khi gửi").clicked() {
+                                ctx.copy_text(format!("JayFlow 0.2.1\n{}\n{}\n\n{}",self.status,self.answer,self.log.join("\n")));
+                                self.status="Đã sao chép chẩn đoán".into();
                             }
                             if ui.small_button("Xoá").clicked() {
                                 self.answer.clear();
@@ -663,8 +668,11 @@ impl App {
             self.collapsed = if self.busy() { false } else { !self.collapsed };
             self.focus_prompt = !self.collapsed;
         }
-        if !self.excluded && !self.smoke {
-            self.excluded = windows_ui::protect_own_window();
+        // Exclude only while an actual desktop session is active. Restore
+        // ordinary screenshot behavior when idle, including after errors.
+        let protect = self.job.is_some() && !self.settings.demo && !self.smoke;
+        if self.excluded != protect && windows_ui::set_capture_protection(protect) {
+            self.excluded = protect;
         }
         let busy = self.busy();
         if ctx.input(|i| i.viewport().close_requested()) && busy {
