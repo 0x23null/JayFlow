@@ -47,3 +47,12 @@ probe distinguishes DeskDive's explicit execution status from RPC acceptance
 full active-window metadata plus an independent visible Windows HWND title,
 and reports each marker separately. Disposable browser-cache cleanup does
 not obscure the result. Neither candidate is yet validated for actual AI goals.
+
+Run 51864254146 (`85c8ff8`) confirmed DeskDive reported `verified` and
+an HTTP GET was received; neither the engine nor independently enumerated
+visible HWND titles showed the page title. ZeroDrag still refused or needed
+review. Both cases remain BLOCKED_OR_FAIL. Native focus testing is separate:
+`focus_windows.py` switches between two unique already-open synthetic forms.
+It requires an actual foreground transition (GetForegroundWindow) and engine
+observation evidence at both steps; no typing, arbitrary input, review override,
+external websites, provider, or user PC. A lost foreground causes a stop.
