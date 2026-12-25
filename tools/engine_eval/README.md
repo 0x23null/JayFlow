@@ -28,3 +28,13 @@ optional creative goal only once core passes. Measure wall time, idle/peak
 RAM, disk and success. Do not configure a real API key in public CI; an
 authorized private Windows/model test environment is required. No direct
 user testing requested until there is a concrete next milestone.
+
+Second gate: `action_windows.py` requests two distinct harmless local HTTP
+pages through the engines' documented native URL tools in Standard /
+RequestReview. The ephemeral runner alone hosts those pages. A real browser
+GET **and** visible page-title observation are required for both steps. No
+external website, provider, raw screenshot or logs are sent anywhere; no
+arbitrary shell commands or approval bypasses. If the browser is unavailable,
+the engine refuses, needs approval or no verified title is seen, report
+BLOCKED_OR_FAIL. This is a native execution test, not a substitute for real
+high-level planning and complex app work.
