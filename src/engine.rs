@@ -240,15 +240,28 @@ pub fn quick_action(prompt: &str) -> Option<QuickAction> {
         _ => None,
     }
 }
-/// The brain invalidates its focus report after **every** typing command
-/// and non-modifier key as well as clicks. Ask the planner for a new turn
-/// before Return/Space, not an optimistic next line in the same batch.
-/// The brain's original risk checks and native guards stay unchanged.
+/// Add conservative turn-boundary guidance to input-capable Windows modes.
+/// The actual focus and risk checks stay in the brain and native client.
+/// Guide/DryRun requests are not rewritten and Background never gains
+/// desktop-wide or foreground input privileges from this guidance.
 #[cfg(any(windows, test))]
-fn drive_interaction_prompt(prefix: &str, original: &str) -> String {
+fn windows_interaction_prompt<'a>(
+    mode: Mode,
+    prefix: &str,
+    original: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    let scope = match mode {
+        Mode::Drive => {
+            "For a request to open a website, prefer the browser already visibly open. Create a new tab and navigate to the requested website using the browser address field; preserve existing tabs and their content. Do not detour through Windows Start/Search when a suitable browser is already available. If no browser is available, choose the ordinary safe browser-opening path. "
+        }
+        Mode::Background => {
+            "Remain in the selected app only; do not switch apps or move the user's pointer. "
+        }
+        _ => return std::borrow::Cow::Borrowed(original),
+    };
     format!(
-        "{prefix}Windows interaction guidance: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 1500 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, do not retry or find another way around it. Never assume unknown focus. Original request: {original}"
-    )
+        "{prefix}{scope}Windows interaction guidance: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 1500 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. When the requested goal is just to enter text, stop after verifying the requested text is present; do not add a trailing Return/Space unless the task actually requires it. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, do not retry or find another way around it. Never assume unknown focus. Before reporting completion, inspect the latest screen for the requested visible outcome; report what is actually observed or say that the result cannot be verified. Command acknowledgments alone are not proof of success. Original request: {original}"
+    ).into()
 }
 /// Recognize only the safe common "open Notepad and type text" prefix;
 /// the model still plans and performs the remaining screen interactions.
@@ -415,21 +428,13 @@ fn real(
             return run_quick(action, tx);
         }
     }
-    let enhanced;
-    let prompt = if s.mode == Mode::Drive {
-        let prefix = if notepad_compound(prompt) {
-            run_quick(QuickAction::Notepad, tx)?;
-            "Notepad has already been launched locally. Inspect the actual screen and use a blank editor; do not overwrite existing text. "
-        } else {
-            ""
-        };
-        // Focus changes invalidate the brain's previous state until a fresh
-        // report arrives. Do not combine a focus-changing action with typing.
-        enhanced = drive_interaction_prompt(prefix, prompt);
-        enhanced.as_str()
+    let prefix = if s.mode == Mode::Drive && notepad_compound(prompt) {
+        run_quick(QuickAction::Notepad, tx)?;
+        "Notepad has already been launched locally. Inspect the actual screen and use a blank editor; do not overwrite existing text. "
     } else {
-        prompt
+        ""
     };
+    let prompt = windows_interaction_prompt(s.mode, prefix, prompt);
     let _ = tx.send(Event::Status("Chuẩn bị runtime AI…".into()));
     let python = if crate::runtime::embedded() {
         crate::runtime::ensure()?
@@ -705,13 +710,47 @@ mod tests {
     #[test]
     fn drive_prompt_requires_fresh_focus_before_return_and_preserves_intent() {
         let original = "Nhập văn bản rồi nhấn Enter";
-        let prompt = drive_interaction_prompt("", original);
+        let prompt = windows_interaction_prompt(Mode::Drive, "", original);
         assert!(prompt.contains("Never batch type followed by press return or press space"));
         assert!(prompt.contains("even a completed type line"));
         assert!(prompt.contains("wait 1500 as the final line"));
         assert!(prompt.contains("do not retry or find another way around it"));
         assert!(prompt.ends_with(original));
+        assert!(prompt.contains("do not add a trailing Return/Space"));
+        assert!(prompt.contains("Command acknowledgments alone are not proof of success"));
     }
+    #[test]
+    fn drive_prefers_existing_browser_without_reusing_personal_tabs() {
+        let prompt = windows_interaction_prompt(Mode::Drive, "", "Mở một website");
+        assert!(prompt.contains("prefer the browser already visibly open"));
+        assert!(prompt.contains("Create a new tab"));
+        assert!(prompt.contains("preserve existing tabs and their content"));
+        assert!(prompt.contains("Do not detour through Windows Start/Search"));
+        assert!(
+            !windows_interaction_prompt(Mode::Background, "", "Mở một website")
+                .contains("Create a new tab")
+        );
+    }
+    #[test]
+    fn background_receives_focus_guidance_without_expanding_scope() {
+        let original = "Nhập xin chào";
+        let prompt = windows_interaction_prompt(Mode::Background, "", original);
+        assert!(prompt.contains("Remain in the selected app only"));
+        assert!(prompt.contains("Never batch type followed by press return or press space"));
+        assert!(prompt.contains("do not retry or find another way around it"));
+        assert!(prompt.contains("do not add a trailing Return/Space"));
+        assert!(prompt.ends_with(original));
+    }
+
+    #[test]
+    fn guide_and_dry_run_preserve_original_request() {
+        let original = "Giải thích màn hình";
+        for mode in [Mode::Guide, Mode::DryRun] {
+            let prompt = windows_interaction_prompt(mode, "", original);
+            assert!(matches!(prompt, std::borrow::Cow::Borrowed(p) if p == original));
+        }
+    }
+
     #[test]
     fn compound_notepad_only_optimizes_known_launch_prefix() {
         assert!(notepad_compound("Mở notepad và nhập \"xin chào\""));
