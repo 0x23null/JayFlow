@@ -118,3 +118,16 @@ new consent prompt appears for unchanged scope. Confirm password/unknown
 focus still fails closed and Stop works. Redact credentials and private
 text before posting diagnostics. Only then extend native annotation/cursor
 and measure real Windows latency. Stay on 0.2.x until maintainer approval.
+
+## Native test harness (issue #3)
+
+The `Native Windows smoke` workflow runs on a fresh GitHub-hosted Windows
+runner with `FREEFALL_WINDOWS_E2E=1`. It exercises actual capture, real
+foreground UIA focus reports, Unicode typing into a disposable Win32 editor,
+rejection of an owned synthetic password field, Background-mode fixture
+typing, and keyboard-hook Esc twice. It uses no model credentials or provider
+calls and uploads no captured images. A missing interactive environment is
+a failure, not a skipped pass. The new fixture test checks actual text observed
+by the fixture and verifies only a boolean for the unchanged password.
+This is not a proof of modern Notepad, JayFlow overlay UX, DPAPI, or model
+planning; their integration tests are still required.
