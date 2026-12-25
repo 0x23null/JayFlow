@@ -96,3 +96,6 @@ global shortcut, latency and actual provider behavior need a real Windows
 machine. Report platform, model route (not key), exact test procedure,
 observed result, and any untested parts. The offline preview/test pass alone
 does not prove native Windows functionality.
+
+## Independent review identity
+See [docs/SIGNED_REVIEWS.md](docs/SIGNED_REVIEWS.md) for the signed review protocol and maintainer-approved fingerprint enrollment. A valid review signature is not sufficient by itself to merge or publish.
