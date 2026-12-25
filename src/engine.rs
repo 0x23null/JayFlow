@@ -240,6 +240,16 @@ pub fn quick_action(prompt: &str) -> Option<QuickAction> {
         _ => None,
     }
 }
+/// The brain invalidates its focus report after **every** typing command
+/// and non-modifier key as well as clicks. Ask the planner for a new turn
+/// before Return/Space, not an optimistic next line in the same batch.
+/// The brain's original risk checks and native guards stay unchanged.
+#[cfg(any(windows, test))]
+fn drive_interaction_prompt(prefix: &str, original: &str) -> String {
+    format!(
+        "{prefix}Windows interaction guidance: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 1500 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, do not retry or find another way around it. Never assume unknown focus. Original request: {original}"
+    )
+}
 /// Recognize only the safe common "open Notepad and type text" prefix;
 /// the model still plans and performs the remaining screen interactions.
 fn notepad_compound(prompt: &str) -> bool {
@@ -446,9 +456,7 @@ fn real(
         };
         // Focus changes invalidate the brain's previous state until a fresh
         // report arrives. Do not combine a focus-changing action with typing.
-        enhanced = format!(
-            "{prefix}Windows interaction guidance: if the intended text control is already focused, do not click again. If you must change focus, emit only the focus-changing action and wait 1500 as the final line, then end the turn for a fresh screenshot and verified focus report. Never assume unknown focus. Original request: {prompt}"
-        );
+        enhanced = drive_interaction_prompt(prefix, prompt);
         enhanced.as_str()
     } else {
         prompt
@@ -688,6 +696,16 @@ mod tests {
         std::fs::write(&runtime, b"fixture").unwrap();
         assert_eq!(portable_python(&exe), Some(runtime));
         std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn drive_prompt_requires_fresh_focus_before_return_and_preserves_intent() {
+        let original = "Nhập văn bản rồi nhấn Enter";
+        let prompt = drive_interaction_prompt("", original);
+        assert!(prompt.contains("Never batch type followed by press return or press space"));
+        assert!(prompt.contains("even a completed type line"));
+        assert!(prompt.contains("wait 1500 as the final line"));
+        assert!(prompt.contains("do not retry or find another way around it"));
+        assert!(prompt.ends_with(original));
     }
     #[test]
     fn compound_notepad_only_optimizes_known_launch_prefix() {
