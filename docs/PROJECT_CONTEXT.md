@@ -44,11 +44,15 @@ Compact egui GUI / global hotkey / optional microphone
   Upstream core source at a85dec96ac00fbbd59b36a1f308a3b57c9a1c16a, same
   protocol version. See vendor and the patch notes. The authenticated owned
   brain binds an OS-assigned loopback port (port 0) via a static bootstrap
-  and reports the bound port back directly (no bind-release-rebind); its
-  temp config lives until stop/replacement, its reuse fingerprint is salted
-  per process, and the pool mutex is held only to inspect/swap the handle.
-  Shutdown cancels workers, waits up to a bounded limit, then deliberately
-  stops the brain (logging forced kills). Configuration changes restart it.
+  and reports the bound port back directly (no bind-release-rebind; omits
+  local speech preload, pointer lane, MCP control socket, and `--runs-dir`
+  because JayFlow uses its own voice/private WebSocket session). A strict
+  one-session lease prevents concurrent displacement; its temp config is
+  retained until process exit is confirmed; startup/runtime errors redact
+  both configured and env keys; its reuse fingerprint is salted per process;
+  and the pool mutex is held only to inspect/swap the handle. Shutdown
+  cancels workers, waits up to a bounded limit, then deliberately stops the
+  brain (logging forced kills). Configuration changes restart it.
 - Provider: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio,
   local OpenAI-compatible endpoint. Gemini Flash-Lite is a default, not
   a dependency of planner architecture. A fast-decision model is optional.

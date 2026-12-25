@@ -2,10 +2,13 @@
 //!
 //! Keeps the pool mutex strictly scoped to inspecting, swapping, or removing
 //! the handle so task execution and process startup never block shutdown.
-//! Uses an OS-assigned ephemeral loopback port (port 0) handed directly back
-//! from the owned Python process instead of bind-release-rebind, ties each
-//! session config file's lifetime to its warm brain, salts the reuse
-//! fingerprint with per-process randomness, and shuts down orderly.
+//! Enforces a single active session lease so concurrent callers never displace
+//! a running task's brain. Uses an OS-assigned ephemeral loopback port
+//! (port 0) handed directly back from the owned Python process instead of
+//! bind-release-rebind, retains each session config file until process exit
+//! is confirmed, redacts configured and effective environment secrets in
+//! startup errors, salts the reuse fingerprint with per-process randomness,
+//! and shuts down orderly.
 
 #[cfg(any(windows, test))]
 use freefall_client_core::owner;
@@ -35,7 +38,8 @@ pub const FORCE_STOP_WAIT: Duration = Duration::from_secs(5);
 pub const PORT_PREFIX: &str = "JAYFLOW_BRAIN_PORT ";
 
 /// Strict per-session brain configuration. Kept alive while the warm brain
-/// runs and removed only when that brain stops or is replaced.
+/// runs (and while its exit remains unconfirmed) and removed only after the
+/// brain process is confirmed exited or replaced.
 #[cfg(any(windows, test))]
 pub const SESSION_CONFIG_TOML: &[u8] =
     b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_seconds = 120.0\n";
@@ -47,6 +51,20 @@ pub const SESSION_CONFIG_TOML: &[u8] =
 /// `vendor/freefall/src/freefall/`. This bootstrapper reuses the existing
 /// Freefall CLI/Hub helpers, binds port 0 directly, and prints the actual
 /// bound port only after the listening socket is live.
+///
+/// Intentional omissions relative to upstream Freefall v0.3.1 `cli.cmd_serve` /
+/// `server.serve` (all out of scope for JayFlow's owned single-app brain):
+/// - `local_speech.preload(cfg.stt)`: JayFlow handles optional push-to-talk
+///   explicitly in `src/voice.rs`; `SESSION_CONFIG_TOML` configures no STT and
+///   `--only-named-hosted` keeps brain STT disabled.
+/// - `pointer` lane (`dexter`) setup/logging: `SESSION_CONFIG_TOML` pins
+///   `pointer = ""` and `grounder = ""`.
+/// - Local MCP control socket (`_start_windows_control` / `socket_path` /
+///   `hub.cancel_control()`): JayFlow runs a private owner-authenticated brain
+///   (`FREEFALL_OWNER_TOKEN`) strictly for its own WebSocket session, does not
+///   expose MCP control, and avoids creating `~/.freefall/control-<port>.json`
+///   or an extra loopback listener.
+/// - `--runs-dir` session logging: not used by JayFlow.
 #[cfg(any(windows, test))]
 pub const EPHEMERAL_BRAIN_SCRIPT: &str = r#"import asyncio, sys
 from websockets.asyncio.server import serve as ws_serve
@@ -101,6 +119,22 @@ def main():
 
 raise SystemExit(main())
 "#;
+
+/// Replaces every non-empty secret value (longest first) with `[redacted]`.
+#[cfg(any(windows, test))]
+pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut active: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
+    if active.is_empty() {
+        return text.to_string();
+    }
+    active.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+    active.dedup();
+    let mut out = text.to_string();
+    for secret in active {
+        out = out.replace(secret, "[redacted]");
+    }
+    out
+}
 
 /// Process-local salted fingerprint for warm-brain reuse.
 /// Never stores raw API keys or an unsalted key hash.
@@ -209,6 +243,18 @@ impl TempConfigFile {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+
+    /// Marks the file as intentionally retained when the owning brain process
+    /// could not be confirmed exited, avoiding deleting config under a live
+    /// process.
+    pub fn retain_unresolved(&self) {
+        if !self.removed.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "jayflow: retaining session config {} because brain exit was not confirmed",
+                self.path.display()
+            );
+        }
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -289,8 +335,23 @@ pub enum StopOutcome {
 }
 
 #[cfg(any(windows, test))]
+impl StopOutcome {
+    pub fn confirmed_exited(&self) -> bool {
+        !matches!(self, Self::TimedOut(_))
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessState {
+    Running,
+    StopAttempted,
+    ConfirmedExited,
+}
+
+#[cfg(any(windows, test))]
 pub trait BrainProcess: Send + 'static {
-    fn is_alive(&mut self) -> bool;
+    fn is_reusable(&mut self) -> bool;
     fn notes(&self) -> Vec<String>;
     fn stop(&mut self) -> StopOutcome;
 }
@@ -301,7 +362,7 @@ pub struct OwnedBrain {
     child: Child,
     output: Arc<Mutex<Vec<String>>>,
     readers: Vec<JoinHandle<()>>,
-    stopped: bool,
+    state: ProcessState,
 }
 
 #[cfg(any(windows, test))]
@@ -311,6 +372,7 @@ impl OwnedBrain {
         wait: Duration,
         cancel: &AtomicBool,
         shutting_down: &AtomicBool,
+        secrets: &[&str],
     ) -> Result<(Self, SocketAddr), String> {
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -319,8 +381,9 @@ impl OwnedBrain {
             .spawn()
             .map_err(|e| {
                 format!(
-                    "cannot start the local brain ({}): {e}",
-                    cmd.get_program().to_string_lossy()
+                    "cannot start the local brain ({}): {}",
+                    cmd.get_program().to_string_lossy(),
+                    redact_secrets(&e.to_string(), secrets)
                 )
             })?;
         let output = Arc::new(Mutex::new(Vec::new()));
@@ -338,7 +401,7 @@ impl OwnedBrain {
             child,
             output,
             readers,
-            stopped: false,
+            state: ProcessState::Running,
         };
         let deadline = Instant::now() + wait;
         let mut bound_addr: Option<SocketAddr> = None;
@@ -348,12 +411,12 @@ impl OwnedBrain {
                 return Err("Stopped before local brain became ready.".into());
             }
             if let Ok(Some(status)) = brain.child.try_wait() {
-                brain.stopped = true;
+                brain.state = ProcessState::ConfirmedExited;
                 let _ = brain.join_readers(FORCE_STOP_WAIT);
                 return Err(format!(
                     "the brain exited ({}) before it became ready.{}",
                     describe(status),
-                    brain.printed()
+                    brain.printed_redacted(secrets)
                 ));
             }
             if bound_addr.is_none() {
@@ -365,7 +428,12 @@ impl OwnedBrain {
                         // Give the child a brief moment to report its exit status if it just died.
                         std::thread::sleep(Duration::from_millis(50));
                         let exit = brain.child.try_wait().ok().flatten();
-                        brain.stop();
+                        if exit.is_some() {
+                            brain.state = ProcessState::ConfirmedExited;
+                            let _ = brain.join_readers(FORCE_STOP_WAIT);
+                        } else {
+                            brain.stop();
+                        }
                         let reason = match exit {
                             Some(status) => format!(
                                 "the brain exited ({}) without reporting a listening port.",
@@ -374,7 +442,7 @@ impl OwnedBrain {
                             None => "the brain closed stdout without reporting a listening port."
                                 .to_string(),
                         };
-                        return Err(format!("{reason}{}", brain.printed()));
+                        return Err(format!("{reason}{}", brain.printed_redacted(secrets)));
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
@@ -389,7 +457,7 @@ impl OwnedBrain {
                 return Err(format!(
                     "the brain did not become ready within {} s, so it was stopped.{}",
                     wait.as_secs(),
-                    brain.printed()
+                    brain.printed_redacted(secrets)
                 ));
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -397,28 +465,41 @@ impl OwnedBrain {
     }
 
     pub fn stop_with_timeouts(&mut self, graceful: Duration, force: Duration) -> StopOutcome {
-        if self.stopped {
+        if self.state == ProcessState::ConfirmedExited {
             return StopOutcome::AlreadyStopped;
         }
-        self.stopped = true;
         let pid = self.child.id();
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.state = ProcessState::ConfirmedExited;
+                let _ = self.join_readers(force);
+                return StopOutcome::AlreadyStopped;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("jayflow: try_wait failed before stop (pid {pid}): {e}");
+            }
+        }
+        // Track attempt separately so Drop retries and config is retained if exit stays unconfirmed.
+        self.state = ProcessState::StopAttempted;
         // Close stdin first so FREEFALL_EXIT_WITH_APP=1 triggers orderly exit.
         drop(self.child.stdin.take());
         let graceful_deadline = Instant::now() + graceful;
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => {
-                    return match self.join_readers(force) {
-                        Ok(()) => StopOutcome::GracefulExit,
-                        Err(msg) => {
-                            eprintln!("jayflow: {msg}");
-                            StopOutcome::TimedOut(msg)
-                        }
-                    };
+                    self.state = ProcessState::ConfirmedExited;
+                    if let Err(pipe_msg) = self.join_readers(force) {
+                        eprintln!("jayflow: {pipe_msg}");
+                    }
+                    return StopOutcome::GracefulExit;
                 }
                 Ok(None) if Instant::now() >= graceful_deadline => break,
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => break,
+                Err(e) => {
+                    eprintln!("jayflow: try_wait failed before kill (pid {pid}): {e}");
+                    break;
+                }
             }
         }
         let msg = format!(
@@ -426,11 +507,27 @@ impl OwnedBrain {
             graceful.as_millis()
         );
         eprintln!("jayflow: {msg}");
-        let _ = self.child.kill();
+        if let Err(kill_err) = self.child.kill() {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.state = ProcessState::ConfirmedExited;
+                let _ = self.join_readers(force);
+                return StopOutcome::GracefulExit;
+            }
+            let err_msg = format!("failed to kill brain (pid {pid}): {kill_err}");
+            eprintln!("jayflow: {err_msg}");
+            return StopOutcome::TimedOut(err_msg);
+        }
         let force_deadline = Instant::now() + force;
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
+                Ok(Some(_)) => {
+                    self.state = ProcessState::ConfirmedExited;
+                    let remaining = force_deadline.saturating_duration_since(Instant::now());
+                    if let Err(pipe_msg) = self.join_readers(remaining) {
+                        eprintln!("jayflow: {pipe_msg}");
+                    }
+                    return StopOutcome::ForcedKill(msg);
+                }
                 Ok(None) if Instant::now() >= force_deadline => {
                     let timeout_msg = format!(
                         "brain (pid {pid}) did not stop within {} s after forced kill",
@@ -440,14 +537,13 @@ impl OwnedBrain {
                     return StopOutcome::TimedOut(timeout_msg);
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    let err_msg = format!("try_wait failed after kill (pid {pid}): {e}");
+                    eprintln!("jayflow: {err_msg}");
+                    return StopOutcome::TimedOut(err_msg);
+                }
             }
         }
-        let remaining = force_deadline.saturating_duration_since(Instant::now());
-        if let Err(pipe_msg) = self.join_readers(remaining) {
-            eprintln!("jayflow: {pipe_msg}");
-            return StopOutcome::TimedOut(pipe_msg);
-        }
-        StopOutcome::ForcedKill(msg)
     }
 
     fn join_readers(&mut self, timeout: Duration) -> Result<(), String> {
@@ -470,7 +566,7 @@ impl OwnedBrain {
         })
     }
 
-    fn printed(&self) -> String {
+    fn printed_redacted(&self, secrets: &[&str]) -> String {
         let lines = self.output.lock().unwrap_or_else(|e| e.into_inner());
         if lines.is_empty() {
             return " It printed nothing.".into();
@@ -478,7 +574,7 @@ impl OwnedBrain {
         let mut text = String::from(" Its output:");
         for line in lines.iter() {
             text.push_str("\nbrain: ");
-            text.push_str(line);
+            text.push_str(&redact_secrets(line, secrets));
         }
         text
     }
@@ -486,8 +582,18 @@ impl OwnedBrain {
 
 #[cfg(any(windows, test))]
 impl BrainProcess for OwnedBrain {
-    fn is_alive(&mut self) -> bool {
-        !self.stopped && matches!(self.child.try_wait(), Ok(None))
+    fn is_reusable(&mut self) -> bool {
+        if self.state != ProcessState::Running {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                self.state = ProcessState::ConfirmedExited;
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     fn notes(&self) -> Vec<String> {
@@ -553,15 +659,14 @@ fn describe(status: ExitStatus) -> String {
 struct WarmInner<P: BrainProcess> {
     process: Option<P>,
     config: Option<TempConfigFile>,
+    stop_attempted: bool,
 }
 
 /// Shared handle to a single warm brain instance.
-/// Task workers hold an `Arc<WarmBrain<P>>` without holding the pool mutex.
+/// Task workers hold a `BrainLease<P>` without holding the pool mutex.
 #[cfg(any(windows, test))]
 pub struct WarmBrain<P: BrainProcess> {
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub addr: SocketAddr,
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub token: String,
     pub fingerprint: BrainFingerprint,
     inner: Mutex<WarmInner<P>>,
@@ -583,17 +688,18 @@ impl<P: BrainProcess> WarmBrain<P> {
             inner: Mutex::new(WarmInner {
                 process: Some(process),
                 config: Some(config),
+                stop_attempted: false,
             }),
         }
     }
 
-    pub fn is_alive(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .process
-            .as_mut()
-            .is_some_and(BrainProcess::is_alive)
+    pub fn is_reusable(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !inner.stop_attempted
+            && inner
+                .process
+                .as_mut()
+                .is_some_and(BrainProcess::is_reusable)
     }
 
     pub fn notes(&self) -> Vec<String> {
@@ -606,15 +712,21 @@ impl<P: BrainProcess> WarmBrain<P> {
             .unwrap_or_default()
     }
 
-    /// Deliberately stops the child process first, then deletes the temp config.
+    /// Deliberately stops the child process first, and deletes the temp config
+    /// only after exit is confirmed. If stop times out or fails, both the
+    /// process handle and config remain intact so a later stop/Drop can retry.
     pub fn stop(&self) -> StopOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = match inner.process.take() {
-            Some(mut process) => process.stop(),
+        inner.stop_attempted = true;
+        let outcome = match inner.process.as_mut() {
+            Some(process) => process.stop(),
             None => StopOutcome::AlreadyStopped,
         };
-        if let Some(config) = inner.config.take() {
-            config.remove();
+        if outcome.confirmed_exited() {
+            inner.process = None;
+            if let Some(config) = inner.config.take() {
+                config.remove();
+            }
         }
         outcome
     }
@@ -623,29 +735,106 @@ impl<P: BrainProcess> WarmBrain<P> {
 #[cfg(any(windows, test))]
 impl<P: BrainProcess> Drop for WarmBrain<P> {
     fn drop(&mut self) {
-        self.stop();
+        let outcome = self.stop();
+        if !outcome.confirmed_exited() {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(config) = inner.config.take() {
+                config.retain_unresolved();
+            }
+        }
+    }
+}
+
+/// Exclusive one-session lease on the warm brain. Released automatically when
+/// dropped; if the brain exited or failed to stay reusable, the lease evicts
+/// it from the pool on drop (stopping it outside the pool mutex).
+#[cfg(any(windows, test))]
+pub struct BrainLease<P: BrainProcess> {
+    pool: Arc<BrainPool<P>>,
+    brain: Arc<WarmBrain<P>>,
+}
+
+#[cfg(any(windows, test))]
+impl<P: BrainProcess> BrainLease<P> {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn addr(&self) -> SocketAddr {
+        self.brain.addr
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn token(&self) -> &str {
+        &self.brain.token
+    }
+
+    pub fn notes(&self) -> Vec<String> {
+        self.brain.notes()
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<P: BrainProcess> Drop for BrainLease<P> {
+    fn drop(&mut self) {
+        let reusable = self.brain.is_reusable();
+        let evicted = {
+            let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_lease = false;
+            if !reusable
+                && state
+                    .current
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.brain))
+            {
+                state.current.take()
+            } else {
+                None
+            }
+        };
+        if let Some(brain) = evicted {
+            let _ = brain.stop();
+        }
     }
 }
 
 #[cfg(any(windows, test))]
 pub enum AcquireResult<P: BrainProcess> {
-    Reused(Arc<WarmBrain<P>>),
-    Started(Arc<WarmBrain<P>>),
+    Reused(BrainLease<P>),
+    Started(BrainLease<P>),
 }
 
 #[cfg(any(windows, test))]
-impl<P: BrainProcess> AcquireResult<P> {
-    pub fn handle(&self) -> &Arc<WarmBrain<P>> {
-        match self {
-            Self::Reused(h) | Self::Started(h) => h,
+struct PoolState<P: BrainProcess> {
+    current: Option<Arc<WarmBrain<P>>>,
+    active_lease: bool,
+}
+
+#[cfg(any(windows, test))]
+struct LeaseGuard<'a, P: BrainProcess> {
+    pool: &'a BrainPool<P>,
+    armed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl<P: BrainProcess> LeaseGuard<'_, P> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<P: BrainProcess> Drop for LeaseGuard<'_, P> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_lease = false;
         }
     }
 }
 
-/// Manages at most one warm brain while keeping mutex critical sections tiny.
+/// Manages at most one warm brain with a strict one-session lease while
+/// keeping mutex critical sections tiny.
 #[cfg(any(windows, test))]
 pub struct BrainPool<P: BrainProcess> {
-    state: Mutex<Option<Arc<WarmBrain<P>>>>,
+    state: Mutex<PoolState<P>>,
     shutting_down: AtomicBool,
 }
 
@@ -660,7 +849,10 @@ impl<P: BrainProcess> Default for BrainPool<P> {
 impl<P: BrainProcess> BrainPool<P> {
     pub const fn new() -> Self {
         Self {
-            state: Mutex::new(None),
+            state: Mutex::new(PoolState {
+                current: None,
+                active_lease: false,
+            }),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -670,7 +862,7 @@ impl<P: BrainProcess> BrainPool<P> {
     }
 
     pub fn acquire<F>(
-        &self,
+        self: &Arc<Self>,
         fingerprint: BrainFingerprint,
         cancel: &AtomicBool,
         start: F,
@@ -685,22 +877,46 @@ impl<P: BrainProcess> BrainPool<P> {
             return Err("App is shutting down.".into());
         }
         let stale = {
-            let mut guard = self
+            let mut state = self
                 .state
                 .lock()
                 .map_err(|_| "AI runtime lock unavailable")?;
             if self.is_shutting_down() {
                 return Err("App is shutting down.".into());
             }
-            if let Some(existing) = guard.as_ref() {
-                if existing.fingerprint == fingerprint && existing.is_alive() {
-                    return Ok(AcquireResult::Reused(Arc::clone(existing)));
+            if state.active_lease {
+                return Err(
+                    "Another AI task is already active; wait for it to finish or stop it first."
+                        .into(),
+                );
+            }
+            state.active_lease = true;
+            if let Some(existing) = state.current.as_ref() {
+                if existing.fingerprint == fingerprint && existing.is_reusable() {
+                    return Ok(AcquireResult::Reused(BrainLease {
+                        pool: Arc::clone(self),
+                        brain: Arc::clone(existing),
+                    }));
                 }
             }
-            guard.take()
+            state.current.take()
+        };
+        let mut lease_guard = LeaseGuard {
+            pool: self,
+            armed: true,
         };
         if let Some(old) = stale {
-            old.stop();
+            let outcome = old.stop();
+            if !outcome.confirmed_exited() {
+                // Keep the unconfirmed brain registered so shutdown can retry
+                // stopping it; refuse to spawn a second brain alongside it.
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.current = Some(old);
+                return Err(
+                    "Previous local brain did not confirm exit; refusing to start a replacement."
+                        .into(),
+                );
+            }
         }
         if cancel.load(Ordering::SeqCst) || self.is_shutting_down() {
             return Err("Stopped before starting local brain.".into());
@@ -708,49 +924,23 @@ impl<P: BrainProcess> BrainPool<P> {
         let (process, addr, token, config) = start(cancel, &self.shutting_down)?;
         let candidate = Arc::new(WarmBrain::new(process, addr, token, fingerprint, config));
         if cancel.load(Ordering::SeqCst) || self.is_shutting_down() {
-            candidate.stop();
+            let _ = candidate.stop();
             return Err("Stopped before local brain became ready.".into());
         }
-        let (result, displaced) = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if self.is_shutting_down() {
-                drop(guard);
-                candidate.stop();
+                drop(state);
+                let _ = candidate.stop();
                 return Err("App is shutting down.".into());
             }
-            if let Some(existing) = guard.as_ref() {
-                if existing.fingerprint == candidate.fingerprint && existing.is_alive() {
-                    (AcquireResult::Reused(Arc::clone(existing)), Some(candidate))
-                } else {
-                    let old = guard.replace(Arc::clone(&candidate));
-                    (AcquireResult::Started(candidate), old)
-                }
-            } else {
-                *guard = Some(Arc::clone(&candidate));
-                (AcquireResult::Started(candidate), None)
-            }
-        };
-        if let Some(old) = displaced {
-            old.stop();
+            state.current = Some(Arc::clone(&candidate));
         }
-        Ok(result)
-    }
-
-    pub fn invalidate_if_exited(&self, handle: &Arc<WarmBrain<P>>) {
-        if handle.is_alive() {
-            return;
-        }
-        let removed = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, handle)) {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(brain) = removed {
-            brain.stop();
-        }
+        lease_guard.disarm();
+        Ok(AcquireResult::Started(BrainLease {
+            pool: Arc::clone(self),
+            brain: candidate,
+        }))
     }
 
     pub fn begin_shutdown(&self) {
@@ -759,14 +949,22 @@ impl<P: BrainProcess> BrainPool<P> {
 
     /// Deliberately takes and stops the active warm brain using a blocking
     /// mutex lock (never `try_lock`). Stops the process even if a timed-out
-    /// worker still retains an `Arc<WarmBrain<P>>` clone.
+    /// worker still retains a `BrainLease<P>`. If exit is not confirmed, the
+    /// handle stays registered so a later call can retry stopping it.
     pub fn shutdown_only(&self) -> Option<StopOutcome> {
         self.begin_shutdown();
         let brain = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        brain.map(|b| b.stop())
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.current.take()
+        }?;
+        let outcome = brain.stop();
+        if !outcome.confirmed_exited() {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.current.is_none() {
+                state.current = Some(brain);
+            }
+        }
+        Some(outcome)
     }
 }
 
@@ -905,6 +1103,7 @@ pub fn orderly_shutdown<P: BrainProcess>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
 
     struct FakeBrain {
@@ -914,11 +1113,35 @@ mod tests {
         label: String,
         config_path: PathBuf,
         notes: Vec<String>,
-        outcome: StopOutcome,
+        outcomes: VecDeque<StopOutcome>,
+        default_outcome: StopOutcome,
+    }
+
+    impl FakeBrain {
+        fn new(
+            alive: Arc<AtomicBool>,
+            stop_calls: Arc<AtomicUsize>,
+            stop_events: Arc<Mutex<Vec<String>>>,
+            label: &str,
+            config_path: PathBuf,
+            notes: Vec<String>,
+            default_outcome: StopOutcome,
+        ) -> Self {
+            Self {
+                alive,
+                stop_calls,
+                stop_events,
+                label: label.into(),
+                config_path,
+                notes,
+                outcomes: VecDeque::new(),
+                default_outcome,
+            }
+        }
     }
 
     impl BrainProcess for FakeBrain {
-        fn is_alive(&mut self) -> bool {
+        fn is_reusable(&mut self) -> bool {
             self.alive.load(Ordering::SeqCst)
         }
 
@@ -928,13 +1151,19 @@ mod tests {
 
         fn stop(&mut self) -> StopOutcome {
             self.stop_calls.fetch_add(1, Ordering::SeqCst);
-            self.alive.store(false, Ordering::SeqCst);
+            let outcome = self
+                .outcomes
+                .pop_front()
+                .unwrap_or_else(|| self.default_outcome.clone());
+            if outcome.confirmed_exited() {
+                self.alive.store(false, Ordering::SeqCst);
+            }
             let existed = self.config_path.exists();
             self.stop_events
                 .lock()
                 .unwrap()
                 .push(format!("{}:config_existed={existed}", self.label));
-            self.outcome.clone()
+            outcome
         }
     }
 
@@ -998,6 +1227,16 @@ mod tests {
     }
 
     #[test]
+    fn redact_secrets_scrubs_configured_and_env_keys() {
+        let input = "auth failed for short-key and env-key-longer-value; repeat short-key";
+        let scrubbed = redact_secrets(input, &["", "short-key", "env-key-longer-value", "key"]);
+        assert!(!scrubbed.contains("short-key"));
+        assert!(!scrubbed.contains("env-key-longer-value"));
+        assert!(scrubbed.contains("[redacted]"));
+        assert_eq!(redact_secrets("unchanged", &["", ""]), "unchanged");
+    }
+
+    #[test]
     fn parse_port_line_accepts_valid_and_rejects_invalid() {
         assert_eq!(parse_port_line("JAYFLOW_BRAIN_PORT 54321"), Some(54321));
         assert_eq!(parse_port_line("JAYFLOW_BRAIN_PORT 8765\r\n"), Some(8765));
@@ -1011,7 +1250,7 @@ mod tests {
     #[test]
     fn pool_select_reuse_and_replace_keeps_temp_config_until_replaced() {
         let dir = temp_dir("reuse-replace");
-        let pool = BrainPool::<FakeBrain>::new();
+        let pool = Arc::new(BrainPool::<FakeBrain>::new());
         let events = Arc::new(Mutex::new(Vec::new()));
         let stop_calls_1 = Arc::new(AtomicUsize::new(0));
         let stop_calls_2 = Arc::new(AtomicUsize::new(0));
@@ -1022,60 +1261,72 @@ mod tests {
         let (cfg1, cfg1_path) = TempConfigFile::create(&dir).unwrap();
         let events1 = events.clone();
         let stops1 = stop_calls_1.clone();
-        let h1 = pool
+        let l1 = match pool
             .acquire(fp1.clone(), &cancel, |_, _| {
                 Ok((
-                    FakeBrain {
-                        alive: Arc::new(AtomicBool::new(true)),
-                        stop_calls: stops1,
-                        stop_events: events1,
-                        label: "b1".into(),
-                        config_path: cfg1_path.clone(),
-                        notes: vec!["note: ready".into()],
-                        outcome: StopOutcome::GracefulExit,
-                    },
+                    FakeBrain::new(
+                        Arc::new(AtomicBool::new(true)),
+                        stops1,
+                        events1,
+                        "b1",
+                        cfg1_path.clone(),
+                        vec!["note: ready".into()],
+                        StopOutcome::GracefulExit,
+                    ),
                     SocketAddr::from(([127, 0, 0, 1], 40001)),
                     "tok1".into(),
                     cfg1,
                 ))
             })
-            .unwrap();
-        assert!(matches!(h1, AcquireResult::Started(_)));
+            .unwrap()
+        {
+            AcquireResult::Started(lease) => lease,
+            AcquireResult::Reused(_) => panic!("expected Started"),
+        };
         assert!(cfg1_path.exists(), "config must live while warm brain runs");
-        assert_eq!(h1.handle().notes(), vec!["note: ready"]);
+        assert_eq!(l1.notes(), vec!["note: ready"]);
+        let l1_addr = l1.addr();
+        drop(l1);
 
         // Same fingerprint reuses the running brain without restart or config deletion.
-        let h1_again = pool
+        let l1_again = match pool
             .acquire(fp1, &cancel, |_, _| panic!("must reuse warm brain"))
-            .unwrap();
-        assert!(matches!(h1_again, AcquireResult::Reused(_)));
-        assert!(Arc::ptr_eq(h1.handle(), h1_again.handle()));
+            .unwrap()
+        {
+            AcquireResult::Reused(lease) => lease,
+            AcquireResult::Started(_) => panic!("expected Reused"),
+        };
+        assert_eq!(l1_again.addr(), l1_addr);
         assert!(cfg1_path.exists());
         assert_eq!(stop_calls_1.load(Ordering::SeqCst), 0);
+        drop(l1_again);
 
         // Switching provider/model replaces the brain and removes the old config only after stop.
         let (cfg2, cfg2_path) = TempConfigFile::create(&dir).unwrap();
         let events2 = events.clone();
         let stops2 = stop_calls_2.clone();
-        let h2 = pool
+        let l2 = match pool
             .acquire(fp2, &cancel, |_, _| {
                 Ok((
-                    FakeBrain {
-                        alive: Arc::new(AtomicBool::new(true)),
-                        stop_calls: stops2,
-                        stop_events: events2,
-                        label: "b2".into(),
-                        config_path: cfg2_path.clone(),
-                        notes: vec![],
-                        outcome: StopOutcome::GracefulExit,
-                    },
+                    FakeBrain::new(
+                        Arc::new(AtomicBool::new(true)),
+                        stops2,
+                        events2,
+                        "b2",
+                        cfg2_path.clone(),
+                        vec![],
+                        StopOutcome::GracefulExit,
+                    ),
                     SocketAddr::from(([127, 0, 0, 1], 40002)),
                     "tok2".into(),
                     cfg2,
                 ))
             })
-            .unwrap();
-        assert!(matches!(h2, AcquireResult::Started(_)));
+            .unwrap()
+        {
+            AcquireResult::Started(lease) => lease,
+            AcquireResult::Reused(_) => panic!("expected Started"),
+        };
         assert_eq!(stop_calls_1.load(Ordering::SeqCst), 1);
         assert!(!cfg1_path.exists(), "old config removed on replacement");
         assert!(
@@ -1086,70 +1337,234 @@ mod tests {
             *events.lock().unwrap(),
             vec!["b1:config_existed=true".to_string()]
         );
+        drop(l2);
 
-        drop(h1);
-        drop(h1_again);
         assert_eq!(pool.shutdown_only(), Some(StopOutcome::GracefulExit));
         assert_eq!(stop_calls_2.load(Ordering::SeqCst), 1);
         assert!(!cfg2_path.exists(), "config removed on shutdown");
-        drop(h2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_acquire_rejected_without_stopping_active_lease() {
+        let dir = temp_dir("concurrent-lease");
+        let pool = Arc::new(BrainPool::<FakeBrain>::new());
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let cancel = AtomicBool::new(false);
+        let fp_a = fingerprint_with_salt("s", "gemini", "a", "", "", Path::new("py"), "ka");
+        let fp_b = fingerprint_with_salt("s", "openai", "b", "", "", Path::new("py"), "kb");
+
+        let (cfg_a, cfg_a_path) = TempConfigFile::create(&dir).unwrap();
+        let stops_a = stop_calls.clone();
+        let lease_a = match pool
+            .acquire(fp_a.clone(), &cancel, |_, _| {
+                Ok((
+                    FakeBrain::new(
+                        Arc::new(AtomicBool::new(true)),
+                        stops_a,
+                        Arc::new(Mutex::new(vec![])),
+                        "a",
+                        cfg_a_path.clone(),
+                        vec![],
+                        StopOutcome::GracefulExit,
+                    ),
+                    SocketAddr::from(([127, 0, 0, 1], 40051)),
+                    "ta".into(),
+                    cfg_a,
+                ))
+            })
+            .unwrap()
+        {
+            AcquireResult::Started(l) => l,
+            AcquireResult::Reused(_) => panic!("expected Started"),
+        };
+
+        // While lease_a is active, another caller cannot displace or reuse it.
+        let p2 = pool.clone();
+        let fp_a_clone = fp_a.clone();
+        let fp_b_clone = fp_b.clone();
+        let (err_same, err_diff) = std::thread::spawn(move || {
+            let c = AtomicBool::new(false);
+            let r_same = p2.acquire(fp_a_clone, &c, |_, _| panic!("must reject concurrent"));
+            let r_diff = p2.acquire(fp_b_clone, &c, |_, _| panic!("must reject concurrent"));
+            (r_same.err().unwrap(), r_diff.err().unwrap())
+        })
+        .join()
+        .unwrap();
+        assert!(err_same.contains("already active"), "{err_same}");
+        assert!(err_diff.contains("already active"), "{err_diff}");
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+        assert!(cfg_a_path.exists());
+
+        drop(lease_a);
+
+        // Once lease_a is dropped, replacement succeeds cleanly.
+        let (cfg_b, cfg_b_path) = TempConfigFile::create(&dir).unwrap();
+        let lease_b = pool
+            .acquire(fp_b, &cancel, |_, _| {
+                Ok((
+                    FakeBrain::new(
+                        Arc::new(AtomicBool::new(true)),
+                        Arc::new(AtomicUsize::new(0)),
+                        Arc::new(Mutex::new(vec![])),
+                        "b",
+                        cfg_b_path.clone(),
+                        vec![],
+                        StopOutcome::GracefulExit,
+                    ),
+                    SocketAddr::from(([127, 0, 0, 1], 40052)),
+                    "tb".into(),
+                    cfg_b,
+                ))
+            })
+            .unwrap();
+        assert!(matches!(lease_b, AcquireResult::Started(_)));
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert!(!cfg_a_path.exists());
+        assert!(cfg_b_path.exists());
+        drop(lease_b);
+        pool.shutdown_only();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconfirmed_stop_retains_temp_config_and_retries_until_confirmed() {
+        let dir = temp_dir("unconfirmed-stop");
+        let (cfg, cfg_path) = TempConfigFile::create(&dir).unwrap();
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut proc = FakeBrain::new(
+            Arc::new(AtomicBool::new(true)),
+            stop_calls.clone(),
+            Arc::new(Mutex::new(vec![])),
+            "slow",
+            cfg_path.clone(),
+            vec![],
+            StopOutcome::GracefulExit,
+        );
+        proc.outcomes
+            .push_back(StopOutcome::TimedOut("still running".into()));
+        proc.outcomes
+            .push_back(StopOutcome::ForcedKill("killed on retry".into()));
+
+        let brain = WarmBrain::new(
+            proc,
+            SocketAddr::from(([127, 0, 0, 1], 40060)),
+            "tok".into(),
+            fingerprint_with_salt("s", "g", "m", "", "", Path::new("py"), "k"),
+            cfg,
+        );
+        let first = brain.stop();
+        assert!(matches!(first, StopOutcome::TimedOut(_)));
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            cfg_path.exists(),
+            "temp config must remain while exit is unconfirmed"
+        );
+        assert!(!brain.is_reusable());
+
+        let second = brain.stop();
+        assert!(matches!(second, StopOutcome::ForcedKill(_)));
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            !cfg_path.exists(),
+            "temp config deleted after confirmed exit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_after_unconfirmed_stop_retries_and_retains_config_if_still_unconfirmed() {
+        let dir = temp_dir("drop-unresolved");
+        let (cfg, cfg_path) = TempConfigFile::create(&dir).unwrap();
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let brain = WarmBrain::new(
+            FakeBrain::new(
+                Arc::new(AtomicBool::new(true)),
+                stop_calls.clone(),
+                Arc::new(Mutex::new(vec![])),
+                "stuck",
+                cfg_path.clone(),
+                vec![],
+                StopOutcome::TimedOut("stuck".into()),
+            ),
+            SocketAddr::from(([127, 0, 0, 1], 40061)),
+            "tok".into(),
+            fingerprint_with_salt("s", "g", "m", "", "", Path::new("py"), "k"),
+            cfg,
+        );
+        assert!(matches!(brain.stop(), StopOutcome::TimedOut(_)));
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert!(cfg_path.exists());
+        drop(brain);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            cfg_path.exists(),
+            "Drop must not delete temp config if exit remained unconfirmed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn pool_evicts_exited_brain_and_starts_fresh() {
         let dir = temp_dir("evict-exited");
-        let pool = BrainPool::<FakeBrain>::new();
+        let pool = Arc::new(BrainPool::<FakeBrain>::new());
         let fp = fingerprint_with_salt("s", "gemini", "m1", "", "", Path::new("py"), "k1");
         let cancel = AtomicBool::new(false);
         let alive1 = Arc::new(AtomicBool::new(true));
         let (cfg1, cfg1_path) = TempConfigFile::create(&dir).unwrap();
-        let h1 = pool
+        let l1 = match pool
             .acquire(fp.clone(), &cancel, |_, _| {
                 Ok((
-                    FakeBrain {
-                        alive: alive1.clone(),
-                        stop_calls: Arc::new(AtomicUsize::new(0)),
-                        stop_events: Arc::new(Mutex::new(vec![])),
-                        label: "b1".into(),
-                        config_path: cfg1_path.clone(),
-                        notes: vec![],
-                        outcome: StopOutcome::AlreadyStopped,
-                    },
+                    FakeBrain::new(
+                        alive1.clone(),
+                        Arc::new(AtomicUsize::new(0)),
+                        Arc::new(Mutex::new(vec![])),
+                        "b1",
+                        cfg1_path.clone(),
+                        vec![],
+                        StopOutcome::AlreadyStopped,
+                    ),
                     SocketAddr::from(([127, 0, 0, 1], 40011)),
                     "t1".into(),
                     cfg1,
                 ))
             })
-            .unwrap();
+            .unwrap()
+        {
+            AcquireResult::Started(l) => l,
+            AcquireResult::Reused(_) => panic!("expected Started"),
+        };
         alive1.store(false, Ordering::SeqCst);
+        // Dropping the lease evicts the dead brain automatically.
+        drop(l1);
+        assert!(!cfg1_path.exists());
 
         let (cfg2, cfg2_path) = TempConfigFile::create(&dir).unwrap();
-        let h2 = pool
+        let l2 = match pool
             .acquire(fp, &cancel, |_, _| {
                 Ok((
-                    FakeBrain {
-                        alive: Arc::new(AtomicBool::new(true)),
-                        stop_calls: Arc::new(AtomicUsize::new(0)),
-                        stop_events: Arc::new(Mutex::new(vec![])),
-                        label: "b2".into(),
-                        config_path: cfg2_path.clone(),
-                        notes: vec![],
-                        outcome: StopOutcome::GracefulExit,
-                    },
+                    FakeBrain::new(
+                        Arc::new(AtomicBool::new(true)),
+                        Arc::new(AtomicUsize::new(0)),
+                        Arc::new(Mutex::new(vec![])),
+                        "b2",
+                        cfg2_path.clone(),
+                        vec![],
+                        StopOutcome::GracefulExit,
+                    ),
                     SocketAddr::from(([127, 0, 0, 1], 40012)),
                     "t2".into(),
                     cfg2,
                 ))
             })
-            .unwrap();
-        assert!(matches!(h2, AcquireResult::Started(_)));
-        assert!(!Arc::ptr_eq(h1.handle(), h2.handle()));
-        assert!(!cfg1_path.exists());
+            .unwrap()
+        {
+            AcquireResult::Started(l) => l,
+            AcquireResult::Reused(_) => panic!("expected Started"),
+        };
+        assert_ne!(l2.addr().port(), 40011);
         assert!(cfg2_path.exists());
-        // Calling invalidate_if_exited on the old handle must not evict the new handle.
-        pool.invalidate_if_exited(h1.handle());
-        assert!(cfg2_path.exists());
+        drop(l2);
         pool.shutdown_only();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1171,25 +1586,24 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let cancel = Arc::new(AtomicBool::new(false));
             let _guard = t_tracker.register(cancel.clone());
-            let acquired = t_pool
+            let _lease = t_pool
                 .acquire(fp, &cancel, |_, _| {
                     Ok((
-                        FakeBrain {
-                            alive: Arc::new(AtomicBool::new(true)),
-                            stop_calls: t_stops,
-                            stop_events: Arc::new(Mutex::new(vec![])),
-                            label: "b1".into(),
-                            config_path: t_cfg_path,
-                            notes: vec![],
-                            outcome: StopOutcome::GracefulExit,
-                        },
+                        FakeBrain::new(
+                            Arc::new(AtomicBool::new(true)),
+                            t_stops,
+                            Arc::new(Mutex::new(vec![])),
+                            "b1",
+                            t_cfg_path,
+                            vec![],
+                            StopOutcome::GracefulExit,
+                        ),
                         SocketAddr::from(([127, 0, 0, 1], 40020)),
                         "t1".into(),
                         cfg,
                     ))
                 })
                 .unwrap();
-            let _handle = acquired.handle().clone();
             ready_tx.send(()).unwrap();
             while !cancel.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1225,25 +1639,24 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let cancel = Arc::new(AtomicBool::new(false));
             let _guard = t_tracker.register(cancel.clone());
-            let acquired = t_pool
+            let _lease = t_pool
                 .acquire(fp, &cancel, |_, _| {
                     Ok((
-                        FakeBrain {
-                            alive: Arc::new(AtomicBool::new(true)),
-                            stop_calls: t_stops,
-                            stop_events: Arc::new(Mutex::new(vec![])),
-                            label: "stuck".into(),
-                            config_path: t_cfg_path,
-                            notes: vec![],
-                            outcome: StopOutcome::ForcedKill("forced".into()),
-                        },
+                        FakeBrain::new(
+                            Arc::new(AtomicBool::new(true)),
+                            t_stops,
+                            Arc::new(Mutex::new(vec![])),
+                            "stuck",
+                            t_cfg_path,
+                            vec![],
+                            StopOutcome::ForcedKill("forced".into()),
+                        ),
                         SocketAddr::from(([127, 0, 0, 1], 40021)),
                         "t1".into(),
                         cfg,
                     ))
                 })
                 .unwrap();
-            let _held_arc = acquired.handle().clone();
             ready_tx.send(()).unwrap();
             let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
@@ -1266,7 +1679,7 @@ mod tests {
     #[test]
     fn startup_failure_cleans_up_temp_config_and_does_not_poison_pool() {
         let dir = temp_dir("startup-fail");
-        let pool = BrainPool::<FakeBrain>::new();
+        let pool = Arc::new(BrainPool::<FakeBrain>::new());
         let cancel = AtomicBool::new(false);
         let fp = fingerprint_with_salt("s", "gemini", "m1", "", "", Path::new("py"), "k1");
 
@@ -1285,15 +1698,15 @@ mod tests {
         let ok = pool
             .acquire(fp, &cancel, |_, _| {
                 Ok((
-                    FakeBrain {
-                        alive: Arc::new(AtomicBool::new(true)),
-                        stop_calls: Arc::new(AtomicUsize::new(0)),
-                        stop_events: Arc::new(Mutex::new(vec![])),
-                        label: "ok".into(),
-                        config_path: ok_path.clone(),
-                        notes: vec![],
-                        outcome: StopOutcome::GracefulExit,
-                    },
+                    FakeBrain::new(
+                        Arc::new(AtomicBool::new(true)),
+                        Arc::new(AtomicUsize::new(0)),
+                        Arc::new(Mutex::new(vec![])),
+                        "ok",
+                        ok_path.clone(),
+                        vec![],
+                        StopOutcome::GracefulExit,
+                    ),
                     SocketAddr::from(([127, 0, 0, 1], 40030)),
                     "tok".into(),
                     cfg_ok,
@@ -1302,6 +1715,7 @@ mod tests {
             .unwrap();
         assert!(matches!(ok, AcquireResult::Started(_)));
         assert!(ok_path.exists());
+        drop(ok);
         pool.shutdown_only();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1373,6 +1787,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn startup_error_redacts_synthetic_secret_in_brain_output() {
+        let secret = "synthetic-api-key-9f8e7d";
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            "import sys; print('boom key=synthetic-api-key-9f8e7d', file=sys.stderr, flush=True); sys.exit(1)",
+        ]);
+        let cancel = AtomicBool::new(false);
+        let shutting_down = AtomicBool::new(false);
+        let err = OwnedBrain::start_ephemeral(
+            cmd,
+            Duration::from_secs(10),
+            &cancel,
+            &shutting_down,
+            &[secret],
+        )
+        .err()
+        .expect("startup should fail");
+        assert!(
+            err.contains("[redacted]"),
+            "expected redacted marker in: {err}"
+        );
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn owned_brain_binds_ephemeral_port_zero_and_exits_gracefully_on_stdin_close() {
         let script = r#"
 import socket, sys, time
@@ -1390,11 +1831,11 @@ s.close()
         let cancel = AtomicBool::new(false);
         let shutting_down = AtomicBool::new(false);
         let (mut brain, addr) =
-            OwnedBrain::start_ephemeral(cmd, Duration::from_secs(10), &cancel, &shutting_down)
+            OwnedBrain::start_ephemeral(cmd, Duration::from_secs(10), &cancel, &shutting_down, &[])
                 .unwrap();
         assert_ne!(addr.port(), 0);
         assert_eq!(brain.notes(), vec!["note: startup test note"]);
-        assert!(brain.is_alive());
+        assert!(brain.is_reusable());
         let outcome = brain.stop_with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
         assert_eq!(outcome, StopOutcome::GracefulExit);
         assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
@@ -1416,7 +1857,7 @@ time.sleep(30)
         let cancel = AtomicBool::new(false);
         let shutting_down = AtomicBool::new(false);
         let (mut brain, addr) =
-            OwnedBrain::start_ephemeral(cmd, Duration::from_secs(10), &cancel, &shutting_down)
+            OwnedBrain::start_ephemeral(cmd, Duration::from_secs(10), &cancel, &shutting_down, &[])
                 .unwrap();
         let outcome = brain.stop_with_timeouts(Duration::from_millis(120), Duration::from_secs(3));
         assert!(
@@ -1424,5 +1865,155 @@ time.sleep(30)
             "expected ForcedKill, got {outcome:?}"
         );
         assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+    }
+
+    fn verify_owner_session(addr: SocketAddr, owner_token: Option<&str>) -> Result<(), String> {
+        use freefall_client_core::{Client, ClientConfig, fakes, transport::WsTransport};
+        let mut cfg = ClientConfig::new("jayflow-brain-smoke");
+        cfg.owner_token = owner_token.map(str::to_string);
+        let transport = WsTransport::connect(&owner::url(addr), Duration::from_secs(5))?;
+        let mut client = Client::new(cfg, transport, fakes::backends(None).0);
+        let _created = client.start(Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    /// Launches the exact production `EPHEMERAL_BRAIN_SCRIPT` against the
+    /// pinned Freefall v0.3.1 runtime (no credentials, `fake:demo`/`fake:scripted`),
+    /// proving port-0 announcement, owner-authenticated `session.create`,
+    /// unauthenticated rejection, reuse on second acquire, replacement on
+    /// changed config, temp config lifecycle, and graceful stdin shutdown.
+    #[test]
+    fn pinned_runtime_ephemeral_brain_roundtrip_reuse_replace_and_shutdown() {
+        if std::env::var("JAYFLOW_BRAIN_E2E").as_deref() != Ok("1") {
+            eprintln!("skipped: set JAYFLOW_BRAIN_E2E=1 with JAYFLOW_TEST_BRAIN_PYTHON");
+            return;
+        }
+        let python = std::env::var_os("JAYFLOW_TEST_BRAIN_PYTHON")
+            .map(PathBuf::from)
+            .or_else(crate::runtime::detected)
+            .expect(
+                "JAYFLOW_BRAIN_E2E=1 requires JAYFLOW_TEST_BRAIN_PYTHON pointing to python.exe",
+            );
+        assert!(
+            python.is_file(),
+            "pinned runtime python not found: {}",
+            python.display()
+        );
+
+        let data_dir = temp_dir("pinned-v031-e2e");
+        let tracker = Arc::new(WorkerTracker::new());
+        let pool = Arc::new(BrainPool::<OwnedBrain>::new());
+        let cancel = AtomicBool::new(false);
+
+        let start_with = |provider_spec: &'static str, data: &Path| {
+            let py = python.clone();
+            let d = data.to_path_buf();
+            move |c: &AtomicBool, sd: &AtomicBool| {
+                let (cfg, cfg_path) = TempConfigFile::create(&d)?;
+                let token = owner::random_hex()?;
+                let cmd = build_brain_command(&BrainCommandArgs {
+                    python: &py,
+                    config: &cfg_path,
+                    token: &token,
+                    data_dir: &d,
+                    provider_spec,
+                    decider_spec: "local",
+                    key_env: None,
+                    key: "",
+                    base_url_env: None,
+                    base_url: "",
+                });
+                let (brain, addr) =
+                    OwnedBrain::start_ephemeral(cmd, Duration::from_secs(30), c, sd, &[])?;
+                Ok::<_, String>((brain, addr, token, cfg, cfg_path))
+            }
+        };
+
+        let fp1 = fingerprint_with_salt("e2e", "fake", "demo", "", "", &python, "");
+        let mut cfg1_path = PathBuf::new();
+        let l1 = match pool
+            .acquire(fp1.clone(), &cancel, |c, sd| {
+                let (b, a, t, cfg, path) = start_with("fake:demo", &data_dir)(c, sd)?;
+                cfg1_path = path;
+                Ok((b, a, t, cfg))
+            })
+            .expect("first pinned brain start")
+        {
+            AcquireResult::Started(l) => l,
+            AcquireResult::Reused(_) => panic!("first acquire must start"),
+        };
+        let addr1 = l1.addr();
+        let tok1 = l1.token().to_string();
+        assert_ne!(addr1.port(), 0);
+        assert!(cfg1_path.exists());
+        verify_owner_session(addr1, Some(&tok1)).expect("owner-authenticated session.create");
+        let wrong_token = "0".repeat(64);
+        assert!(
+            verify_owner_session(addr1, Some(&wrong_token)).is_err(),
+            "wrong owner token must be rejected"
+        );
+        assert!(
+            verify_owner_session(addr1, None).is_err(),
+            "unauthenticated session must be rejected"
+        );
+        drop(l1);
+
+        // Second acquire with identical fingerprint must reuse warm brain.
+        let l2 = match pool
+            .acquire(fp1, &cancel, |_, _| panic!("second acquire must reuse"))
+            .expect("second acquire reuse")
+        {
+            AcquireResult::Reused(l) => l,
+            AcquireResult::Started(_) => panic!("second acquire must reuse"),
+        };
+        assert_eq!(l2.addr(), addr1);
+        assert_eq!(l2.token(), tok1);
+        assert!(cfg1_path.exists());
+        verify_owner_session(addr1, Some(&tok1)).expect("reused session.create");
+        drop(l2);
+
+        // Changed config must stop brain 1 cleanly, delete cfg1, and start brain 2.
+        let fp2 = fingerprint_with_salt("e2e", "fake", "scripted", "", "", &python, "");
+        let mut cfg2_path = PathBuf::new();
+        let l3 = match pool
+            .acquire(fp2, &cancel, |c, sd| {
+                let (b, a, t, cfg, path) = start_with("fake:scripted", &data_dir)(c, sd)?;
+                cfg2_path = path;
+                Ok((b, a, t, cfg))
+            })
+            .expect("replacement pinned brain start")
+        {
+            AcquireResult::Started(l) => l,
+            AcquireResult::Reused(_) => panic!("changed config must replace"),
+        };
+        let addr2 = l3.addr();
+        let tok2 = l3.token().to_string();
+        assert_ne!(addr2.port(), 0);
+        assert!(!cfg1_path.exists(), "old temp config must be removed");
+        assert!(cfg2_path.exists(), "new temp config must remain active");
+        assert!(
+            TcpStream::connect_timeout(&addr1, Duration::from_millis(250)).is_err(),
+            "replaced brain port must be closed"
+        );
+        verify_owner_session(addr2, Some(&tok2)).expect("replacement session.create");
+        drop(l3);
+
+        // Orderly shutdown closes stdin and exits the pinned v0.3.1 brain cleanly.
+        let report = orderly_shutdown(&tracker, &pool, Duration::from_secs(3));
+        assert_eq!(report.remaining_workers, 0);
+        assert!(
+            report
+                .stop_outcome
+                .as_ref()
+                .is_some_and(StopOutcome::confirmed_exited),
+            "expected confirmed exit, got {:?}",
+            report.stop_outcome
+        );
+        assert!(!cfg2_path.exists(), "replacement config removed on stop");
+        assert!(
+            TcpStream::connect_timeout(&addr2, Duration::from_millis(250)).is_err(),
+            "stopped brain port must be closed"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

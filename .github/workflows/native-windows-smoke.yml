@@ -22,8 +22,54 @@ concurrency:
   group: native-smoke-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  runtime-v031:
+    # Download and verify the pinned official Freefall v0.3.1 MSI strictly as
+    # data (never executed) for no-credential Windows brain lifecycle testing.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install MSI extraction tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y msitools zip
+      - name: Fetch, verify SHA-256, and package Freefall v0.3.1 brain as data
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          MSI="$WORK/Freefall-windows-x64.msi"
+          curl -fsSL -o "$MSI" "https://github.com/walidboulanouar/freefall/releases/download/v0.3.1/Freefall-windows-x64.msi"
+          echo "b77bcde14680b6ed3bdc911cbbb604e88d149e8f4d581507bfbb9a40cf45cddc  $MSI" | sha256sum -c -
+          EXTRACT="$WORK/extracted"
+          mkdir -p "$EXTRACT"
+          msiextract -C "$EXTRACT" "$MSI" >/dev/null
+          mapfile -t PYEXES < <(find "$EXTRACT" -type f -path '*/brain/python/python.exe')
+          if [ "${#PYEXES[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 brain/python/python.exe, found ${#PYEXES[@]}" >&2
+            printf '%s\n' "${PYEXES[@]}" >&2
+            exit 1
+          fi
+          PYDIR="$(dirname "${PYEXES[0]}")"
+          BRAINDIR="$(dirname "$PYDIR")"
+          for req in python.exe python313.dll python313.zip python313._pth Lib/site-packages/freefall/cli.py; do
+            test -f "$PYDIR/$req" || { echo "Missing required runtime file: $req" >&2; exit 1; }
+          done
+          STAGE="$WORK/stage"
+          mkdir -p "$STAGE"
+          cp -a "$BRAINDIR" "$STAGE/brain"
+          mkdir -p "${{ github.workspace }}/runtime-artifact"
+          (cd "$STAGE" && zip -qr "${{ github.workspace }}/runtime-artifact/freefall-v0.3.1-brain.zip" brain)
+          ls -lh "${{ github.workspace }}/runtime-artifact/freefall-v0.3.1-brain.zip"
+      - name: Upload verified runtime artifact (short retention, no credentials)
+        uses: actions/upload-artifact@v4
+        with:
+          name: freefall-v0.3.1-brain
+          path: ${{ github.workspace }}/runtime-artifact/freefall-v0.3.1-brain.zip
+          retention-days: 1
+          if-no-files-found: error
   native-smoke:
     # Fresh hosted Windows machine only. Never run on a personal workstation.
+    needs: runtime-v031
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -33,6 +79,26 @@ jobs:
       - uses: actions/checkout@v4
       - name: Stable Rust
         run: rustup toolchain install stable --profile minimal
+      - name: Download verified Freefall v0.3.1 brain artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: freefall-v0.3.1-brain
+          path: ${{ github.workspace }}/runtime-v031-zip
+      - name: Unpack pinned runtime (no installer execution)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = "${{ github.workspace }}/runtime-v031"
+          Expand-Archive -LiteralPath "${{ github.workspace }}/runtime-v031-zip/freefall-v0.3.1-brain.zip" -DestinationPath $dest -Force
+          $py = Join-Path $dest "brain/python/python.exe"
+          if (-not (Test-Path -LiteralPath $py -PathType Leaf)) {
+            throw "Pinned runtime python.exe missing at $py"
+          }
+          "JAYFLOW_TEST_BRAIN_PYTHON=$py" >> $env:GITHUB_ENV
+      - name: Pinned Freefall v0.3.1 ephemeral brain lifecycle smoke (no credentials)
+        env:
+          JAYFLOW_BRAIN_E2E: '1'
+        run: cargo +stable test --locked pinned_runtime_ephemeral_brain_roundtrip_reuse_replace_and_shutdown -- --exact --nocapture --test-threads=1
       - name: Native primary monitor capture (no images uploaded)
         run: cargo +stable test --locked --manifest-path vendor/freefall/clients/Cargo.toml -p freefall-windows --test e2e_windows full_screen_capture_sends_the_primary_display -- --exact --nocapture --test-threads=1
       - name: Actual foreground focus, Unicode input and password rejection (fixture)
