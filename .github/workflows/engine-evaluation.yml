@@ -1,0 +1,25 @@
+name: Native engine evaluation (read-only)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/engine-evaluation.yml'
+      - 'tools/engine_eval/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-readiness:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [deskdive, zerodrag]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect actual synthetic native window through pinned engine (no model or secrets)
+        env:
+          JAYFLOW_ENGINE_EVAL: '1'
+        run: python tools/engine_eval/probe_windows.py ${{ matrix.candidate }}

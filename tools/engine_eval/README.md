@@ -1,0 +1,30 @@
+# Rebuild engine evaluation (#30)
+
+This comparison is deliberately limited to **actual read-only Windows native
+readiness**: boot a disposable synthetic Windows form and ask the official
+pinned engine for a real window/UIA observation. It uses no provider
+credentials, screenshots, microphone, personal desktop, external model, input
+injection, or third-party install scripts. The separate GitHub Windows runner
+has read-only repository permission, does not persist checkout credentials,
+and receives exact release hashes. Logs contain only observation markers as
+boolean results, not window names, screenshots or full MCP payloads. GitHub
+release binaries are unsigned; the pin checks integrity, not a publisher
+signature or a security guarantee. The runner is disposable. Do not run this
+tool on the maintainer's own PC.
+
+A successful observation is useful: it shows the native API actually
+communicated with an engine and saw the synthetic window and element.
+A handshake, build or green job alone is not a real goal pass; the probe
+exits nonzero if the expected evidence is missing. This does not exercise
+actual input, approvals, hosted planning, visual grounding or creative tasks.
+If CI has no interactive desktop, report BLOCKED, not "engine failed".
+
+Next-stage acceptance for candidate versions, same isolated desktop and
+same real model route: natural-language requests without click/URL hints;
+verify actual visible output/artifact, run each five times. Test new tab
+website, blank Notepad typing, exact Calculator result, cross-app task,
+physical takeover/Stop, proof that unsafe/unknown input remains blocked,
+optional creative goal only once core passes. Measure wall time, idle/peak
+RAM, disk and success. Do not configure a real API key in public CI; an
+authorized private Windows/model test environment is required. No direct
+user testing requested until there is a concrete next milestone.
