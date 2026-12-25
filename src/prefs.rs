@@ -383,11 +383,6 @@ fn load_key_in(
     Ok(None)
 }
 
-#[cfg(test)]
-pub fn save_key(provider: Provider, key: &str) -> Result<(), String> {
-    save_key_with(&dir()?, provider, key, encrypt)
-}
-
 fn save_key_with(
     dir: &Path,
     provider: Provider,
