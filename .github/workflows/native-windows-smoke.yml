@@ -96,9 +96,24 @@ jobs:
           }
           "JAYFLOW_TEST_BRAIN_PYTHON=$py" >> $env:GITHUB_ENV
       - name: Pinned Freefall v0.3.1 ephemeral brain lifecycle smoke (no credentials)
+        shell: pwsh
         env:
           JAYFLOW_BRAIN_E2E: '1'
-        run: cargo +stable test --locked pinned_runtime_ephemeral_brain_roundtrip_reuse_replace_and_shutdown -- --exact --nocapture --test-threads=1
+        run: |
+          $test = 'brain_pool::tests::pinned_runtime_ephemeral_brain_roundtrip_reuse_replace_and_shutdown'
+          $ErrorActionPreference = 'Continue'
+          $lines = cargo +stable test --locked $test -- --exact --nocapture --test-threads=1 2>&1
+          $exit = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($exit -ne 0) { exit $exit }
+          $text = ($lines | ForEach-Object { "$_" })
+          if (-not ($text | Select-String -SimpleMatch "test $test ... ok")) {
+            throw "Expected test did not run: $test"
+          }
+          if ($text | Select-String -SimpleMatch "skipped:") {
+            throw "Pinned runtime smoke test skipped instead of running"
+          }
       - name: Native primary monitor capture (no images uploaded)
         run: cargo +stable test --locked --manifest-path vendor/freefall/clients/Cargo.toml -p freefall-windows --test e2e_windows full_screen_capture_sends_the_primary_display -- --exact --nocapture --test-threads=1
       - name: Actual foreground focus, Unicode input and password rejection (fixture)
