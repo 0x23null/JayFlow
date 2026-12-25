@@ -38,3 +38,12 @@ arbitrary shell commands or approval bypasses. If the browser is unavailable,
 the engine refuses, needs approval or no verified title is seen, report
 BLOCKED_OR_FAIL. This is a native execution test, not a substitute for real
 high-level planning and complex app work.
+
+Run 51863658859 (`c56adac`) observed DeskDive's first request reach the
+loopback server, but no matching visible title; ZeroDrag declined the first
+request under RequestReview. Neither passed the two-step gate. A subsequent
+probe distinguishes DeskDive's explicit execution status from RPC acceptance
+(review/planned responses stop), waits for delayed browser startup, reads
+full active-window metadata plus an independent visible Windows HWND title,
+and reports each marker separately. Disposable browser-cache cleanup does
+not obscure the result. Neither candidate is yet validated for actual AI goals.

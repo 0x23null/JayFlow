@@ -4,6 +4,8 @@ Only a disposable GitHub Windows runner may run this. Both candidate
 engines receive fixed local HTTP URLs under their normal attended review
 policy. We do not attempt to bypass approval or browser first-run screens.
 """
+import ctypes
+from ctypes import wintypes
 import http.server
 import json
 import os
@@ -16,6 +18,41 @@ import threading
 import time
 
 from probe_windows import CANDIDATES, Rpc, fetch, isolated_env
+
+
+def deskdive_status(response):
+    """Result status is distinct from JSON-RPC acceptance (review is not execution)."""
+    data = response.get("structuredContent", {})
+    status = data.get("status", "unknown") if isinstance(data, dict) else "unknown"
+    if status not in {"executed", "verified", "applied_unverified", "reviewing", "planned", "nack", "failed"}:
+        status = "unknown"
+    return status
+
+
+def native_title_seen(title):
+    """Independent, visible HWND title check; never log unrelated window titles."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    found = False
+
+    @callback_type
+    def inspect(hwnd, _):
+        nonlocal found
+        if user32.IsWindowVisible(hwnd):
+            text = ctypes.create_unicode_buffer(1024)
+            user32.GetWindowTextW(hwnd, text, len(text))
+            if title in text.value:
+                found = True
+        return True
+
+    user32.EnumWindows(inspect, 0)
+    return found
 
 
 def test(candidate, root):
@@ -71,7 +108,7 @@ def test(candidate, root):
             return rpc.call("tools/call", {"name":"zerodrag_list_windows","arguments":{}},timeout=20)
 
         for i,(path,title) in enumerate(pages.items(),1):
-            result = {"step":i,"request_ack":False,"http_seen":False,"visible_title_seen":False}
+            result = {"step":i,"request_ack":False,"http_seen":False,"visible_title_seen":False,"engine_title_seen":False,"os_title_seen":False}
             report["steps"].append(result)
             url = f"http://127.0.0.1:{port}{path}"
             prior = observe(pixels=candidate=="deskdive")
@@ -85,6 +122,10 @@ def test(candidate, root):
             else:
                 response = rpc.call("tools/call", {"name":"zerodrag_fast_action","arguments":{"command":f"open {url}"}},timeout=25)
             result["request_ack"] = not response.get("isError",False)
+            if candidate == "deskdive":
+                status = deskdive_status(response)
+                result["engine_status"] = status
+                result["request_ack"] &= status in {"executed","verified","applied_unverified"}
             # Do not automatically retry a refusal or confirmation request.
             if not result["request_ack"]:
                 result["blocked"]="action refused or needs review"
@@ -95,10 +136,17 @@ def test(candidate, root):
                 if result["http_seen"]:
                     break
                 time.sleep(1)
-            for _ in range(3):
-                subsequent = observe()
-                if not subsequent.get("isError",False) and title in json.dumps(subsequent,ensure_ascii=False):
-                    result["visible_title_seen"]=True
+            for _ in range(12):
+                # Full DeskDive observation includes actual active-window metadata;
+                # semantic-only observation may omit this field. No images logged.
+                subsequent = observe(pixels=candidate=="deskdive")
+                if not subsequent.get("isError",False):
+                    metadata = [part.get("text", "") for part in subsequent.get("content", [])
+                                if part.get("type") == "text"]
+                    result["engine_title_seen"] |= any(title in item for item in metadata)
+                result["os_title_seen"] |= native_title_seen(title)
+                result["visible_title_seen"] = result["engine_title_seen"] and result["os_title_seen"]
+                if result["visible_title_seen"]:
                     break
                 time.sleep(1)
             if not (result["http_seen"] and result["visible_title_seen"]):
@@ -130,6 +178,8 @@ if __name__=="__main__":
     candidate=sys.argv[1]
     if candidate not in CANDIDATES:
         raise SystemExit("Unknown pinned engine.")
-    with tempfile.TemporaryDirectory(prefix="jayflow-nav-eval-") as d:
+    # The browser owns profile files until it exits. The CI VM is disposable;
+    # do not kill unrelated browser processes or hide the actual test result.
+    with tempfile.TemporaryDirectory(prefix="jayflow-nav-eval-", ignore_cleanup_errors=True) as d:
         if not test(candidate,pathlib.Path(d)):
             raise SystemExit(2)
