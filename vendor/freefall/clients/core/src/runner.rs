@@ -138,6 +138,9 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     start_time: 1,
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
+/// Explicit GUI cancellation result, distinct from successful task completion.
+const USER_STOPPED: &str = "Stopped by you.";
+const USER_STOPPED_LOG: &str = "stopped: user cancellation";
 /// Brain errors that refuse the request itself: the model has no key, a
 /// scripted demo model was asked to act outside dry-run, or the model spec
 /// can never work (a vendor with no model, public #2487).
@@ -248,14 +251,29 @@ pub fn run_with_output(
     a: &Args,
     backends: Backends,
     hooks: RunHooks,
-    output: impl FnMut(String),
+    mut output: impl FnMut(String),
 ) -> Result<(), String> {
-    run_with_gui_consent(client_name, a, backends, hooks, false, output)
+    // Preserve the upstream headless CLI's successful exit on an intentional
+    // stop and its historical diagnostic, but do not conflate these in GUI
+    // calls to run_with_gui_consent.
+    let outcome = run_with_gui_consent(client_name, a, backends, hooks, false, |line| {
+        output(if line == USER_STOPPED_LOG {
+            "stopped: Esc pressed twice".into()
+        } else {
+            line
+        });
+    });
+    match outcome {
+        Err(ref why) if why == USER_STOPPED => Ok(()),
+        other => other,
+    }
 }
 
 /// A desktop GUI may offer Drive only after an explicit per-task approval.
 /// A real capture consent gate and an authenticated owned brain are required;
 /// the normal headless runner still cannot enable Drive.
+/// Intentional user cancellation returns a distinct error to the GUI, so a
+/// stopped task never appears as successfully completed.
 pub fn run_with_gui_consent(
     client_name: &str,
     a: &Args,
@@ -378,7 +396,9 @@ pub fn run_with_gui_consent(
         output(format!("say: {s}"));
     }
     if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+        // Both the GUI Stop control and physical Esc can reach the same
+        // stop monitor. Report what we know instead of guessing the gesture.
+        output(USER_STOPPED_LOG.into());
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -433,10 +453,9 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
-/// Answer the brain until the task ends. `Ok` when it is done or the user
-/// pressed Esc twice (their own stop, reported as a line); an error when the
-/// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
-/// huge `--seconds` never overflows an `Instant`.
+/// Answer the brain until the task ends. `Ok` only when the brain reports done;
+/// a user stop is a distinct cancellation result, and brain stops/timeouts are
+/// errors. Polls take the remaining budget so a huge budget never overflows.
 #[cfg(test)]
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
@@ -458,18 +477,26 @@ fn wait_for_task_stream<T: Transport>(
     let mut count = 0usize;
     let mut last_error: Option<String> = None;
     loop {
+        // A user stop takes precedence over a successful brain reply and
+        // concurrent transport error. The client marks stopped before sending
+        // the NACK, and still releases held input through the original path.
+        if c.stopped() {
+            return Err(USER_STOPPED.into());
+        }
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
             break;
         }
-        c.poll_user()?;
+        let polled = c.poll_user();
         if c.stopped() {
-            return Ok(());
+            return Err(USER_STOPPED.into());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        polled?;
+        let pumped = c.pump(remaining.min(Duration::from_millis(100)));
         if c.stopped() {
-            return Ok(()); // Esc twice while a batch ran
+            return Err(USER_STOPPED.into()); // Esc twice while a batch ran
         }
+        let event = pumped?;
         let fresh_action = c.results.len() > count;
         for result in c.results.iter().skip(count) {
             output(format!("action: {}", if result.ok {"acknowledged"} else {"refused"}));
@@ -510,6 +537,55 @@ fn wait_for_task_stream<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_cancel_before_pump_never_reports_success() {
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::mem_pair;
+        let (transport, _brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let esc = |t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t };
+        // Same monitored sequence as physical Esc twice or GUI Stop.
+        c.set_user_monitor(Box::new(move || vec![esc(1.0), esc(1.3)]));
+        let result = wait_for_task(&mut c, Duration::from_secs(1), || Duration::ZERO);
+        assert_eq!(result, Err(USER_STOPPED.into()));
+        assert!(c.stopped());
+    }
+
+    #[test]
+    fn gui_cancel_during_command_pump_never_reports_success() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::{mem_pair, Transport};
+        use serde_json::json;
+        let (transport, mut brain) = mem_pair();
+        let (backends, handles) = fakes::backends(None);
+        let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 0.0, 1,
+            &json!({"cmds":[{"cmd_id":"c_1","line":"type hello"}]}))).unwrap();
+        let mut polls = 0;
+        c.set_user_monitor(Box::new(move || {
+            polls += 1;
+            if polls == 2 {
+                [1.0, 1.1].map(|t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t }).to_vec()
+            } else { Vec::new() }
+        }));
+        assert_eq!(wait_for_task(&mut c, Duration::from_secs(1), || Duration::ZERO), Err(USER_STOPPED.into()));
+        assert!(c.stopped());
+        assert!(handles.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn gui_already_cancelled_beats_timeout() {
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::mem_pair;
+        let (transport, _brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        for t in [1.0, 1.1] {
+            c.on_user_event(UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t }).unwrap();
+        }
+        assert_eq!(wait_for_task(&mut c, Duration::ZERO, || Duration::ZERO), Err(USER_STOPPED.into()));
+    }
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
