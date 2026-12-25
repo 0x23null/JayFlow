@@ -251,7 +251,9 @@ fn windows_interaction_prompt<'a>(
     original: &'a str,
 ) -> std::borrow::Cow<'a, str> {
     let scope = match mode {
-        Mode::Drive => "",
+        Mode::Drive => {
+            "For a request to open a website, prefer the browser already visibly open. Create a new tab and navigate to the requested website using the browser address field; preserve existing tabs and their content. Do not detour through Windows Start/Search when a suitable browser is already available. If no browser is available, choose the ordinary safe browser-opening path. "
+        }
         Mode::Background => {
             "Remain in the selected app only; do not switch apps or move the user's pointer. "
         }
@@ -716,6 +718,18 @@ mod tests {
         assert!(prompt.ends_with(original));
         assert!(prompt.contains("do not add a trailing Return/Space"));
         assert!(prompt.contains("Command acknowledgments alone are not proof of success"));
+    }
+    #[test]
+    fn drive_prefers_existing_browser_without_reusing_personal_tabs() {
+        let prompt = windows_interaction_prompt(Mode::Drive, "", "Mở một website");
+        assert!(prompt.contains("prefer the browser already visibly open"));
+        assert!(prompt.contains("Create a new tab"));
+        assert!(prompt.contains("preserve existing tabs and their content"));
+        assert!(prompt.contains("Do not detour through Windows Start/Search"));
+        assert!(
+            !windows_interaction_prompt(Mode::Background, "", "Mở một website")
+                .contains("Create a new tab")
+        );
     }
     #[test]
     fn background_receives_focus_guidance_without_expanding_scope() {
