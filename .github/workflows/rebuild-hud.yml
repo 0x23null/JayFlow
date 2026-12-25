@@ -38,9 +38,21 @@ jobs:
           git apply ../jayflow/rebuild/deskdive/native-hud.patch
           if ($LASTEXITCODE -ne 0) { throw 'Patch apply failed' }
       - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: engine -> target
+          key: jayflow-native-rebuild
       - name: Run reply layout and outcome tests (not model QA)
         working-directory: engine
+        env:
+          JAYFLOW_HUD_PREVIEW_DIR: ${{ github.workspace }}/hud-previews
         run: cargo test --locked --lib jayflow_reply
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-renderer-synthetic-previews
+          path: hud-previews/*.png
+          if-no-files-found: error
+          retention-days: 7
       - name: Build actual Windows native executable (not released)
         working-directory: engine
         run: cargo build --locked --bin deskdive

@@ -15,13 +15,19 @@ header. The full reply remains available in the existing assistant panel.
 The preview is only eligible when idle, with no active trusted review,
 sharing or recording; no raw response logging or persistent history.
 
-This is the first implementation step for #31. It is not Skydive parity,
-not an AIO release, not yet an independently tested local-brain response or
-provider configuration. The native renderer's reply projection currently
-covers the upstream AgentShell reply path. The actual LocalBrain response
-projection, native control tests, complete response scrolling, settings
-simplification, accessibility, Windows screenshots and real-model QA still
-need implementation/evidence. The same UI must work with interchangeable
+This prototype also wires the actual LocalBrain's scoped native text-turn
+terminal answer into the foreground projection. It checks the same generation,
+local text origin, native surface, outcome, and protected-entry state; clears
+on new turns, generation retirement, protected handoff and destination changes.
+It does not expose the answer through general status/events or store it on disk.
+The response card and primary text-prompt hit region are display-only/local
+interaction changes; no new action or approval authority.
+
+This remains an experimental branch, not Skydive parity or AIO release.
+Actual provider/model task, native input, full response scroll experience,
+settings simplification, accessibility and real Windows screenshot acceptance
+still need evidence. The CI previews are PNGs from the production renderer
+with synthetic text, not screenshots of a live user/model task. The same UI must work with interchangeable
 providers, not a second active engine. Keep visible Stop and fail-closed review.
 
 Apply in a separate checkout at the exact upstream commit and run

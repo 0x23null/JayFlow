@@ -1,5 +1,119 @@
+diff --git a/src/control/owner.rs b/src/control/owner.rs
+index 98a82e6..cbeb5e6 100644
+--- a/src/control/owner.rs
++++ b/src/control/owner.rs
+@@ -407,6 +407,8 @@ pub(super) struct Owner {
+     still_notice: Option<(StillExportNotice, Instant)>,
+     active_command: Option<ToolCall>,
+     hud_command: Option<Arc<str>>,
++    /// Ephemeral foreground response from a native local-text turn only.
++    hud_local_reply: Option<crate::overlay::AssistantReply>,
+     hud_seq: Arc<AtomicU64>,
+     has_partial: bool,
+     voice_revision: u64,
+@@ -623,6 +625,7 @@ impl Owner {
+             still_notice: None,
+             active_command: None,
+             hud_command: None,
++            hud_local_reply: None,
+             hud_seq: Arc::default(),
+             has_partial: false,
+             voice_revision: 0,
+@@ -1481,13 +1484,26 @@ impl Owner {
+ 
+     fn hud_context(&self) -> HudContext {
+         HudContext {
+-            foreground: self.shell_status().map(|status| {
+-                crate::overlay::Foreground::new(
+-                    &status,
++            foreground: if self.binding.kind == SurfaceKind::Native
++                && !self.shell_selected()
++                && !self.protected_input
++                && matches!(self.status.state, Ready | Listening)
++                && self.active_tap.borrow().is_none()
++                && let Some(reply) = &self.hud_local_reply
++            {
++                Some(crate::overlay::Foreground::local_reply(
+                     self.foreground.0.clone(),
+-                    self.shell.hud_reply(),
+-                )
+-            }),
++                    reply.clone(),
++                ))
++            } else {
++                self.shell_status().map(|status| {
++                    crate::overlay::Foreground::new(
++                        &status,
++                        self.foreground.0.clone(),
++                        self.shell.hud_reply(),
++                    )
++                })
++            },
+             review: Some(self.review_status()),
+             handoff_stop_failed: self.handoff_stop_failed,
+             annotations: self.annotations.clone(),
+diff --git a/src/control/owner/session.rs b/src/control/owner/session.rs
+index 6a7beb0..efd85d6 100644
+--- a/src/control/owner/session.rs
++++ b/src/control/owner/session.rs
+@@ -294,6 +294,7 @@ impl Owner {
+         self.status.observation_id = None;
+         self.review_observation = None;
+         self.hud_command = None;
++        self.hud_local_reply = None;
+         self.release_hold();
+     }
+ 
+@@ -409,6 +410,7 @@ impl Owner {
+         self.audio_queue.clear();
+         self.clear_playback();
+         self.hud_command = None;
++        self.hud_local_reply = None;
+         self.instant_turn = false;
+         self.takeover_until = None;
+         self.remote.semantic = None;
+@@ -808,6 +810,7 @@ impl Owner {
+ 
+     pub(super) fn begin_turn_until(&mut self, deadline: Instant) {
+         if self.turn.is_none() {
++            self.hud_local_reply = None;
+             self.motion.clear();
+             self.still_notice = None;
+             self.turn_id += 1;
+@@ -921,6 +924,19 @@ impl Owner {
+             self.report.failure = None;
+         }
+         if let Some(t) = &turn {
++            if !shell
++                && !self.protected_input
++                && self.binding.kind == SurfaceKind::Native
++                && self.command_origin == Some(CommandOrigin::LocalText)
++                && matches!(self.status.state, Ready | Listening)
++                && t.generation_id == self.status.generation_id
++                && t.origin.session_id == self.status.session_id
++                && self.report.failure.is_none()
++                && self.active_tap.borrow().is_none()
++            {
++                self.hud_local_reply =
++                    crate::overlay::AssistantReply::from_text(self.report.outcome, &t.answer);
++            }
+             if !shell
+                 && !self.protected_input
+                 && !matches!(
+diff --git a/src/control/owner/shell.rs b/src/control/owner/shell.rs
+index c43122a..59b9356 100644
+--- a/src/control/owner/shell.rs
++++ b/src/control/owner/shell.rs
+@@ -293,6 +293,7 @@ impl Owner {
+                     self.config.prompt_target = PromptTarget::AgentShell;
+                 }
+                 self.dialogue = None;
++                self.hud_local_reply = None;
+                 self.shell.hud_request = None;
+                 self.shell.generation += 1;
+                 self.shell.resume = None;
 diff --git a/src/overlay/foreground.rs b/src/overlay/foreground.rs
-index 75dba99..5bd273d 100644
+index 75dba99..ebcbb6b 100644
 --- a/src/overlay/foreground.rs
 +++ b/src/overlay/foreground.rs
 @@ -42,7 +42,10 @@ pub(crate) fn shell_notice(status: &ShellStatus) -> MsgKey {
@@ -26,14 +140,33 @@ index 75dba99..5bd273d 100644
                  ),
              text: Some(text),
              error: None,
-@@ -86,11 +89,30 @@ impl AssistantReply {
+@@ -66,6 +69,18 @@ impl AssistantReply {
+         else {
+             return None;
+         };
++        Self::from_text(*outcome, text)
++    }
++
++    /// Local text replies are published only by the native Owner after a
++    /// bound turn settles. No tool output or protected entry is projected.
++    pub(crate) fn from_text(outcome: CommandOutcome, text: &str) -> Option<Self> {
++        if !matches!(
++            outcome,
++            CommandOutcome::Completed | CommandOutcome::Planned | CommandOutcome::AppliedUnverified
++        ) {
++            return None;
++        }
+         const LIMIT: usize = 32 * 1024;
+         let mut clean = String::with_capacity(text.len().min(LIMIT));
+         for g in text.graphemes(true) {
+@@ -86,11 +101,30 @@ impl AssistantReply {
                  }
              }
          }
 -        (!clean.trim().is_empty()).then(|| Self(Arc::from(clean)))
 +        (!clean.trim().is_empty()).then(|| Self {
 +            text: Arc::from(clean),
-+            outcome: *outcome,
++            outcome,
 +        })
      }
  
@@ -59,7 +192,23 @@ index 75dba99..5bd273d 100644
      }
  
      pub(super) fn preview(&self) -> &str {
-@@ -132,3 +154,38 @@ impl Foreground {
+@@ -117,6 +151,15 @@ pub struct Foreground {
+ }
+ 
+ impl Foreground {
++    pub(crate) fn local_reply(select: mpsc::Sender<PromptTarget>, reply: AssistantReply) -> Self {
++        Self {
++            target: PromptTarget::LocalBrain,
++            notice: MsgKey::StatusReady,
++            reply: Some(reply),
++            select,
++        }
++    }
++
+     pub fn new(
+         status: &ShellStatus,
+         select: mpsc::Sender<PromptTarget>,
+@@ -132,3 +175,38 @@ impl Foreground {
          }
      }
  }
@@ -99,7 +248,7 @@ index 75dba99..5bd273d 100644
 +    }
 +}
 diff --git a/src/overlay/layout.rs b/src/overlay/layout.rs
-index c73d7e5..c7f4473 100644
+index c73d7e5..0564591 100644
 --- a/src/overlay/layout.rs
 +++ b/src/overlay/layout.rs
 @@ -212,6 +212,7 @@ pub struct PillLayout {
@@ -118,7 +267,15 @@ index c73d7e5..c7f4473 100644
              locale: options.locale,
              muted: false,
              sharing: false,
-@@ -594,10 +596,56 @@ impl PillLayout {
+@@ -393,6 +395,7 @@ impl PillLayout {
+             let paused = *state == PillState::Paused;
+             let mut labels = [
+                 StatusReady,
++                PlaceholderInput,
+                 StatusListening,
+                 StatusMicMuted,
+                 StatusRunning,
+@@ -594,10 +597,56 @@ impl PillLayout {
          );
      }
  
@@ -178,7 +335,57 @@ index c73d7e5..c7f4473 100644
      }
  
      pub(super) fn update_recording(&mut self, recording: &RecordingStatus) {
-@@ -919,6 +967,35 @@ mod tests {
+@@ -810,6 +859,27 @@ impl PillLayout {
+         }
+     }
+ 
++    fn editor_hit(&self, state: &PillState) -> Option<Rect> {
++        self.editor.map(|editor| {
++            if matches!(state, PillState::Ready) {
++                let left = self.status.x.min(editor.x);
++                let right = self
++                    .status
++                    .x
++                    .saturating_add_unsigned(self.status.width)
++                    .max(editor.x.saturating_add_unsigned(editor.width));
++                Rect {
++                    x: left,
++                    y: 0,
++                    width: right.abs_diff(left),
++                    height: self.face_height(),
++                }
++            } else {
++                editor
++            }
++        })
++    }
++
+     pub(super) fn interactive(&self, state: &PillState) -> InteractiveLayout {
+         let local_and_screen = |r: Rect| {
+             (
+@@ -823,7 +893,7 @@ impl PillLayout {
+         };
+         InteractiveLayout {
+             bounds: self.bounds,
+-            editor: self.editor,
++            editor: self.editor_hit(state),
+             resume: self.resume,
+             orb: self.orb,
+             stop: self.stop.map(local_and_screen),
+@@ -878,6 +948,12 @@ impl PillLayout {
+         if *state != PillState::Editing && hit(self.editor) {
+             return Some(BeginEdit);
+         }
++        if matches!(state, PillState::Ready)
++            && source == crate::desktop::InputSource::Physical
++            && hit(self.editor_hit(state))
++        {
++            return Some(BeginEdit);
++        }
+         None
+     }
+ }
+@@ -919,6 +995,60 @@ mod tests {
          }
      }
  
@@ -196,6 +403,31 @@ index c73d7e5..c7f4473 100644
 +        let stop = layout.stop;
 +        let editor = layout.editor;
 +        let header = layout.bounds;
++        let point = (
++            layout.status.x + 2,
++            layout.status.y + layout.status.height as i32 / 2,
++        );
++        assert!(matches!(
++            layout.hit_test(
++                &scene.pill,
++                point.0,
++                point.1,
++                Instant::now(),
++                crate::desktop::InputSource::Physical
++            ),
++            Some(OverlayEvent::BeginEdit)
++        ));
++        assert!(
++            layout
++                .hit_test(
++                    &scene.pill,
++                    point.0,
++                    point.1,
++                    Instant::now(),
++                    crate::desktop::InputSource::Synthetic
++                )
++                .is_none()
++        );
 +        layout.reserve_reply(&reply, &mut fonts);
 +        assert!(layout.reply_card.is_some());
 +        assert_eq!(layout.face_height(), header.height);
@@ -215,7 +447,7 @@ index c73d7e5..c7f4473 100644
      fn top_offset_moves_the_pill_below_a_notch() {
          let workspace = Rect {
 diff --git a/src/overlay/native.rs b/src/overlay/native.rs
-index acc33d5..20bd0dc 100644
+index acc33d5..84b9623 100644
 --- a/src/overlay/native.rs
 +++ b/src/overlay/native.rs
 @@ -1842,6 +1842,23 @@ impl<S: Surfaces> Hud<S> {
@@ -225,7 +457,7 @@ index acc33d5..20bd0dc 100644
 +            layout.clear_reply();
 +            // A reply remains a foreground-only view; never show it while
 +            // input is active, a trusted review is pending, or sharing/recording.
-+            let reply = if *state == PillState::Ready
++            let reply = if matches!(state, PillState::Ready | PillState::Listening)
 +                && !has_text
 +                && !moving
 +                && self.context.presentation == HudPresentation::None
@@ -264,37 +496,9 @@ index acc33d5..20bd0dc 100644
                  layout,
                  &self.options,
 diff --git a/src/overlay/render.rs b/src/overlay/render.rs
-index 2032d67..d600a9a 100644
+index 2032d67..5b7f2f1 100644
 --- a/src/overlay/render.rs
 +++ b/src/overlay/render.rs
-@@ -11,14 +11,14 @@ use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, S
- use super::*;
- use crate::i18n::{I18nCatalog, MsgKey};
- 
--const INK: Color = Color::rgb(244, 241, 234);
--const MUTED: Color = Color::rgb(194, 191, 184);
--const ACCENT: Color = Color::rgb(217, 78, 40);
-+const INK: Color = Color::rgb(245, 247, 250);
-+const MUTED: Color = Color::rgb(157, 167, 182);
-+const ACCENT: Color = Color::rgb(113, 155, 255);
- const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
- const GLASS_LINE: Color = Color::rgb(240, 249, 255);
- const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
- const DARK: Color = Color::rgba(20, 21, 24, 250);
--const RIM: Color = Color::rgb(116, 116, 119);
-+const RIM: Color = Color::rgb(66, 75, 91);
- const COAL: Color = Color::rgb(20, 21, 24);
- const AMBER: Color = Color::rgb(255, 211, 148);
- 
-@@ -81,7 +81,7 @@ pub(super) fn face(pixels: &mut Pixmap, radius_px: u32, s: f32, opacity: u8) {
-         Transform::identity(),
-         None,
-     );
--    fill(pixels, &inner, Color::rgba(20, 21, 24, opacity));
-+    fill(pixels, &inner, Color::rgba(14, 18, 26, opacity));
- }
- 
- pub(super) fn label_size(
 @@ -1223,7 +1223,11 @@ impl Renderer {
                          StatusStopped
                      } else {
@@ -308,11 +512,13 @@ index 2032d67..d600a9a 100644
                      }
                  }
                  PillState::Editing | PillState::Reviewing(_) => StatusEditing,
-@@ -1264,7 +1268,11 @@ impl Renderer {
+@@ -1264,7 +1268,13 @@ impl Renderer {
              } else if matches!(state, PillState::Ready | PillState::Listening)
                  && !layout.muted
                  && layout.notice.is_none()
 +                && layout.reply_card.is_none()
++                && !layout.sharing
++                && layout.recording.is_none()
                  && let Some(view) = foreground
 +                && (*state != PillState::Ready
 +                    || view.reply.is_some()
@@ -320,7 +526,7 @@ index 2032d67..d600a9a 100644
              {
                  let target = c.text(foreground::target_key(view.target));
                  let detail = view
-@@ -1306,6 +1314,67 @@ impl Renderer {
+@@ -1306,6 +1316,77 @@ impl Renderer {
                  );
              }
          }
@@ -328,6 +534,16 @@ index 2032d67..d600a9a 100644
 +            && let Some(reply) = foreground.and_then(|view| view.reply.as_ref())
 +        {
 +            let x = area.x;
++            let panel = Rect {
++                x: px(4.) as i32,
++                y: header as i32 + px(2.) as i32,
++                width: layout.bounds.width.saturating_sub(2 * px(4.)),
++                height: layout.bounds.height.saturating_sub(header + px(6.)),
++            };
++            if let Some(path) = rounded(panel, 12. * s) {
++                fill(&mut p, &path, Color::rgb(15, 23, 40));
++                stroke(&mut p, &path, Color::rgb(66, 89, 120), s);
++            }
 +            let title = Rect {
 +                x,
 +                y: header as i32 + px(2.) as i32,
@@ -339,7 +555,7 @@ index 2032d67..d600a9a 100644
 +            {
 +                AMBER
 +            } else {
-+                MUTED
++                Color::rgb(157, 190, 255)
 +            };
 +            self.text(
 +                &mut p,
@@ -388,3 +604,103 @@ index 2032d67..d600a9a 100644
          if let Some((area, text)) = &layout.review {
              let mut buffer =
                  wrap_text(&mut self.fonts, text, Some(area.width), s, Weight::SEMIBOLD);
+@@ -1620,6 +1701,99 @@ impl Renderer {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn jayflow_reply_native_renderer_states() {
++        use crate::control::CommandOutcome;
++        let mut renderer = Renderer::new();
++        let host = Rect {
++            x: 0,
++            y: 0,
++            width: 1280,
++            height: 720,
++        };
++        let (select, _) = tokio::sync::mpsc::channel(1);
++        let reply = |outcome| {
++            Foreground::local_reply(select.clone(), AssistantReply::from_text(outcome,
++                "I found the two documents. The total is 42.\nYou can open the preview to check the result.").unwrap())
++        };
++        let cases = [
++            ("idle", PillState::Ready, None),
++            ("typing", PillState::Editing, None),
++            ("working", PillState::Running, None),
++            (
++                "reply",
++                PillState::Ready,
++                Some(reply(CommandOutcome::Completed)),
++            ),
++            (
++                "unverified",
++                PillState::Ready,
++                Some(reply(CommandOutcome::AppliedUnverified)),
++            ),
++            ("stopped", PillState::Terminated, None),
++        ];
++        let mut rendered = Vec::new();
++        for (name, state, view) in cases {
++            let scene = Scene {
++                revision: 1,
++                bounds: host,
++                shapes: vec![],
++                pill: state.clone(),
++            };
++            let mut layout = PillLayout::live_with_fonts(
++                &scene,
++                host,
++                HudOptions::default(),
++                &HudPresentation::None,
++                &mut renderer.fonts,
++            );
++            if let Some(reply) = view.as_ref().and_then(|v| v.reply.as_ref()) {
++                layout.speech_width(1.);
++                layout.reserve_reply(reply, &mut renderer.fonts);
++                assert!(layout.reply_card.is_some());
++            }
++            let pix = renderer
++                .pill_content(
++                    &state,
++                    &layout,
++                    if name == "typing" {
++                        "Open the calculator"
++                    } else {
++                        ""
++                    },
++                    None,
++                    None,
++                    view.as_ref(),
++                )
++                .unwrap();
++            assert!(pix.width() > 0 && pix.height() > 0);
++            if let Some(root) = std::env::var_os("JAYFLOW_HUD_PREVIEW_DIR") {
++                let root = std::path::PathBuf::from(root);
++                std::fs::create_dir_all(&root).unwrap();
++                let mut straight = pix.data().to_vec();
++                for p in straight.chunks_exact_mut(4) {
++                    let a = u32::from(p[3]);
++                    if a > 0 {
++                        for c in &mut p[..3] {
++                            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
++                        }
++                    }
++                }
++                image::save_buffer(
++                    root.join(format!("{name}.png")),
++                    &straight,
++                    pix.width(),
++                    pix.height(),
++                    image::ColorType::Rgba8,
++                )
++                .unwrap();
++            }
++            rendered.push(pix);
++        }
++        assert!(rendered[3].height() > rendered[0].height());
++        assert_ne!(rendered[3].data(), rendered[4].data());
++    }
++
+     use super::*;
+ 
+     fn cards(summary: &str) -> [(PillState, HudPresentation); 1] {
