@@ -16,7 +16,9 @@ maintainer's UX milestone check.
   checks, recorded separately.
 - Evidence per run: app version + commit, Windows version, DPI scale,
   task prompt, stage timings (run press -> first action -> done),
-  diagnostic log (sanitized), screenshot before/after, pass/fail per case.
+  sanitized diagnostic log, pass/fail per case. Screenshots are NOT
+  uploaded by default; only harmless isolated-fixture images with explicit
+  scope may be attached, never personal screenshots or raw logs.
 - A skipped case is reported as blocked with the reason, never as pass.
   If the runner has no interactive desktop, the whole tier is blocked.
 
@@ -50,6 +52,10 @@ maintainer's UX milestone check.
 | D8 | User moves mouse / types during Drive | Agent yields; user input wins; no fighting for cursor |
 | D9 | Click target behind the collapsed pill (browser tab at top edge) | Not falsely blocked, or planner avoids the pill zone |
 | D10 | Repeat D1 five times in a row | 5/5 pass; timings recorded |
+| D11 | Return/Space after typing in a verified text field | Fresh focus check at the action boundary; Return executes only with explicit per-action approval when it may submit/send/execute; never auto-confirmed |
+| D12 | Focus unknown or stale (focus changed after last report) before typing/Return | Action pauses for a fresh report or explicit approval; unknown focus is never treated as safe |
+| D13 | Cancel/timeout during consent or per-action approval | Deny on timeout; task stops safely; held keys released; no partial input |
+| D14 | Remembered consent reuse (same recipient/scope) vs changed recipient | Reuse only within the remembered scope; changed recipient/scope asks again |
 
 ## Runtime / install cases
 
@@ -76,3 +82,19 @@ maintainer's UX milestone check.
       type a paragraph, save under a given name).
 - [ ] Failures found on the way have their own issues with stage + log.
 - [ ] Results recorded in docs/PROJECT_CONTEXT.md with date, version, model.
+
+## Existing evidence vs proposed cases (as of 0.2.3)
+
+Already observed, do not re-claim as new:
+
+- PR #14 native Windows run 51841030421 passed 4 fixture tests: capture,
+  actual UIA/Unicode/password checks, Background acting, Esc hooks. This
+  proves those fixture paths only; it does not prove the G/B/D/R cases
+  above end to end.
+- Maintainer confirmed one real 0.2.3 task: Notepad opened and typed
+  successfully.
+- A subsequent task stopped at Return confirmation with unknown focused
+  element (#16). That failure is why D11-D13 exist; PlainText at one
+  moment is not proof Return is safe.
+
+Everything else in the tables is proposed until a run records it.
