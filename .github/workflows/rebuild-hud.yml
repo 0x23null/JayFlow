@@ -1,0 +1,46 @@
+name: Rebuild native HUD (experimental)
+on:
+  pull_request:
+    paths:
+      - 'rebuild/deskdive/**'
+      - '.github/workflows/rebuild-hud.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-native-build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: jayflow
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lymvista/DeskDive
+          ref: 9a5fb9011aed3fc96e622193b4cd1970949c69d7
+          persist-credentials: false
+          path: engine
+      - name: Verify exact source and apply patch
+        shell: pwsh
+        working-directory: engine
+        run: |
+          if ((git rev-parse HEAD) -ne '9a5fb9011aed3fc96e622193b4cd1970949c69d7') { throw 'Source mismatch' }
+          git config core.autocrlf false
+          git checkout-index --all --force
+          if ($LASTEXITCODE -ne 0) { throw 'Source checkout failed' }
+          git apply --check ../jayflow/rebuild/deskdive/native-hud.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
+          git apply ../jayflow/rebuild/deskdive/native-hud.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch apply failed' }
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a
+      - name: Run reply layout and outcome tests (not model QA)
+        working-directory: engine
+        run: cargo test --locked --lib jayflow_reply
+      - name: Build actual Windows native executable (not released)
+        working-directory: engine
+        run: cargo build --locked --bin deskdive
