@@ -18,7 +18,11 @@ releases 0.2.x until the maintainer approves a minor/major bump.
 - [x] Actual 0.2.2 test isolated a second layer: brain refused before typing
   because it never got protocol v1 client.state.ax_focus. 0.2.3 supplies
   real focus report and restores previous foreground after consent.
-- [ ] Retest on real Windows; no success claim until verified.
+- [x] Actual v0.2.3 Windows retest: maintainer confirmed Notepad opened and text was entered without obvious errors (one task).
+- [ ] Verify remaining real-Windows acceptance: Guide, private app, Stop and consent reuse.
+- [ ] Make native Windows CI fixture reliable: capture, foreground focus,
+  Unicode input and secure-field denial, Background input, Esc hooks.
+  Distinct from real model/Notepad E2E. See native-windows-smoke.yml.
 - [ ] Validate harmless tasks end-to-end on Windows 11: open Notepad, type
   test text into a blank document, stop mid-task, switch target, verify no
   off-target input and credentials/own overlay protected. Test guide (no input).

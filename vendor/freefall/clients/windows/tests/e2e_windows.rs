@@ -1031,3 +1031,111 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
     assert!(err.starts_with("type_not_delivered: "), "{err}");
     assert!(!err.contains("456"), "error must not leak typed text: {err}");
 }
+
+/// Tests the real JayFlow Drive focus path against a dedicated Win32 fixture,
+/// not a user's desktop/app. No model, API key, network, or captured image is
+/// needed. A native focus report must exist before typing, and selecting the
+/// fixture's Password field must clear it and block typing.
+#[test]
+fn jayflow_foreground_focus_and_input_fixture() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::backend::FocusSafety;
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, GetForegroundWindow, GetWindowRect, WindowFromPoint};
+    win::init().unwrap();
+    let fx = fixture();
+    let target = fixture_target(&fx);
+    let (hwnd, _) = fixture_window(target);
+    let mut b = win::backends(None, false).unwrap();
+    let _monitor = win::monitor::Monitor::start().unwrap();
+
+    // Every click is constrained to the process of the fixture, including
+    // the attempt to bring it forward. No unrelated window may receive it.
+    let click = |id, b: &mut freefall_client_core::backend::Backends| {
+        let mut r = RECT::default();
+        let child = unsafe {
+            let h = GetDlgItem(Some(win::probe::hwnd(hwnd)), id).expect("fixture control");
+            GetWindowRect(h, &mut r).expect("fixture control rectangle");
+            h
+        };
+        let center = POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        assert_eq!(
+            unsafe { WindowFromPoint(center) },
+            child,
+            "fixture is obstructed; do not inject input"
+        );
+        b.input
+            .post(
+                &[
+                    PlannedEvent::MouseMove {
+                        x: center.x as f64,
+                        y: center.y as f64,
+                    },
+                    PlannedEvent::MouseDown { button: Button::Left },
+                    PlannedEvent::MouseUp { button: Button::Left },
+                ],
+                Mode::Drive,
+                Some(target),
+            )
+            .expect("click fixture control");
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            unsafe { GetForegroundWindow() },
+            win::probe::hwnd(hwnd),
+            "fixture did not become foreground"
+        );
+    };
+    eprintln!("JayFlow native smoke: focus fixture name field");
+    click(1, &mut b);
+    assert_eq!(b.ax.desktop_focus_safety(), FocusSafety::PlainText);
+    let report = b.ax.desktop_focus_report().expect("verified focus report");
+    assert_eq!(report.role, "field");
+    assert!(!report.title.contains(SECRET));
+    assert!(report.context.as_deref().is_none_or(|c| !c.contains(SECRET)));
+    eprintln!("JayFlow native smoke: type Unicode in verified foreground field");
+    let text = "xin chào JayFlow";
+    b.input
+        .post(&[PlannedEvent::Unicode { text: text.into() }], Mode::Drive, None)
+        .expect("verified unbound Drive typing");
+    eprintln!("JayFlow native smoke: password focus fails closed");
+    click(2, &mut b);
+    assert_eq!(b.ax.desktop_focus_safety(), FocusSafety::Password);
+    assert!(b.ax.desktop_focus_report().is_err());
+    let refused = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode {
+                text: "never-enter-this".into(),
+            }],
+            Mode::Drive,
+            None,
+        )
+        .expect_err("password typing must be refused");
+    assert!(refused.contains("secure_field"), "{refused}");
+    assert!(b.input.held().is_empty());
+    click(3, &mut b);
+    assert!(
+        b.ax.desktop_focus_report().is_err(),
+        "button is not a verified text field"
+    );
+    assert_eq!(
+        fx.out
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fixture button result"),
+        format!("pressed name={text}")
+    );
+    assert_eq!(
+        fx.out
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fixture password check"),
+        "password_unchanged=true"
+    );
+    eprintln!("JayFlow native smoke: verified input and protected password fixture passed");
+}

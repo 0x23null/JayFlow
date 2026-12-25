@@ -1,0 +1,43 @@
+name: Native Windows smoke
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'vendor/freefall/clients/windows/**'
+      - 'vendor/freefall/clients/core/**'
+      - 'vendor/freefall/clients/protocol/**'
+      - '.github/workflows/native-windows-smoke.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'vendor/freefall/clients/windows/**'
+      - 'vendor/freefall/clients/core/**'
+      - 'vendor/freefall/clients/protocol/**'
+      - '.github/workflows/native-windows-smoke.yml'
+permissions:
+  contents: read
+concurrency:
+  group: native-smoke-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-smoke:
+    # Fresh hosted Windows machine only. Never run on a personal workstation.
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      FREEFALL_WINDOWS_E2E: '1'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-native-smoke
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Native primary monitor capture (no images uploaded)
+        run: cargo +stable test --locked --manifest-path vendor/freefall/clients/Cargo.toml -p freefall-windows --test e2e_windows full_screen_capture_sends_the_primary_display -- --exact --nocapture --test-threads=1
+      - name: Actual foreground focus, Unicode input and password rejection (fixture)
+        run: cargo +stable test --locked --manifest-path vendor/freefall/clients/Cargo.toml -p freefall-windows --test e2e_windows jayflow_foreground_focus_and_input_fixture -- --exact --nocapture --test-threads=1
+      - name: Native Background typing fixture
+        run: cargo +stable test --locked --manifest-path vendor/freefall/clients/Cargo.toml -p freefall-windows --test e2e_windows background_typing_delivers_to_unfocused_child_controls_and_catches_drops -- --exact --nocapture --test-threads=1
+      - name: Real keyboard monitor Esc twice
+        run: cargo +stable test --locked --manifest-path vendor/freefall/clients/Cargo.toml -p freefall-windows --test e2e_windows the_hooks_see_the_users_escape_twice_and_ignore_the_agents -- --exact --nocapture --test-threads=1

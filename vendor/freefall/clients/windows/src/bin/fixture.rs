@@ -58,6 +58,9 @@ mod app {
                 if (wparam.0 & 0xFFFF) as i32 == BUTTON_ID && ((wparam.0 >> 16) & 0xFFFF) as u32 == BN_CLICKED =>
             {
                 println!("pressed name={}", text(hwnd, NAME_ID));
+                // This fixture owns its synthetic secret. Return only a
+                // boolean proving native input did not change the field.
+                println!("password_unchanged={}", text(hwnd, PASSWORD_ID) == SECRET);
                 let _ = std::io::stdout().flush();
                 LRESULT(0)
             }
