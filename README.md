@@ -1,10 +1,10 @@
-# JayFlow AIO v0.2.1 — Windows proof of concept
+# JayFlow AIO v0.2.3 — Windows proof of concept
 
 **New contributor or AI agent?** Start with [AGENTS.md](AGENTS.md), [project context](docs/PROJECT_CONTEXT.md), [roadmap](docs/ROADMAP.md) and [contributing](CONTRIBUTING.md).
 
 A model-agnostic Windows desktop agent inspired by the interaction model of
 Skydive and built on Freefall's Windows Rust client and Python brain.
-**Not production-ready Skydive parity.** This is a functional test build; 0.2.1 improves diagnostics for Windows testing.
+**Not production-ready Skydive parity.** This is a functional test build; 0.2.3 adds the missing foreground-focus protocol report and attempts to restore the previously focused app after consent. 0.2.2 added scoped consent and floating replies; native typing still needs retest.
 
 ## Use
 - Run the Windows AIO EXE alone. The verified Python brain is compressed in
@@ -15,9 +15,16 @@ Skydive and built on Freefall's Windows Rust client and Python brain.
   succeeds). Enter text. Hướng dẫn reads the primary screen without input;
   Thao tác is the explicit foreground desktop-control option. The app
   asks for the actual recipients and full desktop permission before frames
-  or input. Common exact commands such as “mở Notepad” launch the named
-  system application directly without AI (not a shell).
-- Stop / Esc twice cancels; mouse/keyboard takeover uses the upstream
+  or input. Choose “Chỉ lần này” (once) or “Cho phép & ghi nhớ”
+  (remember for the same model, recipients and scope). Settings can clear
+  saved permissions. Common exact commands such as “mở Notepad” launch the named
+  system application directly without AI (not a shell). A compound
+  Notepad-open-and-type request launches Notepad locally, then AI handles
+  the actual typing after the focused editor is verified.
+- After submitting text, the small pill displays a separate scrollable
+  response bubble with model text and live status. Open it for chat details
+  or dismiss the result after completion.
+- Stop / Esc twice (or one Esc while JayFlow itself is focused) cancels; mouse/keyboard takeover uses the upstream
   Freefall monitor. A risky confirmation is denied rather than silently
   approved. Settings are separate and credentials may be saved using
   Windows DPAPI. The app excludes its own overlay from capture where
@@ -64,13 +71,31 @@ offline demo/stop, Freefall protocol and consent gates, and explicit GUI
 authorization for Drive. A Windows cross-build verifies the native calls type-check
 and link. The first Windows run authenticated the local brain and accepted Google screen consent, but the user reported a failed task. Version 0.2.1 restores normal screenshot behavior when idle and includes a copy-diagnostics button, first-frame/request stage logs, and the last real brain error instead of a generic stopped status.
 
+The v0.2.1 Notepad diagnostic confirmed first-frame capture, AI request and
+first action succeeded; the next typing command was denied as secure_field.
+0.2.2 verifies live Windows UI Automation focus, process ownership and
+non-password text control before typing; password or unknown focus stays
+blocked. Scoped consent can be remembered explicitly. Offline regression
+tests and Windows cross-compilation do not replace a native retest.
+
+The 0.2.2 real Windows retest confirmed capture and an acknowledged action,
+then the brain refused typing before sending the command: “the focused
+element is unknown”. 0.2.3 sends authentic UI Automation focus metadata
+via protocol v1 client.state.ax_focus (role/name, never a field value), clear
+when unknown/password, with the last acknowledged command id. The brain
+retains its original risk/confirmation rules; the client independently
+verifies focus again before and during typing. No native success claim yet.
+
 The cloud computer runs Linux, so native screen capture, mouse,
 keyboard, microphone, hotkey and DPAPI behavior need a real Windows test.
+Unsigned development EXEs may trigger Windows SmartScreen or Smart App
+Control. Verify the SHA-256 from the artifact delivery with
+`Get-FileHash .\JayFlow-AIO-0.2.3.exe -Algorithm SHA256`.
 No measured real Windows latency or guaranteed task correctness yet.
 Native ink annotations, multimodal continuous conversation, concurrent correction
 during a task, multiple monitor selection and UI confirmation of high-risk
 actions are still future work. No background audio, no arbitrary shell quick
-actions, no default auto-approval, no public GitHub push.
+actions, no default auto-approval.
 
 Upstream attribution: https://github.com/walidboulanouar/freefall,
 source at a85dec96ac00fbbd59b36a1f308a3b57c9a1c16a (MIT). The bundled brain is the

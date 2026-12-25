@@ -1,5 +1,6 @@
 // All-in-one build: the verified official runtime is embedded as a ZIP.
 // No administrator rights, installer, network download or arbitrary archive paths.
+#[cfg(feature = "aio")]
 use freefall_client_core::owner;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +8,22 @@ use std::path::{Path, PathBuf};
 static ARCHIVE: &[u8] = include_bytes!(env!("JAYFLOW_RUNTIME_ZIP"));
 #[cfg(feature = "aio")]
 const DIGEST: &str = env!("JAYFLOW_RUNTIME_SHA256");
+#[cfg(feature = "aio")]
+const _: () = {
+    let bytes = DIGEST.as_bytes();
+    assert!(
+        bytes.len() == 64,
+        "JAYFLOW_RUNTIME_SHA256 must be 64 lowercase hex digits"
+    );
+    let mut i = 0;
+    while i < bytes.len() {
+        assert!(
+            matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f'),
+            "JAYFLOW_RUNTIME_SHA256 must be lowercase hex"
+        );
+        i += 1;
+    }
+};
 
 pub fn app_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -35,17 +52,7 @@ pub fn embedded() -> bool {
 pub fn detected() -> Option<PathBuf> {
     #[cfg(feature = "aio")]
     {
-        if let Ok(root) = app_dir() {
-            let ver = root.join(format!("runtime-{}", &DIGEST[..16]));
-            if std::fs::read_to_string(ver.join(".verified"))
-                .ok()
-                .as_deref()
-                == Some(DIGEST)
-            {
-                return python(&ver);
-            }
-        }
-        None
+        app_dir().ok().and_then(|root| detected_in(&root))
     }
     #[cfg(not(feature = "aio"))]
     {
@@ -73,6 +80,52 @@ pub fn ensure() -> Result<PathBuf, String> {
     }
 }
 #[cfg(feature = "aio")]
+fn verified_runtime(dir: &Path) -> Option<PathBuf> {
+    let metadata = std::fs::symlink_metadata(dir).ok()?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return None;
+        } // reparse point
+    }
+    if std::fs::read_to_string(dir.join(".verified"))
+        .ok()
+        .as_deref()
+        != Some(DIGEST)
+    {
+        return None;
+    }
+    python(dir)
+}
+#[cfg(feature = "aio")]
+fn detected_in(root: &Path) -> Option<PathBuf> {
+    let main = root.join(format!("runtime-{}", &DIGEST[..16]));
+    if let Some(p) = verified_runtime(&main) {
+        return Some(p);
+    }
+    // Recover already-extracted copies, including repairs produced by 0.2.2.
+    // Never delete a possibly active runtime or unrelated user content.
+    let mut repairs: Vec<_> = std::fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("runtime-repair-"))
+                .is_some_and(|suffix| {
+                    suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        })
+        .map(|e| e.path())
+        .collect();
+    repairs.sort();
+    repairs.iter().find_map(|dir| verified_runtime(dir))
+}
+#[cfg(feature = "aio")]
 fn install(root: &Path) -> Result<PathBuf, String> {
     use std::io::{Cursor, Read, Write};
     if owner::sha256_hex(ARCHIVE) != DIGEST {
@@ -80,14 +133,8 @@ fn install(root: &Path) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let final_dir = root.join(format!("runtime-{}", &DIGEST[..16]));
-    if std::fs::read_to_string(final_dir.join(".verified"))
-        .ok()
-        .as_deref()
-        == Some(DIGEST)
-    {
-        if let Some(p) = python(&final_dir) {
-            return Ok(p);
-        }
+    if let Some(p) = detected_in(root) {
+        return Ok(p);
     }
     let stage = root.join(format!("runtime-stage-{}", owner::random_hex()?));
     std::fs::create_dir(&stage).map_err(|e| e.to_string())?;
@@ -181,6 +228,15 @@ mod tests {
         let first = install(&tmp).unwrap();
         assert!(first.is_file());
         assert_eq!(first, install(&tmp).unwrap());
+        // Simulate an existing damaged main and one healthy repair copy.
+        let main = tmp.join(format!("runtime-{}", &DIGEST[..16]));
+        let repair = tmp.join("runtime-repair-0123456789abcdef");
+        std::fs::rename(&main, &repair).unwrap();
+        std::fs::create_dir(&main).unwrap();
+        let repaired = detected_in(&tmp).unwrap();
+        assert!(repaired.starts_with(&repair));
+        assert_eq!(repaired, install(&tmp).unwrap());
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 2);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 }

@@ -19,6 +19,7 @@ pub fn render(path: &str) -> io::Result<()> {
     let (width, height) = match variant.as_str() {
         "pill" => (198., 58.),
         "idle" => (610., 164.),
+        "bubble" => (390., 190.),
         _ => (W as f32, H as f32),
     };
     let input = || egui::RawInput {
@@ -45,6 +46,13 @@ pub fn render(path: &str) -> io::Result<()> {
         app.status = "Sẵn sàng".into();
         app.error = false;
         app.focus_prompt = false;
+    }
+    if variant == "bubble" {
+        app.collapsed = true;
+        app.settings.demo = false;
+        app.status = "Đã kết thúc tác vụ".into();
+        app.answer =
+            "Mình đã mở Notepad và nhập văn bản. Bạn có thể kiểm tra kết quả trên màn hình.".into();
     }
     // A second layout pass settles the scroll region.
     let output = ctx.run(input(), |ctx| app.render(ctx));

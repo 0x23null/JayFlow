@@ -129,11 +129,16 @@ fn record(control: &AtomicU8) -> Result<Vec<u8>, String> {
         if control.load(Ordering::SeqCst) == 2 {
             return Err("Đã huỷ ghi âm.".into());
         }
-        if n < (rate as usize / 4) {
+        if !long_enough(rate, n) {
             return Err("Ghi âm quá ngắn.".into());
         }
         Ok(wav(rate, &samples[..n]))
     }
+}
+#[cfg(any(windows, test))]
+fn long_enough(rate: u32, bytes: usize) -> bool {
+    // 16-bit mono PCM: two bytes/sample; minimum 250 ms.
+    (bytes as u64) * 4 >= u64::from(rate) * 2
 }
 #[cfg(any(windows, test))]
 fn wav(rate: u32, pcm: &[u8]) -> Vec<u8> {
@@ -235,6 +240,11 @@ except Exception as e: print(json.dumps({"error":"Voice transcription failed: "+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn min_recording_is_250_ms_of_16_bit_mono() {
+        assert!(!long_enough(16000, 7998));
+        assert!(long_enough(16000, 8000));
+    }
     #[test]
     fn wav_has_pcm_header() {
         let v = wav(16000, &[1, 2, 3, 4]);

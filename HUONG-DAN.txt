@@ -1,4 +1,4 @@
-JAYFLOW AIO 0.2.1 — WINDOWS x64 (BETA)
+JAYFLOW AIO 0.2.3 — WINDOWS x64 (BETA)
 ====================================
 Chỉ cần một EXE. Không cần giải nén ZIP, không cần cài Freefall hay Python.
 Lần mở đầu app tự chuẩn bị runtime trong thư mục riêng của người dùng.
@@ -8,7 +8,8 @@ Lần mở đầu app tự chuẩn bị runtime trong thư mục riêng của ng
 2. Chọn Thao tác. Thử nhập "mở Notepad" (lệnh Windows trực tiếp).
 3. Tiếp theo nhập "Gõ Xin chào vào Notepad" để test AI thật. Đọc popup
    hỏi quyền chia sẻ màn hình chính và quyền điều khiển. Chỉ cho phép
-   nếu đúng provider và mục tiêu. Ấn Dừng hoặc Esc hai lần khi cần.
+   nếu đúng provider và mục tiêu. Chọn Chỉ lần này hoặc Cho phép & ghi nhớ.
+   Có thể xóa quyền đã lưu trong Cài đặt. Ấn Dừng hoặc Esc hai lần khi cần.
 4. Hướng dẫn = đọc/giải thích mà không click. Nói là tùy chọn:
    bấm Nói, đồng ý phiên âm qua Gemini, bấm Xong; đọc lại text rồi chạy.
 5. Cài đặt bằng nút Cài đặt; đổi provider, model, API key, chế độ app riêng.
@@ -22,3 +23,8 @@ Lần mở đầu app tự chuẩn bị runtime trong thư mục riêng của ng
    liên tục, chỉnh lệnh giữa tác vụ, đa màn hình và benchmark tốc độ.
 
 Cập nhật 0.2.1: khi tác vụ kết thúc, cửa sổ chụp màn hình được. Nếu lỗi, bấm Sao chép lỗi để lấy chẩn đoán. Kiểm tra nội dung rồi gửi. Bản cập nhật dùng key mã hóa đã lưu trước đó; không nhúng key mới vào EXE.
+
+Cập nhật 0.2.2: sửa kiểm tra focus khi AI gõ vào ô nhập văn bản Windows; vẫn chặn trường mật khẩu hoặc focus không xác minh được. Chọn Cho phép & ghi nhớ để không phải xác nhận liên tục với cùng phạm vi. Thử lại "Mở Notepad và nhập xin chào".
+Bong bóng phản hồi bên dưới pill hiện trạng thái và lời AI khi làm việc. Bấm Mở để xem chi tiết, Dừng để huỷ, hoặc × để ẩn kết quả.
+
+0.2.3: gửi focus thật cho brain, tự trả focus khi cấp quyền, ghi log trạng thái focus. Nếu vẫn lỗi, thử riêng Hướng dẫn, Ứng dụng riêng (Notepad đã mở), rồi Thao tác. Runtime sửa lỗi được dùng lại; không tự xóa dữ liệu cũ.

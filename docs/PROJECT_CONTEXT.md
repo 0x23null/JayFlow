@@ -1,6 +1,6 @@
 # Project context for AI agents
 
-**Current baseline:** JayFlow AIO v0.2.1, Windows x64. This document is the
+**Current baseline:** JayFlow AIO v0.2.3, Windows x64. This document is the
 handoff context for humans and agents working in the same repository.
 Maintain it as facts change. Do not include the user's private conversations,
 credentials, account records or private paths.
@@ -52,8 +52,10 @@ Compact egui GUI / global hotkey / optional microphone
 - Execution: guide/read-only, private-app background, explicit GUI Drive
   on primary monitor. Foreground input is guarded by the upstream input
   arbiter, process ownership checks, safety gate and cancellation.
-  GUI asks actual screen recipients every real session, and high-risk
-  confirmations are denied. Common explicit allowlisted launch requests
+  GUI verifies actual recipients every real session. User can explicitly
+  allow once or remember permission for the same provider/model/credential/
+  scope; recipients still must match. Settings can clear permission files.
+  High-risk confirmations are denied. Common explicit allowlisted launch requests
   use Windows system executables; no arbitrary command shell.
 - Credentials: Windows DPAPI for saved keys, environment for brain child,
   never public credential artifacts or CI secrets. Personal bootstrap
@@ -61,6 +63,9 @@ Compact egui GUI / global hotkey / optional microphone
   builds. User data and audio are not checked into Git.
 - UI: Noto Sans covers Vietnamese. eframe/egui small pill, expanded text
   view, isolated settings panel, activity detail and copyable diagnostics.
+  0.2.2 adds a floating response bubble under the pill during and after
+  requests, showing real model message events and live translated status;
+  the Stop button remains visible.
   Windows WinMM optional recorded WAV; current STT uses Gemini on explicit
   approval; transcript is reviewed before submit. No ambient listening.
 - Performance: UI worker thread avoids blocking redraw. Warm brain,
@@ -73,8 +78,10 @@ Compact egui GUI / global hotkey / optional microphone
 |---|---|
 | v0.1 / v0.1.1 | Cross-built Windows executable; portable brain detected in actual user screenshot. Initial scoped mode required an already open app. |
 | v0.2 | User's actual Windows session showed local brain verification, model selection and consent accepted for Google. EXE embeds runtime and runs without separate extraction/install. |
-| Native action | User then reported “Không thực hiện được” (task failed). Exact failure stage is not yet confirmed. Do not claim real desktop action success. |
+| Native action | User then reported “Không thực hiện được” (task failed). The v0.2.1 trace subsequently confirmed capture/request and first action; typing failed with secure_field. Do not claim real desktop action success. |
 | v0.2.1 | Idle capture exclusion now disabled, copy-error button, stage logs for first frame/request/last actual brain error. Built Windows x64; needs user confirmation on real Windows. |
+| v0.2.2 | Root cause: unbound desktop Drive always treated typing as secure. New native UIA focus proof requires a verified non-password Edit/Document control owned by the foreground process, repeats proof before and during injection, and fails closed for unknown focus. Explicit scoped consent may be remembered. Real Windows retest then failed before typing: the brain asked because focused element was unknown. |
+| v0.2.3 | Existing protocol v1 focus report sent before each frame in consented desktop Drive (verified actual UIA role/name only, no value, with last command identity); stale/password/unknown cleared. UI remembers and attempts to restore actual previous foreground app after consent without force. Tests and cross-build; native retest pending. |
 | Test evidence | 10 app unit tests with AIO (including full embedded runtime extraction/reuse) and 84 upstream-core tests passed on Linux. Windows cross target type-check/link succeeded. |
 | GUI preview | Software rasterization from real egui layout, not a Windows screen recording. |
 | Unverified | Actual Windows foreground execution, Windows capture edge cases, microphone, shortcut, credential storage behavior, latency and model task accuracy not tested end-to-end on a native test host. |
@@ -99,13 +106,15 @@ runner exposes live labels, replies, command acknowledgments, stage errors,
 and a GUI-specific consent path for Drive while refusing headless Drive.
 It preserves actual-recipient gate/owner proof and default deny for risky
 confirmations. Native full-screen input rejects JayFlow's own window.
-Drive refreshes after acknowledged actions or a short interval. The
+Drive refreshes after acknowledged actions or a short interval.
+The 0.2.2 patch adds desktop-focus attestation and a once/remember consent
+choice without weakening secure-field protection. The
 GUI controls capture exclusion only for active sessions.
 
 ## Current next task
-Reproduce the reported Windows action failure using v0.2.1 and a harmless
-Notepad test. Copy diagnostics and establish whether first-frame capture,
-request transport, Gemini inference or Windows action failed. Redact
-credentials and private text before posting. Fix the specific root cause
-and add a regression test. Only then extend native annotation/cursor and
-measure real Windows latency. Consult ROADMAP for priorities.
+Retest v0.2.3 on native Windows with a harmless Notepad open-and-type task,
+then repeat it after choosing remember; if Drive fails, run Guide and Notepad private-app tiers per issue #3; verify typing succeeds and no
+new consent prompt appears for unchanged scope. Confirm password/unknown
+focus still fails closed and Stop works. Redact credentials and private
+text before posting diagnostics. Only then extend native annotation/cursor
+and measure real Windows latency. Stay on 0.2.x until maintainer approval.

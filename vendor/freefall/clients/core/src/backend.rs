@@ -3,7 +3,7 @@
 
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, AxFocus, DisplayInfo, Mode, Point};
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -53,7 +53,40 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// Local-only focused-control classification. Desktop Drive may type only
+/// after a native backend verifies an ordinary editable control; Unknown
+/// remains fail-closed. This never carries the text or title of a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusSafety {
+    PlainText,
+    Password,
+    /// A virtual field did not expose an explicit password property.
+    UnverifiedPasswordProperty,
+    /// Foreground and accessibility focus belong to different processes.
+    WrongProcess,
+    /// Focus is on a non-edit/document control (e.g. a button).
+    NotTextControl,
+    /// Control isn't enabled or no longer has keyboard focus.
+    NotFocused,
+    /// Focus/window identity changed while it was being checked.
+    Unstable,
+    #[default]
+    Unknown,
+}
+
 pub trait Accessibility {
+    /// Inspect only the actual foreground focus, not the desktop AX tree.
+    /// Backends that cannot prove a normal text control keep the old denial.
+    fn desktop_focus_safety(&mut self) -> FocusSafety {
+        FocusSafety::Unknown
+    }
+
+    /// A real, verified foreground text-control report for the brain's
+    /// existing client.state safety path. No field values or desktop tree.
+    fn desktop_focus_report(&mut self) -> Result<AxFocus, FocusSafety> {
+        Err(FocusSafety::Unknown)
+    }
+
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
@@ -74,6 +107,10 @@ pub trait Input {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String>;
+    /// Actual pointer position in global platform coordinates.
+    fn pointer(&self) -> Option<Point> {
+        None
+    }
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.

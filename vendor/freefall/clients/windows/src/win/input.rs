@@ -9,17 +9,18 @@
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{FocusSafety, Input};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{AxFocus, Mode, Point};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, VARIANT_TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationValuePattern, TreeScope_Subtree, UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
+    IUIAutomationValuePattern, TreeScope_Subtree, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled,
@@ -358,6 +359,185 @@ fn is_password_or_under(uia: &IUIAutomation, el: &IUIAutomationElement, pid: u32
             cur = parent;
         }
         true
+    }
+}
+
+/// Proof of a currently focused, non-password text control in the actual
+/// foreground app. No text, name, value or general AX tree is read.
+pub(super) struct VerifiedDesktopFocus {
+    element: IUIAutomationElement,
+    foreground: HWND,
+    pid: u32,
+    started: u64,
+}
+fn local_password_state(el: &IUIAutomationElement, strict: bool) -> FocusSafety {
+    unsafe {
+        let native = el.CurrentNativeWindowHandle().ok().filter(|h| !h.0.is_null());
+        if native.is_some_and(is_password_style) {
+            return FocusSafety::Password;
+        }
+        if el.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+            return FocusSafety::Password;
+        }
+        // Ignore UIA's default value when checking a virtual focused control.
+        // A native Edit/RichEdit's ES_PASSWORD style is independent evidence.
+        if strict {
+            match el
+                .GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
+                .ok()
+                .and_then(|v| bool::try_from(&v).ok())
+            {
+                Some(true) => FocusSafety::Password,
+                Some(false) => FocusSafety::PlainText,
+                None if native.is_some_and(is_text_control) && el.CurrentIsPassword().is_ok_and(|b| !b.as_bool()) => {
+                    FocusSafety::PlainText
+                }
+                _ => FocusSafety::UnverifiedPasswordProperty,
+            }
+        } else {
+            match el.CurrentIsPassword() {
+                Ok(b) if b.as_bool() => FocusSafety::Password,
+                Ok(_) => FocusSafety::PlainText,
+                Err(_) => FocusSafety::Unknown,
+            }
+        }
+    }
+}
+pub(super) fn verify_desktop_focus(uia: &IUIAutomation) -> Result<VerifiedDesktopFocus, FocusSafety> {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return Err(FocusSafety::Unknown);
+        }
+        let (app_pid, app_hwnd) = probe::owner_of(foreground);
+        if app_pid == 0 || app_pid == std::process::id() {
+            return Err(FocusSafety::Unknown);
+        }
+        let started = probe::start_time(app_pid).ok_or(FocusSafety::Unknown)?;
+        let el = uia.GetFocusedElement().map_err(|_| FocusSafety::Unknown)?;
+        if el.CurrentProcessId().ok().map(|p| p as u32) != Some(app_pid) {
+            return Err(FocusSafety::WrongProcess);
+        }
+        let ty = el.CurrentControlType().map_err(|_| FocusSafety::Unknown)?;
+        if ty != UIA_EditControlTypeId && ty != UIA_DocumentControlTypeId {
+            return Err(FocusSafety::NotTextControl);
+        }
+        if !el.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false)
+            || !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false)
+        {
+            return Err(FocusSafety::NotFocused);
+        }
+        let safety = local_password_state(&el, true);
+        if safety != FocusSafety::PlainText {
+            return Err(safety);
+        }
+        let walker = uia.RawViewWalker().map_err(|_| FocusSafety::Unknown)?;
+        let mut cur = el.clone();
+        let mut ended = false;
+        for _ in 0..MAX_ANCESTOR_DEPTH {
+            let h = cur.CurrentNativeWindowHandle().ok().map(|h| h.0 as isize);
+            if h == Some(app_hwnd) || h == Some(foreground.0 as isize) {
+                ended = true;
+                break;
+            }
+            let parent = walker.GetParentElement(&cur).map_err(|_| FocusSafety::Unknown)?;
+            let sp = local_password_state(&parent, false);
+            if sp != FocusSafety::PlainText {
+                return Err(sp);
+            }
+            let pid = parent.CurrentProcessId().map_err(|_| FocusSafety::Unknown)? as u32;
+            if pid != app_pid {
+                ended = true;
+                break;
+            }
+            cur = parent;
+        }
+        if !ended {
+            return Err(FocusSafety::Unknown);
+        }
+        let proof = VerifiedDesktopFocus {
+            element: el,
+            foreground,
+            pid: app_pid,
+            started,
+        };
+        if proof.still_current(uia) {
+            Ok(proof)
+        } else {
+            Err(FocusSafety::Unstable)
+        }
+    }
+}
+impl VerifiedDesktopFocus {
+    /// The protocol's safety-only focus metadata is the actual UIA role and
+    /// accessible name, not the text of the editor or a video-model guess.
+    pub(super) fn report(&self, uia: &IUIAutomation) -> Option<AxFocus> {
+        if !self.still_current(uia) {
+            return None;
+        }
+        unsafe {
+            let ty = self.element.CurrentControlType().ok()?;
+            let role = if ty == UIA_EditControlTypeId {
+                "field"
+            } else if ty == UIA_DocumentControlTypeId {
+                "document"
+            } else {
+                return None;
+            };
+            let title = self.element.CurrentName().ok()?.to_string().chars().take(200).collect();
+            // Capture the real dialog caption if any, never a field value.
+            let walker = uia.RawViewWalker().ok()?;
+            let mut cur = self.element.clone();
+            let mut context = None;
+            for _ in 0..MAX_ANCESTOR_DEPTH {
+                let Ok(parent) = walker.GetParentElement(&cur) else {
+                    break;
+                };
+                if parent.CurrentProcessId().ok().map(|p| p as u32) != Some(self.pid) {
+                    break;
+                }
+                if local_password_state(&parent, false) != FocusSafety::PlainText {
+                    return None;
+                }
+                let is_dialog = parent
+                    .GetCurrentPropertyValue(UIA_IsDialogPropertyId)
+                    .ok()
+                    .and_then(|v| bool::try_from(&v).ok())
+                    .unwrap_or(false);
+                if is_dialog {
+                    context = parent
+                        .CurrentName()
+                        .ok()
+                        .map(|n| n.to_string().chars().take(200).collect());
+                    break;
+                }
+                cur = parent;
+            }
+            self.still_current(uia).then_some(AxFocus {
+                role: role.into(),
+                title,
+                context,
+                after_cmd: None,
+            })
+        }
+    }
+
+    /// Check identity and the password property again before keyboard input.
+    /// A focus switch during typing, even within the same window, stops the line.
+    fn still_current(&self, uia: &IUIAutomation) -> bool {
+        unsafe {
+            if GetForegroundWindow() != self.foreground || probe::start_time(self.pid) != Some(self.started) {
+                return false;
+            }
+            let Ok(now) = uia.GetFocusedElement() else { return false };
+            now.CurrentProcessId().ok().map(|p| p as u32) == Some(self.pid)
+                && now.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false)
+                && uia
+                    .CompareElements(&self.element, &now)
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+                && local_password_state(&now, true) == FocusSafety::PlainText
+        }
     }
 }
 
@@ -730,22 +910,50 @@ impl WinInput {
         // The Start key is a system action, not input into this window.
         if target.is_none() {
             let mut point = POINT::default();
-            unsafe { let _ = GetCursorPos(&mut point); }
+            unsafe {
+                let _ = GetCursorPos(&mut point);
+            }
             let own_pid = std::process::id();
             let own_front = probe::pid_of(unsafe { GetForegroundWindow() }) == own_pid;
             for event in events {
                 match event {
-                    PlannedEvent::MouseMove { x,y } => { point.x=x.floor() as i32;point.y=y.floor() as i32; }
-                    PlannedEvent::MouseDown {..}|PlannedEvent::MouseUp {..}|PlannedEvent::Scroll {..} => {
-                        if probe::pid_of(unsafe {WindowFromPoint(point)})==own_pid {return Err("off_target_window: JayFlow controls are protected".into())}
+                    PlannedEvent::MouseMove { x, y } => {
+                        point.x = x.floor() as i32;
+                        point.y = y.floor() as i32;
                     }
-                    PlannedEvent::Unicode {..}|PlannedEvent::KeyDown {..}|PlannedEvent::KeyUp {..} if own_front && !keys::is_start_key(events) => {
-                        return Err("off_target_window: focus the target app before typing".into())
+                    PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. } | PlannedEvent::Scroll { .. } => {
+                        if probe::pid_of(unsafe { WindowFromPoint(point) }) == own_pid {
+                            return Err("off_target_window: JayFlow controls are protected".into());
+                        }
                     }
-                    _=>{}
+                    PlannedEvent::Unicode { .. } | PlannedEvent::KeyDown { .. } | PlannedEvent::KeyUp { .. }
+                        if own_front && !keys::is_start_key(events) =>
+                    {
+                        return Err("off_target_window: focus the target app before typing".into());
+                    }
+                    _ => {}
                 }
             }
         }
+        // An unbound Drive line must independently verify the focus again,
+        // immediately before the native post. The core proof is not a token
+        // that can be reused after focus moves.
+        let needs_focus = target.is_none()
+            && events.iter().any(|e| match e {
+                PlannedEvent::Unicode { .. } => true,
+                PlannedEvent::KeyDown { key } => matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "return" | "enter" | "ret" | "↩" | "space" | "spacebar"
+                ),
+                _ => false,
+            });
+        let verified = if needs_focus {
+            let uia = self.uia().cloned().ok_or("secure_field: focus unavailable")?;
+            let proof = verify_desktop_focus(&uia).map_err(|reason| format!("secure_field: focus {reason:?}"))?;
+            Some((uia, proof))
+        } else {
+            None
+        };
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
         // Checked again before each typed character after the first (#939
@@ -757,7 +965,11 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| probe::pid_of(HWND(w as *mut _)) != std::process::id() && target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let on_target = |w: isize| {
+            probe::pid_of(HWND(w as *mut _)) != std::process::id()
+                && target.is_none_or(|t| owned_by(HWND(w as *mut _), t))
+                && verified.as_ref().is_none_or(|(uia, proof)| proof.still_current(uia))
+        };
         let is_start =
             |w: isize| probe::image_path(probe::pid_of(probe::hwnd(w))).is_some_and(|p| keys::is_start_image(&p));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
@@ -788,6 +1000,16 @@ impl WinInput {
 impl Input for WinInput {
     fn name(&self) -> &'static str {
         "win32"
+    }
+    fn pointer(&self) -> Option<Point> {
+        let mut p = POINT::default();
+        unsafe {
+            GetCursorPos(&mut p).ok()?;
+        }
+        Some(Point {
+            x: p.x as f64,
+            y: p.y as f64,
+        })
     }
 
     fn post(

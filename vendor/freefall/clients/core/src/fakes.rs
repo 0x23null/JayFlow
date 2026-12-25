@@ -6,10 +6,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, FocusSafety, Frame, Input};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, AxFocus, DisplayInfo, Mode, Point};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
@@ -110,9 +110,24 @@ pub struct FakeAccessibility {
     /// Every tree read fails with this error while it is set (a timeout, a
     /// dead AT-SPI bus).
     pub fail: Rc<RefCell<Option<String>>>,
+    pub desktop_focus: Rc<RefCell<FocusSafety>>,
 }
 
 impl Accessibility for FakeAccessibility {
+    fn desktop_focus_safety(&mut self) -> FocusSafety {
+        *self.desktop_focus.borrow()
+    }
+    fn desktop_focus_report(&mut self) -> Result<AxFocus, FocusSafety> {
+        let safety = *self.desktop_focus.borrow();
+        (safety == FocusSafety::PlainText)
+            .then_some(AxFocus {
+                role: "field".into(),
+                title: "Fixture editor".into(),
+                context: None,
+                after_cmd: None,
+            })
+            .ok_or(safety)
+    }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
         if let Some(e) = self.fail.borrow().clone() {
@@ -146,6 +161,9 @@ pub struct FakeInput {
 impl Input for FakeInput {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn pointer(&self) -> Option<Point> {
+        Some(Point { x: 10.0, y: 20.0 })
     }
     fn post(
         &mut self,
@@ -214,6 +232,7 @@ pub struct FakeHandles {
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub ax_fail: Rc<RefCell<Option<String>>>,
+    pub desktop_focus: Rc<RefCell<FocusSafety>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -248,6 +267,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
         ax_fail: ax.fail.clone(),
+        desktop_focus: ax.desktop_focus.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),

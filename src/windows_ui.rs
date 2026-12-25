@@ -136,3 +136,91 @@ pub fn initial_position(width: f32) -> eframe::egui::Pos2 {
 pub fn initial_position(_: f32) -> eframe::egui::Pos2 {
     eframe::egui::pos2(100., 12.)
 }
+
+// Only restore the most recently observed external foreground window, never
+// choose an arbitrary app or synthesize keys to defeat foreground restrictions.
+#[derive(Clone, Copy, Debug)]
+pub struct Foreground {
+    hwnd: isize,
+    pid: u32,
+    started: u64,
+}
+#[cfg(windows)]
+fn process_started(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return None;
+        }
+        let (mut creation, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let ok = GetProcessTimes(proc, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(proc);
+        ok.then_some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+    }
+}
+#[cfg(windows)]
+pub fn external_foreground() -> Option<Foreground> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let w = GetForegroundWindow();
+        let mut pid = 0;
+        if w.is_null() || GetWindowThreadProcessId(w, &mut pid) == 0 || pid == std::process::id() {
+            return None;
+        }
+        Some(Foreground {
+            hwnd: w as isize,
+            pid,
+            started: process_started(pid)?,
+        })
+    }
+}
+#[cfg(not(windows))]
+pub fn external_foreground() -> Option<Foreground> {
+    None
+}
+#[cfg(windows)]
+pub fn restore_foreground(f: Foreground) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+        SetForegroundWindow,
+    };
+    unsafe {
+        let w = f.hwnd as windows_sys::Win32::Foundation::HWND;
+        let current = GetForegroundWindow();
+        if current == w {
+            return true;
+        }
+        let mut current_pid = 0;
+        GetWindowThreadProcessId(current, &mut current_pid);
+        // If the user already switched to an external app, do not steal focus.
+        if current_pid != std::process::id() {
+            return false;
+        }
+        let mut pid = 0;
+        if IsWindow(w) == 0
+            || IsWindowVisible(w) == 0
+            || GetWindowThreadProcessId(w, &mut pid) == 0
+            || pid != f.pid
+            || pid == std::process::id()
+            || process_started(pid) != Some(f.started)
+        {
+            return false;
+        }
+        SetForegroundWindow(w) != 0 && GetForegroundWindow() == w
+    }
+}
+#[cfg(not(windows))]
+pub fn restore_foreground(_: Foreground) -> bool {
+    false
+}
