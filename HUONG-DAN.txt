@@ -1,0 +1,49 @@
+JAYFLOW 0.1 — BẢN THỬ NGHIỆM WINDOWS x64
+======================================
+
+JayFlow là MVP trợ lý desktop Rust, dựa trên Freefall mã nguồn mở.
+ĐÂY CHƯA PHẢI SKYDIVE HOÀN CHỈNH.
+
+1. GIẢI NÉN ZIP và chạy JayFlow.exe. Mặc định là Offline Demo (không
+   cần tài khoản/API key, không gửi dữ liệu, không chạm chuột hay màn hình).
+   Nhập một yêu cầu bất kỳ → Run request. Đây là kịch bản cố định,
+   không phải phản hồi AI thật.
+
+2. MUỐN AI THỰC SỰ THAO TÁC TRÊN WINDOWS:
+   Cài Freefall v0.3.1 preview từ trang GitHub chính thức:
+   https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1
+   Chọn Freefall-windows-x64.msi và đối chiếu SHA256SUMS.
+   Freefall MSI và JayFlow EXE chưa ký số. Không bỏ qua cảnh báo nếu
+   không chắc nguồn tệp. JayFlow là bản biên dịch thử, không phải bản công bố.
+
+3. Model & settings → Windows agent.
+   - Chọn OpenAI, Anthropic, Gemini, OpenRouter hoặc model local.
+   - Nhập ID model hỗ trợ hình ảnh/vision đúng với nhà cung cấp.
+   - API key: có thể nhập trong app hoặc dùng biến môi trường sẵn có.
+     JayFlow không lưu key vào file. Không gửi key qua ChatGPT.
+   - Fast decision model: model phụ của cùng provider, hoặc để trống
+     cho kiểm tra cục bộ.
+   - Chọn đường dẫn Freefall\brain\python\python.exe đã cài.
+
+4. THỬ AN TOÀN:
+   Mở Notepad bằng quyền thường (không Administrator).
+   Bound app: notepad. Nhập yêu cầu, chọn Preview hoặc Guide trước.
+   App sẽ yêu cầu đồng ý với đúng dịch vụ nhận dữ liệu màn hình.
+   Chỉ đồng ý nếu bạn biết và tin tưởng dịch vụ đó.
+   Preview/Guide không bấm hay gõ thật.
+   Muốn thực hiện thao tác, chọn Act in app; chỉ ứng dụng đã chọn.
+   Stop hoặc Esc hai lần để dừng; không bật Drive/multi-app ở MVP.
+   Chưa thử trực tiếp Win32/AI thật trên máy Windows nên có thể lỗi.
+
+5. CÁI GÌ ĐÃ KIỂM TRA:
+   Biên dịch Rust, unit tests, kiểm tra target Windows, tạo PE x86-64 GUI.
+   Preview PNG render từ chính egui UI trên Linux ở chế độ offline;
+   KHÔNG phải ảnh cửa sổ Windows thật. Chưa có máy Windows test trực tiếp
+   và chưa gọi API model thật. Chưa đo độ trễ AI thực tế.
+
+6. TIẾP THEO:
+   Voice/push-to-talk tiếng Việt, global hotkey, con trỏ/overlay hướng dẫn,
+   giữ brain nóng/realtime, test hành động thật và đo tốc độ/độ chính xác.
+   Chưa công bố GitHub. Mã nguồn và giấy phép MIT của Freefall đi kèm.
+
+Xem README.md trong mã nguồn để biết cấu trúc và cách build.

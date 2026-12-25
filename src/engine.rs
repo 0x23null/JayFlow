@@ -1,0 +1,553 @@
+// JayFlow uses Freefall's original scope checks, consent, input arbiter and owner proof.
+use freefall_client_core::protocol::Mode;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, Sender},
+};
+use std::thread;
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    OpenRouter,
+    Ollama,
+    LmStudio,
+    Compatible,
+}
+impl Provider {
+    pub const ALL: [Self; 7] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::OpenRouter,
+        Self::Ollama,
+        Self::LmStudio,
+        Self::Compatible,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Google Gemini",
+            Self::OpenRouter => "OpenRouter",
+            Self::Ollama => "Ollama (local)",
+            Self::LmStudio => "LM Studio (local)",
+            Self::Compatible => "OpenAI-compatible",
+        }
+    }
+    pub fn vendor(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::OpenRouter => "openrouter",
+            Self::Ollama => "ollama",
+            Self::LmStudio => "lmstudio",
+            Self::Compatible => "openai-compatible",
+        }
+    }
+    pub fn key_env(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some("OPENAI_API_KEY"),
+            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            Self::Gemini => Some("GEMINI_API_KEY"),
+            Self::OpenRouter => Some("OPENROUTER_API_KEY"),
+            Self::Compatible => Some("OPENAI_COMPATIBLE_API_KEY"),
+            _ => None,
+        }
+    }
+    pub fn local(self) -> bool {
+        matches!(self, Self::Ollama | Self::LmStudio | Self::Compatible)
+    }
+    pub fn default_url(self) -> &'static str {
+        match self {
+            Self::Ollama => "http://127.0.0.1:11434/v1",
+            Self::LmStudio => "http://127.0.0.1:1234/v1",
+            Self::Compatible => "http://127.0.0.1:8000/v1",
+            _ => "",
+        }
+    }
+    pub fn spec(self, model: &str) -> Result<String, String> {
+        let m = model.trim();
+        if m.is_empty()
+            || m.len() > 160
+            || !m
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"./_:-".contains(&b))
+        {
+            return Err("Enter a model ID from your provider's catalog.".into());
+        }
+        Ok(format!("{}:{m}", self.vendor()))
+    }
+}
+pub fn loopback_url(s: &str) -> bool {
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") || rest.contains(['@', '#', '?', '\\', '\n', '\r', ' '])
+    {
+        return false;
+    }
+    let host = rest.split('/').next().unwrap_or("");
+    let Some((host, port)) = host.rsplit_once(':') else {
+        return false;
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]") && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+#[derive(Clone)]
+pub struct Settings {
+    pub provider: Provider,
+    pub model: String,
+    pub fast_model: String,
+    pub key: String,
+    pub base_url: String,
+    pub python: String,
+    pub target: String,
+    pub demo: bool,
+    pub mode: Mode,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            provider: Provider::OpenRouter,
+            model: "".into(),
+            fast_model: "".into(),
+            key: "".into(),
+            base_url: "".into(),
+            python: detect_python().unwrap_or_default(),
+            target: "notepad".into(),
+            demo: true,
+            mode: Mode::DryRun,
+        }
+    }
+}
+fn detect_python() -> Option<String> {
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(var) {
+            let p = PathBuf::from(base)
+                .join("Freefall")
+                .join("brain")
+                .join("python")
+                .join("python.exe");
+            if p.is_file() {
+                return Some(p.to_string_lossy().into());
+            }
+        }
+    }
+    None
+}
+impl Settings {
+    pub fn validate(&self, prompt: &str) -> Result<(), String> {
+        if prompt.trim().is_empty() || prompt.len() > 8192 {
+            return Err("Enter a request (max 8 KB).".into());
+        }
+        if self.demo {
+            return Ok(());
+        }
+        if !cfg!(windows) {
+            return Err(
+                "Real desktop control is Windows-only. Switch to Offline demo on this computer."
+                    .into(),
+            );
+        }
+        self.provider.spec(&self.model)?;
+        if !self.fast_model.trim().is_empty() {
+            self.provider.spec(&self.fast_model)?;
+        }
+        if self.provider.local() && !loopback_url(self.base_url.trim()) {
+            return Err(
+                "Local provider URL must be an explicit loopback HTTP(S) address with a port."
+                    .into(),
+            );
+        }
+        if !matches!(self.mode, Mode::DryRun | Mode::Guide | Mode::Background) {
+            return Err("Drive mode is disabled in this MVP.".into());
+        }
+        let target = self.target.trim();
+        if target.is_empty()
+            || target.len() > 100
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
+        {
+            return Err("Enter the executable name of a running app, e.g. notepad.".into());
+        }
+        if !Path::new(&self.python).is_file() {
+            return Err(
+                "Select the bundled Freefall brain python.exe from its installed folder.".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Status(String),
+    Log(String),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Consent {
+        question: String,
+        answer: Sender<bool>,
+    },
+    Finished(Result<(), String>),
+}
+pub struct Job {
+    pub rx: Receiver<Event>,
+    pub cancel: Arc<AtomicBool>,
+}
+impl Job {
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::SeqCst)
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+pub fn launch(settings: Settings, prompt: String) -> Result<Job, String> {
+    settings.validate(&prompt)?;
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    thread::Builder::new()
+        .name("jayflow-session".into())
+        .spawn(move || {
+            let result = if settings.demo {
+                demo(&tx, &c)
+            } else {
+                real(settings, &prompt, &tx, &c)
+            };
+            let result = if c.load(Ordering::SeqCst) {
+                Err("Stopped by you.".into())
+            } else {
+                result
+            };
+            let _ = tx.send(Event::Finished(result));
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Job { rx, cancel })
+}
+fn demo(tx: &Sender<Event>, cancel: &AtomicBool) -> Result<(), String> {
+    let steps = [
+        (
+            "Offline fixture",
+            "No microphone, network, screen capture or system input.",
+        ),
+        (
+            "Reading the simulated app",
+            "Fixture: Notepad-like text field and Save button.",
+        ),
+        (
+            "Planning",
+            "Scripted demonstration: focus text field, type into fixture, verify.",
+        ),
+        ("Safety check", "Dry-run: no real input will be posted."),
+        (
+            "Verification",
+            "Fixture workflow complete; this is not a real AI response.",
+        ),
+    ];
+    for (label, line) in steps {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Stopped by you.".into());
+        }
+        let _ = tx.send(Event::Status(label.into()));
+        let _ = tx.send(Event::Log(line.into()));
+        for _ in 0..12 {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Stopped by you.".into());
+            }
+            thread::sleep(Duration::from_millis(30))
+        }
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn real(_: Settings, _: &str, _: &Sender<Event>, _: &AtomicBool) -> Result<(), String> {
+    Err("Windows desktop backend is unavailable on this OS.".into())
+}
+
+#[cfg(windows)]
+fn real(
+    s: Settings,
+    prompt: &str,
+    tx: &Sender<Event>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    use freefall_client_core::{
+        consent::Gate,
+        owner,
+        runner::{self, Args, RunHooks},
+        safety::{UserEvent, UserEventKind},
+    };
+    use freefall_windows::{brain, win};
+    use std::{net::TcpListener, sync::mpsc::RecvTimeoutError};
+    // Start our own loopback brain instead of trusting the existing port/process.
+    // No API credentials are written to disk or passed as CLI arguments.
+    let _ = tx.send(Event::Status("Starting local brain".into()));
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    drop(listener);
+    let token = owner::random_hex()?;
+    let data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or("LOCALAPPDATA unavailable")?
+        .join("JayFlow");
+    std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+    // Strict, per-run config. Ignore pre-existing Freefall env overrides; do
+    // not disable the upstream safety gate or allow the drive mode.
+    let config = data.join(format!("session-{}.toml", owner::random_hex()?));
+    struct Clean(PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _clean = Clean(config.clone());
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&config)
+        .map_err(|e| e.to_string())?;
+    f.write_all(b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_seconds = 120.0\n").map_err(|e|e.to_string())?;
+    drop(f);
+    let mut cmd = brain::command(Path::new(&s.python), addr, &token);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("FREEFALL_")
+        {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.env("FREEFALL_OWNER_TOKEN", &token)
+        .env("FREEFALL_EXIT_WITH_APP", "1")
+        .env("FREEFALL_DATA_DIR", &data)
+        .arg("--config")
+        .arg(&config)
+        .arg("--provider")
+        .arg(s.provider.spec(&s.model)?)
+        .arg("--decider")
+        .arg(if s.fast_model.trim().is_empty() {
+            "local".into()
+        } else {
+            format!("structured:{}", s.provider.spec(&s.fast_model)?)
+        });
+    if let Some(k) = s.provider.key_env() {
+        if !s.key.is_empty() {
+            cmd.env(k, &s.key);
+        }
+    }
+    if s.provider.local() {
+        cmd.env(
+            format!(
+                "FREEFALL_{}_BASE_URL",
+                s.provider.vendor().to_ascii_uppercase().replace('-', "_")
+            ),
+            s.base_url.trim(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let brain = brain::StartedBrain::start(cmd, addr, Duration::from_secs(30))?;
+    for note in brain.notes() {
+        let _ = tx.send(Event::Log(redact(&note, &s.key)));
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Stopped before capture.".into());
+    }
+    win::init()?;
+    let target = win::find_target(s.target.trim())?;
+    let backends = win::backends(Some(target), s.mode == Mode::Background)?;
+    let monitor = win::monitor::Monitor::start()?;
+    let c = cancel.clone();
+    let start = Instant::now();
+    let mut stopping = false;
+    let hook = Box::new(move || {
+        let mut ev = monitor.drain();
+        if c.load(Ordering::SeqCst) && !stopping {
+            stopping = true;
+            let t = start.elapsed().as_secs_f64();
+            ev.push(UserEvent {
+                kind: UserEventKind::KeyDown { escape: true },
+                tag: 0,
+                t,
+            });
+            ev.push(UserEvent {
+                kind: UserEventKind::KeyDown { escape: true },
+                tag: 0,
+                t: t + 0.0001,
+            });
+        }
+        ev
+    });
+    let ctx = tx.clone();
+    let co = cancel.clone();
+    // The upstream gate asks the GUI about the ACTUAL disclosed recipients,
+    // every session (path None), before any frame. Never use --yes.
+    let consent = Gate::new(
+        None,
+        false,
+        Box::new(move |q, idle| {
+            let (answer, reply) = mpsc::channel();
+            if ctx
+                .send(Event::Consent {
+                    question: q.to_string(),
+                    answer,
+                })
+                .is_err()
+            {
+                return None;
+            }
+            loop {
+                if co.load(Ordering::SeqCst) {
+                    return Some("n".into());
+                }
+                match reply.recv_timeout(Duration::from_millis(50)) {
+                    Ok(yes) => {
+                        return Some(
+                            if yes && !co.load(Ordering::SeqCst) {
+                                "y"
+                            } else {
+                                "n"
+                            }
+                            .into(),
+                        );
+                    }
+                    Err(RecvTimeoutError::Timeout) => idle(),
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+        }),
+    )
+    .sharing(format!(
+        "Private scope: {} only. Stop or Esc twice to end.",
+        s.target
+    ));
+    let a = Args {
+        brain: owner::url(addr),
+        text: Some(prompt.to_string()),
+        mode: s.mode,
+        private: Some(s.target.trim().into()),
+        fake: false,
+        seconds: 120,
+        yes: false,
+        show_password_managers: false,
+    };
+    let hooks = RunHooks {
+        target,
+        user_events: hook,
+        consent: Some(consent),
+        owner_token: Some(token),
+    };
+    let _ = tx.send(Event::Status("Waiting for capture permission".into()));
+    let result =
+        runner::run_with_output(freefall_windows::CLIENT_NAME, &a, backends, hooks, |line| {
+            let line = redact(&line, &s.key);
+            if let Some(label) = line.strip_prefix("progress: ") {
+                let _ = tx.send(Event::Status(label.to_string()));
+            }
+            if line.starts_with("consent: accepted") || line.starts_with("Private scope:") {
+                let _ = tx.send(Event::Status("Working in selected app".into()));
+            }
+            let _ = tx.send(Event::Log(line));
+        })
+        .map_err(|e| redact(&e, &s.key));
+    drop(brain);
+    result
+}
+#[cfg(any(windows, test))]
+fn redact(text: &str, key: &str) -> String {
+    if key.is_empty() {
+        text.into()
+    } else {
+        text.replace(key, "[redacted]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn provider_model_spec() {
+        assert_eq!(
+            Provider::OpenRouter.spec("anthropic/claude-haiku").unwrap(),
+            "openrouter:anthropic/claude-haiku"
+        );
+        assert!(Provider::Gemini.spec("a\n--yes").is_err());
+        assert!(Provider::Ollama.spec("").is_err());
+    }
+    #[test]
+    fn loopback_only() {
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:8000/v1",
+            "https://[::1]:5555/v1",
+        ] {
+            assert!(loopback_url(url), "{url}")
+        }
+        for url in [
+            "http://evil.com:80",
+            "http://127.0.0.1:80@evil.com",
+            "http://localhost:0",
+            "http://localhost:80?to=evil",
+            "file://localhost:8",
+            "http://localhost.evil:12",
+        ] {
+            assert!(!loopback_url(url), "{url}")
+        }
+    }
+    #[test]
+    fn prompt_guard() {
+        assert!(Settings::default().validate("  ").is_err());
+        assert!(Settings::default().validate("test").is_ok())
+    }
+    #[test]
+    fn cancel_demo() {
+        let j = launch(Settings::default(), "test".into()).unwrap();
+        j.stop();
+        let mut finished = false;
+        while let Ok(e) = j.rx.recv_timeout(Duration::from_secs(2)) {
+            if let Event::Finished(r) = e {
+                assert!(r.is_err());
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished)
+    }
+    #[test]
+    fn no_secrets_in_logs() {
+        assert_eq!(redact("bad secret", "secret"), "bad [redacted]")
+    }
+    #[test]
+    fn demo_runs_to_end() {
+        let j = launch(Settings::default(), "test".into()).unwrap();
+        let mut logs = 0;
+        loop {
+            match j.rx.recv_timeout(Duration::from_secs(4)).unwrap() {
+                Event::Log(_) => logs += 1,
+                Event::Finished(r) => {
+                    assert!(r.is_ok());
+                    break;
+                }
+                Event::Consent { .. } => panic!("offline fixture asked for capture"),
+                _ => {}
+            }
+        }
+        assert_eq!(logs, 5)
+    }
+}
