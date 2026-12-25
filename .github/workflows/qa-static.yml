@@ -1,0 +1,24 @@
+name: Static creative QA
+on:
+  pull_request:
+    paths:
+      - 'tools/qa/**'
+      - '.github/workflows/qa-static.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/qa/**'
+      - '.github/workflows/qa-static.yml'
+permissions:
+  contents: read
+jobs:
+  static-evidence:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Synthetic Roblox XML evidence tests (no real app or credentials)
+        run: python -m unittest discover -s tools/qa -v
