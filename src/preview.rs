@@ -5,8 +5,8 @@ use std::{
     collections::HashMap,
     io::{self, Write},
 };
-const W: usize = 530;
-const H: usize = 650;
+const W: usize = 610;
+const H: usize = 300;
 struct Tex {
     size: [usize; 2],
     pixels: Vec<egui::Color32>,
@@ -15,10 +15,16 @@ pub fn render(path: &str) -> io::Result<()> {
     let ctx = egui::Context::default();
     let mut app = App::new(&ctx, true);
     std::thread::sleep(std::time::Duration::from_millis(2100));
+    let variant = std::env::var("JAYFLOW_PREVIEW_STATE").unwrap_or_default();
+    let (width, height) = match variant.as_str() {
+        "pill" => (198., 58.),
+        "idle" => (610., 164.),
+        _ => (W as f32, H as f32),
+    };
     let input = || egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
-            egui::vec2(W as f32, H as f32),
+            egui::vec2(width, height),
         )),
         ..Default::default()
     };
@@ -29,6 +35,17 @@ pub fn render(path: &str) -> io::Result<()> {
         "demo work did not finish"
     );
     update(&mut textures, output.textures_delta);
+    if variant == "pill" || variant == "idle" {
+        app.collapsed = variant == "pill";
+        app.settings.demo = false;
+        app.prompt.clear();
+        app.answer.clear();
+        app.log.clear();
+        app.duration = None;
+        app.status = "Sẵn sàng".into();
+        app.error = false;
+        app.focus_prompt = false;
+    }
     // A second layout pass settles the scroll region.
     let output = ctx.run(input(), |ctx| app.render(ctx));
     update(&mut textures, output.textures_delta);

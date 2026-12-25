@@ -1,64 +1,75 @@
-# JayFlow — Windows desktop agent MVP v0.1.1
+# JayFlow AIO v0.2 — private Windows proof of concept
 
-JayFlow is a prototype desktop companion for Windows, with a Rust/egui GUI and the upstream Freefall client and protocol. It starts in an explicitly labelled **offline scripted demo**. It is not a replacement for Skydive yet: native voice capture, realtime conversation, global hotkey, click-through annotation/cursor, cross-app Drive mode, and long-running workflows are planned, not shipped.
+A model-agnostic Windows desktop agent inspired by the interaction model of
+Skydive and built on Freefall's Windows Rust client and Python brain.
+**Not production-ready Skydive parity.** This is the next functional test build.
 
-## Quick start (Windows x64) — portable
-1. Extract **the entire** JayFlow 0.1.1 portable ZIP to one folder. Keep the
-   `brain` directory beside `JayFlow.exe`. Run JayFlow.exe. The portable
-   package includes the Freefall-compatible Python brain and its Python 3.13
-   runtime; no separate Freefall, Python or Rust installation is needed.
-2. Start with Offline demo, then open **Model & settings → Windows agent**.
-   Google Gemini and `gemini-3.5-flash-lite` are the defaults; enter your own
-   eligible API key from https://aistudio.google.com/api-keys. Alternatively
-   select another provider and an available vision model ID. The app discovers
-   its bundled runtime relative to the executable.
-3. For local models use Ollama, LM Studio or an OpenAI-compatible loopback
-   HTTP(S) server with an explicit port. A fast decision model is optional
-   (same provider; blank = local safety checker).
-4. Open a harmless target e.g. Notepad, select `notepad`, begin in Preview or
-   Guide (no input). Approve the actual named data recipients if recognized.
-   Only then choose Act in app. Stop or double Esc stops the run.
-   Upstream high-risk confirmation requests are denied; don't use elevated
-   Windows windows or sensitive text. Free tier data treatment varies by provider.
+## Use
+- Run the Windows AIO EXE alone. The verified Python brain is compressed in
+  the executable and extracted into a versioned per-user JayFlow folder on
+  the first run. No separate Freefall / Python / Rust installation or ZIP
+  extraction is required. No administrator privilege is needed.
+- Click the small top-of-screen pill, or Ctrl+Shift+Space (if registration
+  succeeds). Enter text. Hướng dẫn reads the primary screen without input;
+  Thao tác is the explicit foreground desktop-control option. The app
+  asks for the actual recipients and full desktop permission before frames
+  or input. Common exact commands such as “mở Notepad” launch the named
+  system application directly without AI (not a shell).
+- Stop / Esc twice cancels; mouse/keyboard takeover uses the upstream
+  Freefall monitor. A risky confirmation is denied rather than silently
+  approved. Settings are separate and credentials may be saved using
+  Windows DPAPI. The app excludes its own overlay from capture where
+  Windows permits and refuses its own window's input.
+- Voice is optional: click Nói, allow microphone and Google Gemini
+  transcription, speak up to 20 seconds, click Xong, review transcript,
+  then submit. No microphone capture in the background.
+- The owned loopback brain stays warm between requests with the same
+  model settings; changed settings restart it. Streaming statuses and
+  answers are shown locally. After actions, desktop capture refreshes
+  immediately or at ~350 ms intervals. This is not the same as Skydive's
+  continuous realtime multimodal video inference.
+- Private app mode and model settings are in the expanded settings panel.
+  Full-screen mode currently targets the primary monitor only.
 
-The portable executable is unsigned. The runtime was extracted as data from
-the official Freefall v0.3.1 MSI after verifying its published SHA-256,
-without running the installer. It ships as an adjacent runtime, not a separate
-installation. Keep the folder intact. See PORTABLE-PROVENANCE.txt in the ZIP.
+The personal test build may be compiled with `JAYFLOW_PERSONAL_GEMINI_KEY`
+as a one-time bootstrap. It is recoverable from the personal binary, so
+**do not distribute that binary**. The source repo has no API key, and a
+normal build omits this environment variable. The app encrypts stored
+credentials with DPAPI; change/delete the key in Settings if needed.
+A copied key from chat should be replaced when the test ends.
 
-To build from source on Windows with Rust + MSVC Build Tools, use
-`cargo build --locked --release`. Place the verified extracted `brain` directory
-beside the resulting executable (or use the supplied portable runtime).
-
-Real screen interaction is Windows-only. The Linux build is a scripted UI demo and never captures the screen or sends mouse/keyboard input. The demo ignores the prompt semantically: it has no model and shows a fixed fixture; it is marked as such.
-
-## Architecture
-- Rust UI (egui/eframe) runs a worker thread so model/brain startup and network do not block redraw. Provider choice is separate from the OS executor.
-- Owned Python brain (bundled portable runtime) launched on an ephemeral loopback port; upstream HMAC proof authenticates it, not an arbitrary existing server.
-- The upstream Rust Windows client owns Windows.Graphics.Capture, UI Automation, background execution, scoped process identity and input handling. All sessions bind to one app; the client does not offer Drive.
-- The original Freefall consent gate asks in the GUI about actual upstream-reported recipients before each session; no `--yes`. The UI's Stop asks the original arbiter to cancel and release input. Upstream risky-action confirmations are denied.
-- A small upstream integration patch exposes planner labels and command acknowledgment/refusal as progress; safety and capture logic stay unchanged.
-- API keys are passed only to the owned brain in its environment and are never saved by JayFlow; the masked field retains the key for the current app session. The brain may keep its own local task/diagnostic data in the user's JayFlow data folder; hosted provider data handling is subject to that provider. Screen contents may be sensitive—only approve a trusted recipient and harmless target app.
-- No GitHub publishing; no hidden background recording; no remote brain connection.
-
-## Verification
-```sh
-cargo test --locked
-cargo check --locked --target x86_64-pc-windows-msvc
-cargo run --locked -- --smoke-ui
+## Build
+```powershell
+cargo build --locked --release
 ```
-The cross-target check tests Rust type correctness, not native Windows runtime behavior. Only the scripted demo and platform-neutral tests are verified on the Linux cloud computer. Native Windows capture, UIA, background input, hooks, provider APIs and actual Windows responsiveness need a Windows test machine and the user's chosen provider credential. Don't treat simulated timing as AI latency.
+The non-AIO build requires a sibling brain runtime. For a single executable,
+create a ZIP from the verified official Freefall v0.3.1 MSI containing
+`brain/python/...`, set `JAYFLOW_RUNTIME_ZIP` to the ZIP's absolute path
+and `JAYFLOW_RUNTIME_SHA256` to its SHA-256 hex string, then:
+```powershell
+cargo build --locked --features aio --release
+```
+See `tools/README-portable.md` for obtaining the runtime. Verify the MSI
+and original SBOM; never execute the MSI when extracting its contents for
+a build. The AIO installer refuses unsafe archive paths and checks the
+embedded archive digest; it extracts atomically and never deletes unrelated data.
+The original Freefall MIT license and runtime licenses are retained. See
+`THIRD_PARTY_NOTICES.txt` and `assets/NotoSans-LICENSE.txt`.
 
-## What comes next
-1. Validate Windows end-to-end in Notepad and browser with harmless test data; establish first-feedback, first-action and completion p50/p95 with real vision providers; verify Stop closes the session and no off-target input.
-2. Improve the visual overlay, global shortcut and hotkey-owned push-to-talk (with user-visible microphone state); stream partial STT separately from the planner and add local speech model options.
-3. Add continuous observation, target highlighting, correction and app state verification; compare real model routes by action accuracy, latency and cost, not the model name. Only after explicit consent UI and Windows safety tests, consider foreground/Drive and cross-app workflows.
+## Tests and limitations
+Cloud tests cover the portable extraction, provider validation, audio WAV encoding,
+offline demo/stop, Freefall protocol and consent gates, and explicit GUI
+authorization for Drive. A Windows cross-build verifies the native calls type-check
+and link. The cloud computer runs Linux, so native screen capture, mouse,
+keyboard, microphone, hotkey and DPAPI behavior need a real Windows test.
+No measured real Windows latency or guaranteed task correctness yet.
+Native ink annotations, multimodal continuous conversation, concurrent correction
+during a task, multiple monitor selection and UI confirmation of high-risk
+actions are still future work. No background audio, no arbitrary shell quick
+actions, no default auto-approval, no public GitHub push.
 
-## Attribution
-Vendored Freefall source from https://github.com/walidboulanouar/freefall at a85dec96ac00fbbd59b36a1f308a3b57c9a1c16a, MIT license preserved in `vendor/freefall/LICENSE`. The upstream code is included to make this project reproducible without a GitHub login. The integration progress patch is documented above. JayFlow is a private working prototype; no separate license selected for new project code.
-
-The cloud environment prevented a native X11 virtual-display session. The included
-PNG is an offscreen software rasterization of the actual egui UI after the
-asynchronous offline demo completed. This validates layout/fixture status without
-claiming a running Windows desktop. Use `cargo run --locked -- --render-preview out.ppm`
-on Linux to regenerate it.
+Upstream attribution: https://github.com/walidboulanouar/freefall,
+source at a85dec96ac00fbbd59b36a1f308a3b57c9a1c16a (MIT). The bundled brain is the
+official 0.3.1 release. The modified Rust runner exposes progress/streamed
+answers and adds explicit GUI Drive consent; native Windows input refuses
+the JayFlow overlay itself.

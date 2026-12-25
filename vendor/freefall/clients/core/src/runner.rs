@@ -247,9 +247,26 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_gui_consent(client_name, a, backends, hooks, false, output)
+}
+
+/// A desktop GUI may offer Drive only after an explicit per-task approval.
+/// A real capture consent gate and an authenticated owned brain are required;
+/// the normal headless runner still cannot enable Drive.
+pub fn run_with_gui_consent(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
+    gui_drive_consent: bool,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
+    if a.mode == Mode::Drive && (!gui_drive_consent || hooks.consent.is_none() || hooks.owner_token.is_none()) {
+        return Err("Drive needs explicit GUI consent, a capture gate and owned brain".into());
+    }
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
@@ -260,6 +277,7 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive && gui_drive_consent;
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -448,12 +466,14 @@ fn wait_for_task_stream<T: Transport>(
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
+        let fresh_action = c.results.len() > count;
         for result in c.results.iter().skip(count) {
             output(format!("action: {}", if result.ok {"acknowledged"} else {"refused"}));
         }
         count = c.results.len();
         match event {
             Some(BrainEvent::Label(label)) => output(format!("progress: {}", label.label)),
+            Some(BrainEvent::Say(say)) => output(format!("reply: {}", say.text)),
             Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
                 "done" => return Ok(()),
                 "stopped" => return Err("task stopped".into()),
@@ -470,7 +490,8 @@ fn wait_for_task_stream<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        let interval = if c.cfg.mode == Mode::Drive {Duration::from_millis(350)}else{Duration::from_secs(1)};
+        if now.saturating_sub(last_frame) >= interval || (c.cfg.mode==Mode::Drive && fresh_action) {
             c.capture_once()?;
             last_frame = elapsed();
         }
@@ -1081,6 +1102,14 @@ mod tests {
             let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
+    }
+
+    #[test]
+    fn jayflow_drive_refuses_without_gui_gate_and_owner() {
+        let mut a=parse_args(&s(&["--fake","--text","test"])).unwrap();
+        a.mode=Mode::Drive;
+        let result=run_with_gui_consent("test",&a,fakes::backends(None).0,RunHooks::fake(),true,|_|{});
+        assert!(result.unwrap_err().contains("explicit GUI consent"));
     }
 
     #[test]

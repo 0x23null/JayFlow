@@ -1,5 +1,6 @@
 // JayFlow uses Freefall's original scope checks, consent, input arbiter and owner proof.
 use freefall_client_core::protocol::Mode;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -11,7 +12,7 @@ use std::time::Duration;
 #[cfg(windows)]
 use std::time::Instant;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provider {
     OpenAi,
     Anthropic,
@@ -112,6 +113,7 @@ pub struct Settings {
     pub target: String,
     pub demo: bool,
     pub mode: Mode,
+    pub drive_approved: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -121,10 +123,14 @@ impl Default for Settings {
             fast_model: "".into(),
             key: "".into(),
             base_url: "".into(),
-            python: detect_python().unwrap_or_default(),
+            python: crate::runtime::detected()
+                .or_else(|| detect_python().map(PathBuf::from))
+                .map(|p| p.to_string_lossy().into())
+                .unwrap_or_default(),
             target: "notepad".into(),
-            demo: true,
-            mode: Mode::DryRun,
+            demo: !cfg!(windows),
+            mode: Mode::Drive,
+            drive_approved: false,
         }
     }
 }
@@ -171,6 +177,12 @@ impl Settings {
                     .into(),
             );
         }
+        if self.mode == Mode::Drive && quick_action(prompt).is_some() {
+            return Ok(());
+        }
+        if self.mode == Mode::Drive && !self.drive_approved {
+            return Err("Desktop control requires your explicit approval.".into());
+        }
         self.provider.spec(&self.model)?;
         if !self.fast_model.trim().is_empty() {
             self.provider.spec(&self.fast_model)?;
@@ -181,25 +193,74 @@ impl Settings {
                     .into(),
             );
         }
-        if !matches!(self.mode, Mode::DryRun | Mode::Guide | Mode::Background) {
-            return Err("Drive mode is disabled in this MVP.".into());
+        if self.mode == Mode::Background {
+            let target = self.target.trim();
+            if target.is_empty()
+                || target.len() > 100
+                || !target
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
+            {
+                return Err(
+                    "Choose a running app executable name for the private app mode.".into(),
+                );
+            }
         }
-        let target = self.target.trim();
-        if target.is_empty()
-            || target.len() > 100
-            || !target
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
+        if !crate::runtime::embedded()
+            && !Path::new(&self.python).is_file()
+            && crate::runtime::detected().is_none()
         {
-            return Err("Enter the executable name of a running app, e.g. notepad.".into());
-        }
-        if !Path::new(&self.python).is_file() {
-            return Err(
-                "Bundled runtime missing. Extract the entire JayFlow portable ZIP, including the brain folder, then reopen JayFlow.".into(),
-            );
+            return Err("Runtime unavailable. Use the AIO executable.".into());
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickAction {
+    Notepad,
+    Calculator,
+    Paint,
+    Explorer,
+    Settings,
+}
+pub fn quick_action(prompt: &str) -> Option<QuickAction> {
+    let request = prompt
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_lowercase();
+    match request.as_str() {
+        "open notepad" | "mở notepad" | "mở sổ tay" => Some(QuickAction::Notepad),
+        "open calculator" | "mở calculator" | "mở máy tính" => Some(QuickAction::Calculator),
+        "open paint" | "mở paint" => Some(QuickAction::Paint),
+        "open file explorer" | "open explorer" | "mở file explorer" | "mở explorer" => {
+            Some(QuickAction::Explorer)
+        }
+        "open settings" | "mở settings" | "mở cài đặt" => Some(QuickAction::Settings),
+        _ => None,
+    }
+}
+#[cfg(windows)]
+fn run_quick(action: QuickAction, tx: &Sender<Event>) -> Result<(), String> {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or("SystemRoot unavailable")?;
+    let (exe, args, label) = match action {
+        QuickAction::Notepad => (root.join("System32/notepad.exe"), vec![], "Notepad"),
+        QuickAction::Calculator => (root.join("System32/calc.exe"), vec![], "Calculator"),
+        QuickAction::Paint => (root.join("System32/mspaint.exe"), vec![], "Paint"),
+        QuickAction::Explorer => (root.join("explorer.exe"), vec![], "File Explorer"),
+        QuickAction::Settings => (root.join("explorer.exe"), vec!["ms-settings:"], "Settings"),
+    };
+    let _ = tx.send(Event::Status(format!("Mở {label}")));
+    std::process::Command::new(exe)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("Không mở được {label}: {e}"))?;
+    let _ = tx.send(Event::Log(format!(
+        "Đã yêu cầu Windows mở {label} (không gọi AI)."
+    )));
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -291,6 +352,22 @@ fn real(_: Settings, _: &str, _: &Sender<Event>, _: &AtomicBool) -> Result<(), S
 }
 
 #[cfg(windows)]
+struct WarmBrain {
+    process: freefall_windows::brain::StartedBrain,
+    addr: std::net::SocketAddr,
+    token: String,
+    fingerprint: String,
+}
+#[cfg(windows)]
+static WARM_BRAIN: std::sync::Mutex<Option<WarmBrain>> = std::sync::Mutex::new(None);
+pub fn shutdown_warm() {
+    #[cfg(windows)]
+    if let Ok(mut pool) = WARM_BRAIN.try_lock() {
+        drop(pool.take());
+    }
+}
+
+#[cfg(windows)]
 fn real(
     s: Settings,
     prompt: &str,
@@ -305,87 +382,142 @@ fn real(
     };
     use freefall_windows::{brain, win};
     use std::{net::TcpListener, sync::mpsc::RecvTimeoutError};
-    // Start our own loopback brain instead of trusting the existing port/process.
-    // No API credentials are written to disk or passed as CLI arguments.
-    let _ = tx.send(Event::Status("Starting local brain".into()));
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    drop(listener);
-    let token = owner::random_hex()?;
-    let data = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or("LOCALAPPDATA unavailable")?
-        .join("JayFlow");
-    std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
-    // Strict, per-run config. Ignore pre-existing Freefall env overrides; do
-    // not disable the upstream safety gate or allow the drive mode.
-    let config = data.join(format!("session-{}.toml", owner::random_hex()?));
-    struct Clean(PathBuf);
-    impl Drop for Clean {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+    if s.mode == Mode::Drive {
+        if let Some(action) = quick_action(prompt) {
+            return run_quick(action, tx);
         }
     }
-    let _clean = Clean(config.clone());
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&config)
-        .map_err(|e| e.to_string())?;
-    f.write_all(b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_seconds = 120.0\n").map_err(|e|e.to_string())?;
-    drop(f);
-    let mut cmd = brain::command(Path::new(&s.python), addr, &token);
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("FREEFALL_")
+    let _ = tx.send(Event::Status("Chuẩn bị runtime AI…".into()));
+    let python = if crate::runtime::embedded() {
+        crate::runtime::ensure()?
+    } else if Path::new(&s.python).is_file() {
+        PathBuf::from(&s.python)
+    } else {
+        crate::runtime::ensure()?
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Stopped before capture.".into());
+    }
+    let mut pool = WARM_BRAIN
+        .lock()
+        .map_err(|_| "AI runtime lock unavailable")?;
+    // Reuse only our own authenticated child and only for identical model
+    // configuration. The signature contains a hash, never a raw API key.
+    let fingerprint = owner::sha256_hex(
+        format!(
+            "{:?}\0{}\0{}\0{}\0{}\0{}",
+            s.provider,
+            s.model,
+            s.fast_model,
+            s.base_url,
+            python.display(),
+            s.key
+        )
+        .as_bytes(),
+    );
+    let reuse = pool
+        .as_mut()
+        .is_some_and(|p| p.fingerprint == fingerprint && p.process.exited().is_none());
+    if !reuse {
+        drop(pool.take());
+        // Start our own loopback brain instead of trusting the existing port/process.
+        // No API credentials are written to disk or passed as CLI arguments.
+        let _ = tx.send(Event::Status("Starting local brain".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        drop(listener);
+        let token = owner::random_hex()?;
+        let data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or("LOCALAPPDATA unavailable")?
+            .join("JayFlow");
+        std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+        // Strict, per-run config. Ignore pre-existing Freefall env overrides; do
+        // not disable the upstream safety gate or allow the drive mode.
+        let config = data.join(format!("session-{}.toml", owner::random_hex()?));
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _clean = Clean(config.clone());
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&config)
+            .map_err(|e| e.to_string())?;
+        f.write_all(b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_seconds = 120.0\n").map_err(|e|e.to_string())?;
+        drop(f);
+        let mut cmd = brain::command(&python, addr, &token);
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("FREEFALL_")
+            {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("FREEFALL_OWNER_TOKEN", &token)
+            .env("FREEFALL_EXIT_WITH_APP", "1")
+            .env("FREEFALL_DATA_DIR", &data)
+            .arg("--config")
+            .arg(&config)
+            .arg("--provider")
+            .arg(s.provider.spec(&s.model)?)
+            .arg("--decider")
+            .arg(if s.fast_model.trim().is_empty() {
+                "local".into()
+            } else {
+                format!("structured:{}", s.provider.spec(&s.fast_model)?)
+            });
+        if let Some(k) = s.provider.key_env() {
+            if !s.key.is_empty() {
+                cmd.env(k, &s.key);
+            }
+        }
+        if s.provider.local() {
+            cmd.env(
+                format!(
+                    "FREEFALL_{}_BASE_URL",
+                    s.provider.vendor().to_ascii_uppercase().replace('-', "_")
+                ),
+                s.base_url.trim(),
+            );
+        }
+        #[cfg(windows)]
         {
-            cmd.env_remove(k);
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
         }
-    }
-    cmd.env("FREEFALL_OWNER_TOKEN", &token)
-        .env("FREEFALL_EXIT_WITH_APP", "1")
-        .env("FREEFALL_DATA_DIR", &data)
-        .arg("--config")
-        .arg(&config)
-        .arg("--provider")
-        .arg(s.provider.spec(&s.model)?)
-        .arg("--decider")
-        .arg(if s.fast_model.trim().is_empty() {
-            "local".into()
-        } else {
-            format!("structured:{}", s.provider.spec(&s.fast_model)?)
+        let brain = brain::StartedBrain::start(cmd, addr, Duration::from_secs(30))?;
+        for note in brain.notes() {
+            let _ = tx.send(Event::Log(redact(&note, &s.key)));
+        }
+
+        *pool = Some(WarmBrain {
+            process: brain,
+            addr,
+            token,
+            fingerprint,
         });
-    if let Some(k) = s.provider.key_env() {
-        if !s.key.is_empty() {
-            cmd.env(k, &s.key);
-        }
+    } else {
+        let _ = tx.send(Event::Status("Đang dùng phiên AI sẵn sàng…".into()));
     }
-    if s.provider.local() {
-        cmd.env(
-            format!(
-                "FREEFALL_{}_BASE_URL",
-                s.provider.vendor().to_ascii_uppercase().replace('-', "_")
-            ),
-            s.base_url.trim(),
-        );
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let brain = brain::StartedBrain::start(cmd, addr, Duration::from_secs(30))?;
-    for note in brain.notes() {
-        let _ = tx.send(Event::Log(redact(&note, &s.key)));
-    }
+    let current = pool.as_ref().ok_or("Local brain unavailable")?;
+    let addr = current.addr;
+    let token = current.token.clone();
     if cancel.load(Ordering::SeqCst) {
         return Err("Stopped before capture.".into());
     }
     win::init()?;
-    let target = win::find_target(s.target.trim())?;
-    let backends = win::backends(Some(target), s.mode == Mode::Background)?;
+    let target = if s.mode == Mode::Background {
+        Some(win::find_target(s.target.trim())?)
+    } else {
+        None
+    };
+    let backends = win::backends(target, s.mode == Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
     let c = cancel.clone();
     let start = Instant::now();
@@ -448,39 +580,55 @@ fn real(
         }),
     )
     .sharing(format!(
-        "Private scope: {} only. Stop or Esc twice to end.",
-        s.target
+        "{}. Stop or Esc twice to end.",
+        if s.mode == Mode::Background {
+            format!("Private app: {}", s.target)
+        } else if s.mode == Mode::Drive {
+            "Desktop control: screen + pointer + keyboard".into()
+        } else {
+            "Guide: screen only; no input".into()
+        }
     ));
     let a = Args {
         brain: owner::url(addr),
         text: Some(prompt.to_string()),
         mode: s.mode,
-        private: Some(s.target.trim().into()),
+        private: target.map(|_| s.target.trim().into()),
         fake: false,
         seconds: 120,
         yes: false,
         show_password_managers: false,
     };
     let hooks = RunHooks {
-        target,
+        target: target.unwrap_or(runner::FAKE_TARGET),
         user_events: hook,
         consent: Some(consent),
         owner_token: Some(token),
     };
     let _ = tx.send(Event::Status("Waiting for capture permission".into()));
-    let result =
-        runner::run_with_output(freefall_windows::CLIENT_NAME, &a, backends, hooks, |line| {
+    let result = runner::run_with_gui_consent(
+        freefall_windows::CLIENT_NAME,
+        &a,
+        backends,
+        hooks,
+        s.drive_approved,
+        |line| {
             let line = redact(&line, &s.key);
             if let Some(label) = line.strip_prefix("progress: ") {
                 let _ = tx.send(Event::Status(label.to_string()));
             }
-            if line.starts_with("consent: accepted") || line.starts_with("Private scope:") {
+            if line.starts_with("consent: accepted")
+                || line.starts_with("Private app:")
+                || line.starts_with("Desktop control:")
+                || line.starts_with("Guide:")
+            {
                 let _ = tx.send(Event::Status("Working in selected app".into()));
             }
             let _ = tx.send(Event::Log(line));
-        })
-        .map_err(|e| redact(&e, &s.key));
-    drop(brain);
+        },
+    )
+    .map_err(|e| redact(&e, &s.key));
+    drop(pool);
     result
 }
 #[cfg(any(windows, test))]
@@ -507,6 +655,12 @@ mod tests {
         std::fs::write(&runtime, b"fixture").unwrap();
         assert_eq!(portable_python(&exe), Some(runtime));
         std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn quick_actions_are_exact_not_shell() {
+        assert_eq!(quick_action("MỞ NOTEPAD!"), Some(QuickAction::Notepad));
+        assert_eq!(quick_action("open notepad && calc"), None);
+        assert_eq!(quick_action("open powershell"), None);
     }
     #[test]
     fn provider_model_spec() {
@@ -540,11 +694,25 @@ mod tests {
     #[test]
     fn prompt_guard() {
         assert!(Settings::default().validate("  ").is_err());
-        assert!(Settings::default().validate("test").is_ok())
+        assert!(
+            Settings {
+                demo: true,
+                ..Settings::default()
+            }
+            .validate("test")
+            .is_ok()
+        )
     }
     #[test]
     fn cancel_demo() {
-        let j = launch(Settings::default(), "test".into()).unwrap();
+        let j = launch(
+            Settings {
+                demo: true,
+                ..Settings::default()
+            },
+            "test".into(),
+        )
+        .unwrap();
         j.stop();
         let mut finished = false;
         while let Ok(e) = j.rx.recv_timeout(Duration::from_secs(2)) {
@@ -562,7 +730,14 @@ mod tests {
     }
     #[test]
     fn demo_runs_to_end() {
-        let j = launch(Settings::default(), "test".into()).unwrap();
+        let j = launch(
+            Settings {
+                demo: true,
+                ..Settings::default()
+            },
+            "test".into(),
+        )
+        .unwrap();
         let mut logs = 0;
         loop {
             match j.rx.recv_timeout(Duration::from_secs(4)).unwrap() {

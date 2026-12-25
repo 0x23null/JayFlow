@@ -1,30 +1,22 @@
-JAYFLOW 0.1.1 — PORTABLE WINDOWS x64
-===================================
-KHÔNG CẦN CÀI FREEFALL, PYTHON HOẶC RUST.
+JAYFLOW AIO 0.2 — WINDOWS x64 (BETA)
+====================================
+Chỉ cần một EXE. Không cần giải nén ZIP, không cần cài Freefall hay Python.
+Lần mở đầu app tự chuẩn bị runtime trong thư mục riêng của người dùng.
 
-1. Giải nén TOÀN BỘ ZIP. Giữ nguyên thư mục brain cạnh JayFlow.exe.
-   Chạy JayFlow.exe. Bản thử chưa ký số: đối chiếu SHA256SUMS nếu
-   cần xác minh tệp, không chạy nếu nguồn tệp không đáng tin.
-2. Offline Demo để kiểm tra giao diện và nút Stop. Đây là kịch bản
-   mô phỏng, không gọi AI hay điều khiển máy.
-3. Vào Model & settings → Windows agent.
-   Mặc định đã chọn Google Gemini / gemini-3.5-flash-lite.
-   Tạo API key ở https://aistudio.google.com/api-keys và nhập vào app.
-   Không gửi API key qua chat. Để Fast decision model trống.
-   Tài khoản Free Tier đủ điều kiện sẽ được dùng miễn phí trong quota.
-   Google có thể dùng dữ liệu từ free tier để cải thiện sản phẩm.
-4. Mở Notepad bình thường (không Administrator), Bound app = notepad.
-   Nhập: Type Hello JayFlow into Notepad.
-   Chạy Preview trước, đọc và chấp thuận nơi gửi màn hình nếu đúng.
-   Preview không gõ thật. Sau đó có thể thử Act in app.
-   Bấm Stop hoặc Esc hai lần để dừng. Chỉ dùng dữ liệu giả để test.
-
-Không cần cài thêm Freefall; phần xử lý AI đã được đóng kèm.
-Nếu app báo Runtime missing, hãy giải nén cả thư mục brain, không
-copy riêng file EXE. Provider local cần server riêng đang chạy.
-
-Trạng thái: 89 bài kiểm thử Rust (7 app + 82 core) đã vượt qua;
-biên dịch Windows x64 thành công. Kiểm tra runtime đã đủ file,
-phiên bản và SHA256 gốc. Chưa thể chạy trên Windows thật hoặc test
-API thật vì máy Jay dùng Linux. Voice, phím nóng, overlay realtime
-và điều khiển nhiều ứng dụng sẽ làm ở các bước tiếp theo.
+1. Chạy JayFlow AIO. Một viên điều khiển nhỏ xuất hiện ở giữa mép trên
+   màn hình. Bấm để mở ô nhập text, hoặc Ctrl+Shift+Space.
+2. Chọn Thao tác. Thử nhập "mở Notepad" (lệnh Windows trực tiếp).
+3. Tiếp theo nhập "Gõ Xin chào vào Notepad" để test AI thật. Đọc popup
+   hỏi quyền chia sẻ màn hình chính và quyền điều khiển. Chỉ cho phép
+   nếu đúng provider và mục tiêu. Ấn Dừng hoặc Esc hai lần khi cần.
+4. Hướng dẫn = đọc/giải thích mà không click. Nói là tùy chọn:
+   bấm Nói, đồng ý phiên âm qua Gemini, bấm Xong; đọc lại text rồi chạy.
+5. Cài đặt bằng nút Cài đặt; đổi provider, model, API key, chế độ app riêng.
+   Khóa API lưu mã hóa trên Windows. Bản test cá nhân có key bootstrap
+   bên trong EXE, có thể trích xuất nếu chia sẻ. KHÔNG chia sẻ EXE riêng này.
+   Mã nguồn không có key.
+6. Chưa ký số, chưa chạy thực tế trên Windows từ máy Jay. Các tính năng
+   native cần bạn thử, đặc biệt quyền screen capture, chuột, bàn phím, mic.
+   Dùng Notepad với nội dung giả; không mở dữ liệu hoặc mật khẩu cá nhân.
+   Chưa đạt toàn bộ Skydive: chưa có vẽ annotation native, live voice
+   liên tục, chỉnh lệnh giữa tác vụ, đa màn hình và benchmark tốc độ.

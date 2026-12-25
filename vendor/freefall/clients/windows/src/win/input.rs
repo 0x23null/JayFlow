@@ -725,6 +725,27 @@ impl WinInput {
                 owned_by(front, target),
             )?;
         }
+        // JayFlow's overlay is excluded from capture. Never let desktop
+        // input click our own controls or type into prompt/settings.
+        // The Start key is a system action, not input into this window.
+        if target.is_none() {
+            let mut point = POINT::default();
+            unsafe { let _ = GetCursorPos(&mut point); }
+            let own_pid = std::process::id();
+            let own_front = probe::pid_of(unsafe { GetForegroundWindow() }) == own_pid;
+            for event in events {
+                match event {
+                    PlannedEvent::MouseMove { x,y } => { point.x=x.floor() as i32;point.y=y.floor() as i32; }
+                    PlannedEvent::MouseDown {..}|PlannedEvent::MouseUp {..}|PlannedEvent::Scroll {..} => {
+                        if probe::pid_of(unsafe {WindowFromPoint(point)})==own_pid {return Err("off_target_window: JayFlow controls are protected".into())}
+                    }
+                    PlannedEvent::Unicode {..}|PlannedEvent::KeyDown {..}|PlannedEvent::KeyUp {..} if own_front && !keys::is_start_key(events) => {
+                        return Err("off_target_window: focus the target app before typing".into())
+                    }
+                    _=>{}
+                }
+            }
+        }
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
         // Checked again before each typed character after the first (#939
@@ -736,7 +757,7 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let on_target = |w: isize| probe::pid_of(HWND(w as *mut _)) != std::process::id() && target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
         let is_start =
             |w: isize| probe::image_path(probe::pid_of(probe::hwnd(w))).is_some_and(|p| keys::is_start_image(&p));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);

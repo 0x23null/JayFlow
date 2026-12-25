@@ -1,88 +1,146 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod engine;
-use eframe::egui::{self, Color32 as C, RichText as R};
+mod prefs;
+#[cfg(not(windows))]
+mod preview;
+mod runtime;
+mod voice;
+mod windows_ui;
+use eframe::egui::{self, Color32 as C, RichText as Rich};
 use engine::{Event, Job, Provider, Settings};
 use freefall_client_core::protocol::Mode;
 use std::{
-    sync::mpsc::Sender,
+    sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
 
-const BG: C = C::from_rgb(12, 16, 25);
-const CARD: C = C::from_rgb(22, 28, 41);
-const EDGE: C = C::from_rgb(46, 57, 76);
-const TEXT: C = C::from_rgb(229, 235, 247);
-const MUTED: C = C::from_rgb(143, 159, 184);
-const ACCENT: C = C::from_rgb(111, 223, 196);
-const WARN: C = C::from_rgb(242, 187, 113);
-const DANGER: C = C::from_rgb(249, 122, 137);
+const BG: C = C::from_rgb(13, 18, 27);
+const SURFACE: C = C::from_rgb(24, 32, 45);
+const BORDER: C = C::from_rgb(48, 61, 80);
+const TEXT: C = C::from_rgb(235, 242, 249);
+const MUTED: C = C::from_rgb(151, 165, 183);
+const MINT: C = C::from_rgb(115, 228, 198);
+const RED: C = C::from_rgb(255, 121, 136);
+const AMBER: C = C::from_rgb(248, 186, 112);
 
+#[derive(PartialEq, Eq)]
+enum Page {
+    Home,
+    Settings,
+}
 struct App {
     settings: Settings,
+    page: Page,
+    top: bool,
     prompt: String,
     status: String,
+    answer: String,
     log: Vec<String>,
+    error: bool,
     job: Option<Job>,
     consent: Option<(String, Sender<bool>)>,
     since: Option<Instant>,
     duration: Option<Duration>,
-    show_settings: bool,
-    top: bool,
-    error: bool,
     closing: bool,
+    details: bool,
+    hotkey: Option<windows_ui::Hotkey>,
+    excluded: bool,
+    voice: Option<voice::VoiceJob>,
+    mic_question: bool,
+    voice_approved: bool,
+    runtime_rx: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    runtime_ready: bool,
     smoke: bool,
+    last_height: f32,
+    last_width: f32,
+    collapsed: bool,
+    focus_prompt: bool,
+    save_status: String,
 }
 impl App {
     fn new(ctx: &egui::Context, smoke: bool) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG;
-        visuals.window_fill = CARD;
-        visuals.extreme_bg_color = BG;
-        visuals.override_text_color = Some(TEXT);
-        visuals.selection.bg_fill = C::from_rgb(31, 91, 82);
-        visuals.widgets.inactive.bg_fill = CARD;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, EDGE);
-        visuals.widgets.hovered.bg_fill = C::from_rgb(37, 50, 66);
-        visuals.widgets.active.bg_fill = C::from_rgb(30, 72, 68);
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, EDGE);
-        ctx.set_visuals(visuals);
-        let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(9., 9.);
-        style.spacing.button_padding = egui::vec2(12., 7.);
-        ctx.set_style(style);
+        configure(ctx);
+        let (mut settings, top) = if smoke {
+            (Settings::default(), true)
+        } else {
+            prefs::load()
+        };
+        if smoke {
+            settings.demo = true;
+        }
+        let runtime_ready = runtime::detected().is_some();
+        let runtime_rx = if cfg!(windows) && !runtime_ready && runtime::embedded() {
+            let (tx, rx) = mpsc::channel();
+            let c = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(runtime::ensure());
+                c.request_repaint();
+            });
+            Some(rx)
+        } else {
+            None
+        };
         let mut a = Self {
-            settings: Settings::default(),
+            settings,
+            page: Page::Home,
+            top,
             prompt: String::new(),
-            status: "Ready for a request".into(),
+            status: "Sẵn sàng".into(),
+            answer: String::new(),
             log: vec![],
+            error: false,
             job: None,
             consent: None,
             since: None,
             duration: None,
-            show_settings: false,
-            top: true,
-            error: false,
             closing: false,
+            details: false,
+            hotkey: if smoke {
+                None
+            } else {
+                Some(windows_ui::Hotkey::new(ctx.clone()))
+            },
+            excluded: false,
+            voice: None,
+            mic_question: false,
+            voice_approved: false,
+            runtime_rx,
+            runtime_ready,
             smoke,
+            last_height: 0.,
+            last_width: 0.,
+            collapsed: !smoke,
+            focus_prompt: true,
+            save_status: String::new(),
         };
         if smoke {
-            a.prompt = "Show me a sample workflow".into();
-            a.start();
+            a.prompt = "Mở ứng dụng ghi chú".into();
+            a.start()
         }
         a
     }
+    fn busy(&self) -> bool {
+        self.job.is_some() || self.voice.is_some()
+    }
     fn start(&mut self) {
-        if self.job.is_some() {
+        if self.busy() {
             return;
         }
         self.error = false;
+        self.answer.clear();
         self.log.clear();
         self.duration = None;
-        match engine::launch(self.settings.clone(), self.prompt.clone()) {
+        self.details = false;
+        self.page = Page::Home;
+        // Selecting "Thao tác" and pressing its explicit action button is
+        // followed by the actual-recipient + desktop-control consent screen.
+        let mut settings = self.settings.clone();
+        settings.drive_approved = settings.mode == Mode::Drive;
+        match engine::launch(settings, self.prompt.clone()) {
             Ok(job) => {
                 self.job = Some(job);
                 self.since = Some(Instant::now());
-                self.status = "Starting".into();
+                self.status = "Đang chuẩn bị…".into();
             }
             Err(e) => {
                 self.status = e;
@@ -93,17 +151,89 @@ impl App {
     fn stop(&mut self) {
         if let Some(j) = &self.job {
             j.stop();
-            self.status = "Stopping safely…".into()
+            self.status = "Đang dừng…".into()
+        }
+        if let Some(v) = &self.voice {
+            v.cancel();
         }
         if let Some((_, tx)) = self.consent.take() {
             let _ = tx.send(false);
         }
     }
+    fn begin_voice(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        if let Some(v) = &self.voice {
+            v.finish();
+            self.status = "Đang nhận dạng…".into();
+            return;
+        }
+        if !self.voice_approved {
+            self.mic_question = true;
+            return;
+        }
+        let key = if self.settings.provider == Provider::Gemini && !self.settings.key.is_empty() {
+            self.settings.key.clone()
+        } else {
+            prefs::load_key(Provider::Gemini).unwrap_or_default()
+        };
+        let key = if key.is_empty() {
+            std::env::var("GEMINI_API_KEY").unwrap_or_default()
+        } else {
+            key
+        };
+        match voice::start(key) {
+            Ok(v) => {
+                self.voice = Some(v);
+                self.status = "Đang nghe…".into();
+                self.error = false;
+            }
+            Err(e) => {
+                self.status = e;
+                self.error = true;
+            }
+        }
+    }
     fn drain(&mut self) {
+        if let Some(rx) = &self.runtime_rx {
+            if let Ok(result) = rx.try_recv() {
+                match result {
+                    Ok(path) => {
+                        self.settings.python = path.to_string_lossy().into();
+                        self.runtime_ready = true
+                    }
+                    Err(e) => {
+                        self.status = e;
+                        self.error = true
+                    }
+                }
+                self.runtime_rx = None;
+            }
+        }
+        if let Some(v) = &self.voice {
+            let events = v.rx.try_iter().collect::<Vec<_>>();
+            for e in events {
+                match e {
+                    voice::VoiceEvent::Status(s) => self.status = s,
+                    voice::VoiceEvent::Transcript(s) => {
+                        self.prompt = s;
+                        self.voice = None;
+                        self.focus_prompt = true;
+                        self.status = "Đã nhận giọng nói · kiểm tra rồi chạy".into();
+                    }
+                    voice::VoiceEvent::Error(s) => {
+                        self.voice = None;
+                        self.status = s;
+                        self.error = true;
+                    }
+                }
+            }
+        }
         let events = self
             .job
             .as_ref()
-            .map(|j| j.rx.try_iter().take(100).collect::<Vec<_>>())
+            .map(|j| j.rx.try_iter().take(150).collect::<Vec<_>>())
             .unwrap_or_default();
         for e in events {
             match e {
@@ -113,16 +243,33 @@ impl App {
                         .as_ref()
                         .is_some_and(|j| j.cancel.load(std::sync::atomic::Ordering::SeqCst))
                     {
-                        self.status = s
+                        if self.settings.mode == Mode::Drive && s == "Working in selected app" {
+                            self.collapsed = true;
+                        }
+                        self.status = translate_status(&s)
                     }
                 }
                 Event::Log(s) => {
+                    if let Some(reply) = s.strip_prefix("reply: ") {
+                        if !self.answer.is_empty() {
+                            self.answer.push('\n')
+                        }
+                        self.answer.push_str(reply);
+                    } else if let Some(reply) = s.strip_prefix("say: ") {
+                        if self.answer.is_empty() {
+                            self.answer.push_str(reply);
+                        }
+                    }
+                    if s.starts_with("action: acknowledged") {
+                        self.status = "Đang thao tác…".into()
+                    }
                     self.log.push(s);
-                    if self.log.len() > 180 {
+                    if self.log.len() > 200 {
                         self.log.remove(0);
                     }
                 }
                 Event::Consent { question, answer } => {
+                    self.collapsed = false;
                     if self
                         .job
                         .as_ref()
@@ -130,25 +277,38 @@ impl App {
                     {
                         let _ = answer.send(false);
                     } else {
-                        self.status = "Your permission is required".into();
+                        self.status = "Cần bạn xác nhận".into();
                         self.consent = Some((question, answer));
                     }
                 }
                 Event::Finished(r) => {
+                    self.collapsed = false;
                     self.duration = self.since.take().map(|t| t.elapsed());
                     self.consent = None;
                     self.job = None;
                     match r {
                         Ok(()) => {
                             self.status = if self.settings.demo {
-                                "Offline fixture complete".into()
+                                "Hoàn thành mô phỏng offline".into()
                             } else {
-                                "Session ended".into()
+                                "Đã kết thúc tác vụ".into()
                             };
                             self.error = false;
+                            if self.answer.is_empty() {
+                                self.answer = if self.settings.demo {
+                                    "Đây là bản mô phỏng. Không gọi AI, không dùng màn hình hay điều khiển máy.".into()
+                                } else {
+                                    "Kiểm tra kết quả trên màn hình. Mở Chi tiết để xem kết quả các thao tác.".into()
+                                };
+                            }
                         }
                         Err(e) => {
-                            self.status = e;
+                            self.status = if e.contains("Stopped by you") {
+                                "Đã dừng".into()
+                            } else {
+                                "Không thực hiện được".into()
+                            };
+                            self.answer = e;
                             self.error = true;
                         }
                     }
@@ -156,24 +316,357 @@ impl App {
             }
         }
     }
-    fn pill(ui: &mut egui::Ui, s: &str, color: C) {
-        egui::Frame::new()
-            .fill(color.gamma_multiply(0.15))
-            .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.5)))
-            .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.label(R::new(s).size(11.).strong().color(color));
+    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let busy = self.busy();
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.selectable_value(&mut self.settings.mode, Mode::Guide, "Hướng dẫn");
             });
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.selectable_value(&mut self.settings.mode, Mode::Drive, "Thao tác");
+            });
+            if self.settings.mode == Mode::Background {
+                ui.label(Rich::new("Ứng dụng riêng").size(12.).color(MINT));
+            }
+            if self.settings.demo {
+                ui.label(Rich::new("DEMO").size(10.).strong().color(AMBER));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let hint = if self.hotkey.as_ref().is_some_and(|h| h.registered) {
+                    "Ctrl + Shift + Space"
+                } else {
+                    "Enter để chạy"
+                };
+                ui.label(Rich::new(hint).size(11.).color(MUTED));
+            });
+        });
+        ui.horizontal(|ui| {
+            let available = (ui.available_width() - 174.).max(160.);
+            let edit = ui.add_enabled(
+                !busy,
+                egui::TextEdit::singleline(&mut self.prompt)
+                    .hint_text("Bạn muốn làm gì?")
+                    .desired_width(available)
+                    .font(egui::TextStyle::Heading),
+            );
+            if self.focus_prompt && !busy {
+                edit.request_focus();
+                self.focus_prompt = false;
+            }
+            let mic = if self.voice.is_some() { "Xong" } else { "Nói" };
+            let voice_button = egui::Button::new(Rich::new(mic).strong().color(TEXT))
+                .fill(SURFACE)
+                .corner_radius(10)
+                .min_size(egui::vec2(62., 36.));
+            if ui
+                .add_enabled(
+                    cfg!(windows) && self.job.is_none() && !self.settings.demo,
+                    voice_button,
+                )
+                .on_hover_text("Bấm để ghi âm; bấm Xong để phiên âm bằng Gemini")
+                .clicked()
+            {
+                self.begin_voice()
+            }
+            if busy {
+                if ui
+                    .add(
+                        egui::Button::new(Rich::new("Dừng").strong().color(BG))
+                            .fill(RED)
+                            .corner_radius(10)
+                            .min_size(egui::vec2(88., 36.)),
+                    )
+                    .clicked()
+                {
+                    self.stop();
+                }
+            } else {
+                let btn = egui::Button::new(
+                    Rich::new(if self.settings.mode == Mode::Guide {
+                        "Hỏi"
+                    } else {
+                        "Chạy"
+                    })
+                    .strong()
+                    .color(BG),
+                )
+                .fill(MINT)
+                .corner_radius(10)
+                .min_size(egui::vec2(88., 36.));
+                if ui.add(btn).clicked()
+                    || (edit.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    self.start()
+                }
+            }
+        });
+        if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(Rich::new(&self.status).size(12.).color(MINT));
+                if let Some(t) = self.since {
+                    ui.label(
+                        Rich::new(format!("{:.1}s", t.elapsed().as_secs_f32()))
+                            .size(11.)
+                            .color(MUTED),
+                    );
+                }
+            });
+        } else if !self.answer.is_empty() || self.error {
+            ui.add_space(3.);
+            egui::Frame::new()
+                .fill(SURFACE)
+                .corner_radius(12)
+                .inner_margin(egui::Margin::same(11))
+                .show(ui, |ui| {
+                    ui.label(
+                        Rich::new(&self.status)
+                            .size(13.)
+                            .strong()
+                            .color(if self.error { RED } else { MINT }),
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(110.)
+                        .show(ui, |ui| {
+                            ui.label(Rich::new(&self.answer).size(13.).color(TEXT));
+                        });
+                    if !self.log.is_empty() {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button(if self.details {
+                                    "Ẩn chi tiết"
+                                } else {
+                                    "Chi tiết"
+                                })
+                                .clicked()
+                            {
+                                self.details = !self.details;
+                            }
+                            if ui.small_button("Xoá").clicked() {
+                                self.answer.clear();
+                                self.log.clear();
+                                self.error = false;
+                                self.status = "Sẵn sàng".into();
+                                self.details = false;
+                            }
+                        });
+                    }
+                });
+        } else {
+            ui.label(
+                Rich::new(if self.settings.mode == Mode::Guide {
+                    "Xem và giải thích màn hình, không tự thao tác."
+                } else {
+                    "Cho phép điều khiển chuột và bàn phím sau khi bạn xác nhận."
+                })
+                .size(11.)
+                .color(MUTED),
+            );
+        }
+        if busy && !self.log.is_empty() {
+            if ui
+                .small_button(if self.details {
+                    "Ẩn chi tiết"
+                } else {
+                    "Chi tiết tác vụ"
+                })
+                .clicked()
+            {
+                self.details = !self.details;
+            }
+        }
+        if self.details {
+            egui::Frame::new()
+                .fill(SURFACE)
+                .corner_radius(10)
+                .inner_margin(egui::Margin::same(9))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(135.)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for s in &self.log {
+                                ui.label(Rich::new(format!("• {s}")).size(11.).color(MUTED));
+                            }
+                        });
+                });
+        }
     }
-    fn section(ui: &mut egui::Ui, text: &str) {
-        ui.label(R::new(text).size(11.).strong().color(MUTED));
+    fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(Rich::new("Cài đặt").strong().size(21.));
+        ui.label(
+            Rich::new("Chỉ thiết lập một lần. Lệnh và giọng nói dùng chung trên màn hình chính.")
+                .color(MUTED)
+                .size(12.),
+        );
+        egui::ScrollArea::vertical()
+            .max_height(400.)
+            .show(ui, |ui| {
+                section(ui, "AI MODEL");
+                let old = self.settings.provider;
+                egui::ComboBox::from_id_salt("provider")
+                    .selected_text(self.settings.provider.name())
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for p in Provider::ALL {
+                            ui.selectable_value(&mut self.settings.provider, p, p.name());
+                        }
+                    });
+                if old != self.settings.provider {
+                    self.settings.model = if self.settings.provider == Provider::Gemini {
+                        "gemini-3.5-flash-lite".into()
+                    } else {
+                        String::new()
+                    };
+                    self.settings.fast_model.clear();
+                    self.settings.key = prefs::load_key(self.settings.provider).unwrap_or_default();
+                    self.settings.base_url = self.settings.provider.default_url().into();
+                }
+                ui.label(Rich::new("Model ID").size(12.).color(MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.model)
+                        .hint_text("ID model hỗ trợ hình ảnh")
+                        .desired_width(f32::INFINITY),
+                );
+                if self.settings.provider.key_env().is_some() {
+                    ui.label(
+                        Rich::new(if self.settings.key.is_empty() {
+                            "API key"
+                        } else {
+                            "API key · đã cấu hình"
+                        })
+                        .size(12.)
+                        .color(MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.key)
+                            .password(true)
+                            .hint_text("Nhập API key của bạn")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label(
+                        Rich::new("Key lưu trong kho mã hóa của tài khoản Windows.")
+                            .size(11.)
+                            .color(MUTED),
+                    );
+                }
+                if self.settings.provider.local() {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.base_url)
+                            .hint_text("http://127.0.0.1:1234/v1")
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+                ui.collapsing("Nâng cao", |ui| {
+                    ui.label(
+                        Rich::new("Model quyết định nhanh (cùng provider)")
+                            .size(12.)
+                            .color(MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.fast_model)
+                            .hint_text("Để trống = kiểm tra cục bộ")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.checkbox(&mut self.settings.demo, "Mô phỏng offline (không dùng AI)");
+                    if ui
+                        .checkbox(&mut self.top, "Luôn nổi trên màn hình")
+                        .changed()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.top {
+                            egui::WindowLevel::AlwaysOnTop
+                        } else {
+                            egui::WindowLevel::Normal
+                        }));
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.mic_question,
+                            "Hiển thị thông tin quyền microphone",
+                        )
+                        .changed()
+                    {}
+                    ui.label(
+                        Rich::new("Chế độ app riêng (tùy chọn), chỉ điều khiển ứng dụng đã mở.")
+                            .color(MUTED)
+                            .size(11.),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.target)
+                            .hint_text("notepad")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Dùng chế độ app riêng").clicked() {
+                        self.settings.mode = Mode::Background;
+                    }
+                });
+                ui.separator();
+                section(ui, "GIỌNG NÓI & RUNTIME");
+                ui.label(
+                    Rich::new(
+                        "Nói dùng phiên âm Gemini. Âm thanh chỉ được ghi khi bạn bấm nút Nói.",
+                    )
+                    .size(12.)
+                    .color(MUTED),
+                );
+                if self.settings.provider != Provider::Gemini
+                    && ui.button("Cấu hình key Gemini cho giọng nói").clicked()
+                {
+                    self.settings.provider = Provider::Gemini;
+                    self.settings.model = "gemini-3.5-flash-lite".into();
+                    self.settings.key = prefs::load_key(Provider::Gemini).unwrap_or_default();
+                }
+                ui.label(
+                    Rich::new(if self.runtime_ready {
+                        "✓ Runtime AIO sẵn sàng"
+                    } else if runtime::embedded() {
+                        "Runtime nằm trong EXE, tự chuẩn bị lần đầu"
+                    } else {
+                        "Runtime cạnh ứng dụng hoặc dùng bản AIO"
+                    })
+                    .color(MINT)
+                    .size(12.),
+                );
+            });
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(Rich::new("Lưu cài đặt").strong().color(BG))
+                        .fill(MINT)
+                        .corner_radius(10),
+                )
+                .clicked()
+            {
+                match prefs::save(&self.settings, self.top) {
+                    Ok(()) => {
+                        self.page = Page::Home;
+                        self.focus_prompt = true;
+                        self.save_status.clear();
+                    }
+                    Err(e) => self.save_status = e,
+                }
+            }
+            if ui.button("Quay lại").clicked() {
+                self.page = Page::Home;
+                self.focus_prompt = true;
+            }
+            if !self.save_status.is_empty() {
+                ui.label(Rich::new(&self.save_status).size(11.).color(RED));
+            }
+        });
     }
-}
-impl App {
     fn render(&mut self, ctx: &egui::Context) {
         self.drain();
-        let busy = self.job.is_some();
+        if self.hotkey.as_ref().is_some_and(|h| h.triggered()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.collapsed = if self.busy() { false } else { !self.collapsed };
+            self.focus_prompt = !self.collapsed;
+        }
+        if !self.excluded && !self.smoke {
+            self.excluded = windows_ui::protect_own_window();
+        }
+        let busy = self.busy();
         if ctx.input(|i| i.viewport().close_requested()) && busy {
             self.closing = true;
             self.stop();
@@ -185,99 +678,207 @@ impl App {
         if busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.stop()
         }
-        if busy {
-            ctx.request_repaint_after(Duration::from_millis(35))
+        if busy || self.runtime_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(34))
         }
-        if self.smoke && !busy && self.duration.is_some() {
-            ctx.request_repaint_after(Duration::from_secs(1));
+        if self.consent.is_some() || self.mic_question || self.page == Page::Settings {
+            self.collapsed = false;
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(18))).show(ctx,|ui|{
-            egui::ScrollArea::vertical().show(ui,|ui|{
-            ui.horizontal(|ui|{
-                egui::Frame::new().fill(ACCENT).corner_radius(9).inner_margin(egui::Margin::symmetric(9,5)).show(ui,|ui|{ui.label(R::new("J").strong().size(24.).color(BG));});
-                ui.vertical(|ui|{ui.label(R::new("JayFlow").size(24.).strong());ui.label(R::new("YOUR DESKTOP, ONE REQUEST AWAY").size(9.).color(MUTED));});
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{Self::pill(ui,"MVP 0.1.1",ACCENT);});
-            });
-            ui.add_space(7.);
-            ui.horizontal(|ui|{
-                Self::pill(ui,if self.settings.demo{"OFFLINE DEMO"}else{"PRIVATE APP"},if self.settings.demo{WARN}else{ACCENT});
-                if busy{Self::pill(ui,"RUNNING",ACCENT);}
-                let label=if self.show_settings{"Hide settings"}else{"Model & settings"};
-                if ui.button(label).clicked(){self.show_settings=!self.show_settings;}
-            });
-            ui.add_enabled_ui(!busy,|ui|{if self.show_settings{
-                egui::Frame::new().fill(CARD).stroke(egui::Stroke::new(1.0_f32,EDGE)).corner_radius(10).inner_margin(egui::Margin::same(12)).show(ui,|ui|{
-                    Self::section(ui,"SESSION");
-                    ui.horizontal(|ui|{ui.selectable_value(&mut self.settings.demo,true,"Offline demo");ui.add_enabled_ui(cfg!(windows),|ui|{ui.selectable_value(&mut self.settings.demo,false,"Windows agent");});});
-                    let old=self.settings.provider;
-                    Self::section(ui,"PLANNER MODEL");
-                    egui::ComboBox::from_id_salt("provider").selected_text(self.settings.provider.name()).width(ui.available_width()).show_ui(ui,|ui|{for p in Provider::ALL{ui.selectable_value(&mut self.settings.provider,p,p.name());}});
-                    if old!=self.settings.provider{self.settings.model=if self.settings.provider==Provider::Gemini{"gemini-3.5-flash-lite".into()}else{String::new()};self.settings.fast_model.clear();self.settings.key.clear();self.settings.base_url=self.settings.provider.default_url().into();}
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.model).hint_text("Model ID (from provider catalog)").desired_width(f32::INFINITY));
-                    if self.settings.provider.key_env().is_some(){ui.add(egui::TextEdit::singleline(&mut self.settings.key).password(true).hint_text("API key (optional: use environment variable)").desired_width(f32::INFINITY));}
-                    if self.settings.provider.local(){ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).hint_text("http://127.0.0.1:1234/v1").desired_width(f32::INFINITY));}
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.fast_model).hint_text("Fast decision model (blank = local checks)").desired_width(f32::INFINITY));
-                    if !self.settings.demo {
-                        Self::section(ui,"INCLUDED AI RUNTIME");
-                        if std::path::Path::new(&self.settings.python).is_file(){
-                            ui.label(R::new("Ready · bundled runtime detected").color(ACCENT).strong());
-                        }else{
-                            ui.label(R::new("Runtime missing. Extract the entire portable ZIP and reopen JayFlow.").color(WARN));
-                            ui.add(egui::TextEdit::singleline(&mut self.settings.python).hint_text("brain\\python\\python.exe (advanced)").desired_width(f32::INFINITY));
+        let width = if self.collapsed {
+            if busy { 322. } else { 198. }
+        } else {
+            610.
+        };
+        let height = if self.collapsed {
+            58.
+        } else if self.page == Page::Settings {
+            595.
+        } else if self.consent.is_some() || self.mic_question {
+            345.
+        } else if self.details {
+            430.
+        } else if !self.answer.is_empty() || self.error {
+            300.
+        } else if busy {
+            188.
+        } else {
+            164.
+        };
+        if !self.smoke
+            && ((self.last_height - height).abs() > 1. || (self.last_width - width).abs() > 1.)
+        {
+            if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+                if (self.last_width - width).abs() > 1. {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                        (rect.center().x - width / 2.).max(0.),
+                        rect.min.y,
+                    )));
+                }
+            }
+            self.last_height = height;
+            self.last_width = width;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
+        }
+        if self.collapsed {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                        .corner_radius(23)
+                        .inner_margin(egui::Margin::symmetric(9, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(34., 34.),
+                            egui::Sense::click_and_drag(),
+                        );
+                        for (r, c) in [
+                            (16., C::from_rgb(39, 84, 80)),
+                            (12., C::from_rgb(88, 194, 177)),
+                            (7., MINT),
+                        ] {
+                            ui.painter().circle_filled(rect.center(), r, c);
                         }
-                    }
-                    if ui.checkbox(&mut self.top,"Keep window on top").changed(){ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.top{egui::WindowLevel::AlwaysOnTop}else{egui::WindowLevel::Normal}));}
-                    ui.label(R::new("Keys stay in memory. Model and data recipients are verified per session.").color(MUTED).size(11.));
-                });
-            }});
-            ui.add_space(6.);
-            egui::Frame::new().fill(CARD).stroke(egui::Stroke::new(1.0_f32,EDGE)).corner_radius(13).inner_margin(egui::Margin::same(13)).show(ui,|ui|{
-                ui.label(R::new("What would you like to do?").size(17.).strong());
-                ui.label(R::new("Type naturally. Vietnamese and English requests are supported by the chosen model.").color(MUTED).size(12.));
-                ui.add_enabled_ui(!busy,|ui|{
-                    ui.add(egui::TextEdit::multiline(&mut self.prompt).desired_rows(3).desired_width(f32::INFINITY).hint_text("e.g. Help me format the text in Notepad…"));
-                    if !self.settings.demo{
-                        Self::section(ui,"BOUND APP · EXECUTABLE NAME");
-                        ui.add(egui::TextEdit::singleline(&mut self.settings.target).hint_text("notepad").desired_width(f32::INFINITY));
-                        ui.horizontal_wrapped(|ui|{
-                            ui.selectable_value(&mut self.settings.mode,Mode::DryRun,"Preview");
-                            ui.selectable_value(&mut self.settings.mode,Mode::Guide,"Guide");
-                            ui.selectable_value(&mut self.settings.mode,Mode::Background,"Act in app");
+                        if response.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag)
+                        }
+                        if response.clicked() {
+                            self.collapsed = false;
+                            self.focus_prompt = true;
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                Rich::new(if busy {
+                                    "JayFlow đang làm"
+                                } else {
+                                    "JayFlow"
+                                })
+                                .strong()
+                                .size(13.),
+                            );
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        Rich::new(if busy {
+                                            "Nhấn để xem"
+                                        } else {
+                                            "Nhấn để nhập lệnh"
+                                        })
+                                        .size(10.)
+                                        .color(MUTED),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                self.collapsed = false;
+                                self.focus_prompt = true;
+                            }
                         });
-                        ui.label(R::new(match self.settings.mode{Mode::Background=>"Only the selected app can receive input. High-risk confirmations are refused.",Mode::Guide=>"Explain only. Input is not posted.",_=>"Plan only. Input is not posted."}).color(MUTED).size(11.));
-                    }else{
-                        ui.label(R::new("Offline fixture · scripted workflow, no AI calls or screen access.").color(WARN).size(11.));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if busy {
+                                if ui
+                                    .add(
+                                        egui::Button::new(Rich::new("Dừng").color(BG).strong())
+                                            .fill(RED)
+                                            .corner_radius(10),
+                                    )
+                                    .clicked()
+                                {
+                                    self.stop();
+                                }
+                            } else {
+                                if ui.small_button("+").clicked() {
+                                    self.collapsed = false;
+                                    self.focus_prompt = true;
+                                }
+                            }
+                        });
+                    });
+                });
+            return;
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(16)
+                    .inner_margin(egui::Margin::same(13)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(MINT)
+                        .corner_radius(9)
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(Rich::new("J").size(18.).strong().color(BG));
+                        });
+                    let title = ui.add(
+                        egui::Label::new(Rich::new("JayFlow").strong().size(17.))
+                            .sense(egui::Sense::drag()),
+                    );
+                    if title.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag)
                     }
+                    ui.label(
+                        Rich::new(if self.voice.is_some() {
+                            "ĐANG NGHE"
+                        } else if self.job.is_some() {
+                            "ĐANG LÀM"
+                        } else {
+                            "AIO"
+                        })
+                        .size(10.)
+                        .strong()
+                        .color(if busy { MINT } else { MUTED }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Thoát JayFlow")
+                            .clicked()
+                        {
+                            if busy {
+                                self.closing = true;
+                                self.stop()
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+                            }
+                        }
+                        if ui.small_button("–").on_hover_text("Thu nhỏ").clicked() {
+                            self.collapsed = true;
+                            self.page = Page::Home;
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Cài đặt").small())
+                            .clicked()
+                        {
+                            self.page = if self.page == Page::Home {
+                                Page::Settings
+                            } else {
+                                Page::Home
+                            }
+                        }
+                    });
                 });
-                ui.horizontal(|ui|{
-                    if busy{if ui.add(egui::Button::new(R::new("Stop").strong().color(BG)).fill(DANGER).min_size(egui::vec2(100.,34.))).clicked(){self.stop()}}
-                    else{if ui.add(egui::Button::new(R::new("Run request  >").strong().color(BG)).fill(ACCENT).min_size(egui::vec2(130.,34.))).clicked()||ctx.input(|i|i.modifiers.ctrl&&i.key_pressed(egui::Key::Enter)){self.start()}}
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(R::new(if busy{"Esc to stop"}else{"Ctrl + Enter"}).color(MUTED).size(11.));});
-                });
+                ui.add_space(2.);
+                match self.page {
+                    Page::Home => self.home(ui, ctx),
+                    Page::Settings => self.settings(ui, ctx),
+                }
             });
-            ui.add_space(4.);
-            egui::Frame::new().fill(CARD).stroke(egui::Stroke::new(1.0_f32,EDGE)).corner_radius(10).inner_margin(egui::Margin::same(12)).show(ui,|ui|{
-                ui.horizontal(|ui|{Self::pill(ui,if self.error{"STOPPED / ERROR"}else if busy{"ACTIVE"}else if self.duration.is_some(){"COMPLETE"}else{"READY"},if self.error{DANGER}else{ACCENT});if busy{ui.spinner();}
-                    if let Some(t)=self.since.map(|t|t.elapsed()).or(self.duration){ui.label(R::new(format!("{:.1}s",t.as_secs_f32())).color(MUTED).monospace());}});
-                ui.label(R::new(&self.status).size(14.).strong().color(if self.error{DANGER}else{TEXT}));
-                ui.separator();
-                Self::section(ui,"SESSION ACTIVITY");
-                egui::ScrollArea::vertical().max_height(200.).stick_to_bottom(true).show(ui,|ui|{
-                    if self.log.is_empty(){ui.label(R::new("The next session's actions and results will appear here.").color(MUTED).size(12.));}
-                    for log in &self.log{ui.horizontal(|ui|{ui.label(R::new("•").color(ACCENT));ui.label(R::new(log).size(12.));});}
-                });
-            });
-            ui.add_space(4.);
-            ui.horizontal_wrapped(|ui|{ui.label(R::new("PRIVATE BY DEFAULT").size(10.).strong().color(ACCENT));ui.label(R::new("No Drive mode  ·  consent before screen sharing  ·  no saved API keys").size(10.).color(MUTED));});
-            });
-        });
         if let Some((q, _)) = &self.consent {
-            let question = q.clone();
+            let question = q.replace("Freefall", "JayFlow");
             let mut answer = None;
-            egui::Window::new("Allow screen access?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,egui::vec2(0.,0.)).show(ctx,|ui|{
-                ui.set_max_width(440.);ui.label(R::new(format!("Only app: {}",self.settings.target)).strong());ui.label(question);
-                ui.label(R::new("Only approve if you recognize the actual recipients. The selected app and its visible contents may be sent to them.").color(WARN));
-                ui.horizontal(|ui|{if ui.button("Do not share").clicked(){answer=Some(false)}if ui.add(egui::Button::new("Allow this session").fill(C::from_rgb(28,105,90))).clicked(){answer=Some(true)}})
+            egui::Window::new(if self.settings.mode==Mode::Drive{"Cho phép điều khiển màn hình?"}else{"Cho phép chia sẻ màn hình?"}).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,egui::vec2(0.,0.)).show(ctx,|ui|{
+                ui.set_max_width(550.);
+                ui.label(Rich::new(if self.settings.mode==Mode::Drive{"JayFlow sẽ thấy màn hình chính, di chuyển chuột và nhập phím cho tác vụ này."}else{"JayFlow chỉ đọc và giải thích, không bấm/gõ."}).strong());
+                ui.label(question);ui.label(Rich::new("Có thể dừng ngay bằng Dừng hoặc Esc hai lần. Tác vụ rủi ro cao bị từ chối.").color(AMBER).size(12.));
+                ui.horizontal(|ui|{if ui.button("Không").clicked(){answer=Some(false)}if ui.add(egui::Button::new(Rich::new("Cho phép phiên này").strong().color(BG)).fill(MINT).corner_radius(9)).clicked(){answer=Some(true)}});
             });
             if let Some(value) = answer {
                 if let Some((_, tx)) = self.consent.take() {
@@ -288,15 +889,84 @@ impl App {
                 }
             }
         }
+        if self.mic_question {
+            let mut choice = None;
+            egui::Window::new("Cho phép dùng microphone?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,egui::vec2(0.,0.)).show(ctx,|ui|{
+                ui.set_max_width(470.);ui.label("JayFlow ghi âm tối đa 20 giây khi bạn bấm Nói và gửi đoạn ghi âm đến Google Gemini để phiên âm. Không ghi âm nền; không lưu file audio.");
+                ui.label(Rich::new("Google free tier có thể dùng dữ liệu để cải thiện dịch vụ.").color(AMBER).size(12.));
+                ui.horizontal(|ui|{if ui.button("Huỷ").clicked(){choice=Some(false)}if ui.add(egui::Button::new(Rich::new("Cho phép và nói").color(BG).strong()).fill(MINT)).clicked(){choice=Some(true)}});
+            });
+            if let Some(accepted) = choice {
+                self.mic_question = false;
+                if accepted {
+                    self.voice_approved = true;
+                    self.begin_voice()
+                }
+            }
+        }
+    }
+}
+fn translate_status(s: &str) -> String {
+    match s {
+        "Starting local brain" => "Đang kết nối AI…".into(),
+        "Waiting for capture permission" => "Đang chờ cấp quyền…".into(),
+        "Working in selected app" => "Đang thao tác…".into(),
+        _ => s.into(),
+    }
+}
+fn section(ui: &mut egui::Ui, text: &str) {
+    ui.label(Rich::new(text).color(MUTED).size(10.).strong());
+}
+fn configure(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "Noto Sans".into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/NotoSans-Regular.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "Noto Sans".into());
+    ctx.set_fonts(fonts);
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = SURFACE;
+    v.extreme_bg_color = SURFACE;
+    v.override_text_color = Some(TEXT);
+    v.selection.bg_fill = C::from_rgb(32, 105, 93);
+    v.widgets.inactive.bg_fill = SURFACE;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    v.widgets.hovered.bg_fill = C::from_rgb(38, 51, 65);
+    v.widgets.active.bg_fill = C::from_rgb(29, 82, 75);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    ctx.set_visuals(v);
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8., 6.);
+    style.spacing.button_padding = egui::vec2(11., 7.);
+    style
+        .text_styles
+        .get_mut(&egui::TextStyle::Heading)
+        .unwrap()
+        .size = 16.;
+    ctx.set_style(style);
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop();
+        engine::shutdown_warm();
     }
 }
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0., 0., 0., 0.]
+    }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.render(ctx)
     }
 }
-#[cfg(not(windows))]
-mod preview;
 fn main() -> eframe::Result<()> {
     #[cfg(not(windows))]
     if let Some(path) = std::env::args()
@@ -309,14 +979,21 @@ fn main() -> eframe::Result<()> {
     let smoke = std::env::args().any(|s| s == "--smoke-ui");
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("JayFlow • Desktop Agent")
-            .with_inner_size([530., 650.])
-            .with_min_inner_size([460., 560.])
-            .with_always_on_top(),
+            .with_title(windows_ui::TITLE)
+            .with_inner_size(if smoke { [610., 300.] } else { [198., 58.] })
+            .with_min_inner_size([180., 50.])
+            .with_position(windows_ui::initial_position(if smoke {
+                610.
+            } else {
+                198.
+            }))
+            .with_always_on_top()
+            .with_decorations(false)
+            .with_transparent(true),
         ..Default::default()
     };
     eframe::run_native(
-        "JayFlow",
+        windows_ui::TITLE,
         native,
         Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, smoke)))),
     )
