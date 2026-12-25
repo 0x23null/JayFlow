@@ -30,7 +30,9 @@ enum Page {
 }
 struct App {
     settings: Settings,
+    provider_drafts: prefs::ProviderDrafts,
     page: Page,
+    prefs_warning: Option<String>,
     top: bool,
     prompt: String,
     status: String,
@@ -63,14 +65,16 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context, smoke: bool) -> Self {
         configure(ctx);
-        let (mut settings, top) = if smoke {
-            (Settings::default(), true)
+        let (mut settings, top, prefs_warning) = if smoke {
+            (Settings::default(), true, None)
         } else {
-            prefs::load()
+            let loaded = prefs::load();
+            (loaded.settings, loaded.top, loaded.warning)
         };
         if smoke {
             settings.demo = true;
         }
+        let provider_drafts = prefs::ProviderDrafts::from_settings(&settings);
         let runtime_ready = runtime::detected().is_some();
         let runtime_rx = if cfg!(windows) && !runtime_ready && runtime::embedded() {
             let (tx, rx) = mpsc::channel();
@@ -85,7 +89,9 @@ impl App {
         };
         let mut a = Self {
             settings,
+            provider_drafts,
             page: Page::Home,
+            prefs_warning: prefs_warning.clone(),
             top,
             prompt: String::new(),
             status: "Sẵn sàng".into(),
@@ -117,8 +123,14 @@ impl App {
             collapsed: !smoke,
             focus_prompt: true,
             last_foreground: windows_ui::external_foreground(),
-            save_status: String::new(),
+            save_status: prefs_warning.clone().unwrap_or_default(),
         };
+        if let Some(warn) = prefs_warning {
+            a.status = "Cài đặt bị hỏng · đã dùng mặc định".into();
+            a.answer = warn.clone();
+            a.error = true;
+            a.log.push(format!("prefs: {warn}"));
+        }
         if smoke {
             a.prompt = "Mở ứng dụng ghi chú".into();
             a.start()
@@ -551,6 +563,9 @@ impl App {
                 .color(MUTED)
                 .size(12.),
         );
+        if let Some(warn) = &self.prefs_warning {
+            ui.label(Rich::new(warn).size(11.).color(AMBER));
+        }
         egui::ScrollArea::vertical()
             .max_height(400.)
             .show(ui, |ui| {
@@ -565,14 +580,11 @@ impl App {
                         }
                     });
                 if old != self.settings.provider {
-                    self.settings.model = if self.settings.provider == Provider::Gemini {
-                        "gemini-3.5-flash-lite".into()
-                    } else {
-                        String::new()
-                    };
-                    self.settings.fast_model.clear();
-                    self.settings.key = prefs::load_key(self.settings.provider).unwrap_or_default();
-                    self.settings.base_url = self.settings.provider.default_url().into();
+                    let next = self.settings.provider;
+                    self.provider_drafts
+                        .switch_provider(&mut self.settings, old, next, |p| {
+                            prefs::load_key(p).unwrap_or_default()
+                        });
                 }
                 ui.label(Rich::new("Model ID").size(12.).color(MUTED));
                 ui.add(
@@ -648,9 +660,14 @@ impl App {
                             .hint_text("notepad")
                             .desired_width(f32::INFINITY),
                     );
-                    if ui.button("Dùng chế độ app riêng").clicked() {
-                        self.settings.mode = Mode::Background;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Dùng chế độ app riêng").clicked() {
+                            self.settings.mode = Mode::Background;
+                        }
+                        if self.settings.mode == Mode::Background {
+                            ui.label(Rich::new("Đang chọn: Ứng dụng riêng").size(11.).color(MINT));
+                        }
+                    });
                 });
                 ui.separator();
                 if ui.button("Xoá quyền chia sẻ màn hình đã ghi nhớ").clicked() {
@@ -670,9 +687,13 @@ impl App {
                 if self.settings.provider != Provider::Gemini
                     && ui.button("Cấu hình key Gemini cho giọng nói").clicked()
                 {
-                    self.settings.provider = Provider::Gemini;
-                    self.settings.model = "gemini-3.5-flash-lite".into();
-                    self.settings.key = prefs::load_key(Provider::Gemini).unwrap_or_default();
+                    let old = self.settings.provider;
+                    self.provider_drafts.switch_provider(
+                        &mut self.settings,
+                        old,
+                        Provider::Gemini,
+                        |p| prefs::load_key(p).unwrap_or_default(),
+                    );
                 }
                 ui.label(
                     Rich::new(if self.runtime_ready {
@@ -697,6 +718,8 @@ impl App {
             {
                 match prefs::save(&self.settings, self.top) {
                     Ok(()) => {
+                        self.provider_drafts.record(&self.settings);
+                        self.prefs_warning = None;
                         self.page = Page::Home;
                         self.focus_prompt = true;
                         self.save_status.clear();

@@ -3,8 +3,48 @@
 // in source or the public project. A changed/deleted saved key overrides it.
 use crate::engine::{Provider, Settings};
 use crate::runtime;
+use freefall_client_core::{owner, protocol::Mode};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fmt;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SavedMode {
+    Guide,
+    Drive,
+    Background,
+}
+
+impl SavedMode {
+    fn from_mode(mode: Mode) -> Self {
+        match mode {
+            Mode::Guide => Self::Guide,
+            Mode::Background => Self::Background,
+            _ => Self::Drive,
+        }
+    }
+
+    fn into_mode(self) -> Mode {
+        match self {
+            Self::Guide => Mode::Guide,
+            Self::Background => Mode::Background,
+            Self::Drive => Mode::Drive,
+        }
+    }
+}
+
+impl Default for SavedMode {
+    fn default() -> Self {
+        Self::from_mode(Settings::default().mode)
+    }
+}
+
+fn default_target() -> String {
+    Settings::default().target
+}
+
 #[derive(Serialize, Deserialize)]
 struct Preferences {
     provider: Provider,
@@ -12,88 +52,375 @@ struct Preferences {
     fast_model: String,
     base_url: String,
     top: bool,
+    #[serde(default)]
+    mode: SavedMode,
+    #[serde(default = "default_target")]
+    target: String,
 }
+
+pub struct LoadOutcome {
+    pub settings: Settings,
+    pub top: bool,
+    pub warning: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub backup_path: Option<PathBuf>,
+}
+
+/// In-session draft values per provider so switching providers in Settings
+/// never wipes an unsaved model ID, fast model, endpoint, or API key.
+#[derive(Clone)]
+struct ProviderDraft {
+    model: String,
+    fast_model: String,
+    base_url: String,
+    key: String,
+    key_loaded: bool,
+}
+
+impl fmt::Debug for ProviderDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderDraft")
+            .field("model", &self.model)
+            .field("fast_model", &self.fast_model)
+            .field("base_url", &self.base_url)
+            .field("key", &"[redacted]")
+            .field("key_loaded", &self.key_loaded)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProviderDrafts {
+    entries: Vec<(Provider, ProviderDraft)>,
+}
+
+impl ProviderDrafts {
+    pub fn from_settings(settings: &Settings) -> Self {
+        let mut drafts = Self::default();
+        drafts.record(settings);
+        drafts
+    }
+
+    pub fn record(&mut self, settings: &Settings) {
+        self.record_for(settings.provider, settings);
+    }
+
+    fn record_for(&mut self, provider: Provider, settings: &Settings) {
+        let draft = ProviderDraft {
+            model: settings.model.clone(),
+            fast_model: settings.fast_model.clone(),
+            base_url: settings.base_url.clone(),
+            key: settings.key.clone(),
+            key_loaded: true,
+        };
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(p, _)| *p == provider) {
+            *existing = draft;
+        } else {
+            self.entries.push((provider, draft));
+        }
+    }
+
+    pub fn switch_provider(
+        &mut self,
+        settings: &mut Settings,
+        previous: Provider,
+        next: Provider,
+        load_key: impl FnOnce(Provider) -> String,
+    ) {
+        if previous == next {
+            return;
+        }
+        self.record_for(previous, settings);
+        settings.provider = next;
+        if let Some((_, draft)) = self.entries.iter().find(|(p, _)| *p == next) {
+            settings.model = draft.model.clone();
+            settings.fast_model = draft.fast_model.clone();
+            settings.base_url = draft.base_url.clone();
+            settings.key = if draft.key_loaded {
+                draft.key.clone()
+            } else {
+                load_key(next)
+            };
+        } else {
+            settings.model = if next == Provider::Gemini {
+                "gemini-3.5-flash-lite".into()
+            } else {
+                String::new()
+            };
+            settings.fast_model.clear();
+            settings.base_url = next.default_url().into();
+            settings.key = load_key(next);
+        }
+        self.record_for(next, settings);
+    }
+}
+
 fn dir() -> Result<PathBuf, String> {
     let d = runtime::app_dir()?.join("settings");
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     Ok(d)
 }
-fn keyfile(p: Provider) -> Result<PathBuf, String> {
-    Ok(dir()?.join(format!("{}.dpapi", p.vendor())))
-}
-fn marker(p: Provider) -> Result<PathBuf, String> {
-    Ok(dir()?.join(format!("{}.configured", p.vendor())))
+
+fn keyfile_in(dir: &Path, p: Provider) -> PathBuf {
+    dir.join(format!("{}.dpapi", p.vendor()))
 }
 
-pub fn load() -> (Settings, bool) {
-    let mut s = Settings::default();
-    let mut top = true;
-    if let Ok(d) = dir() {
-        if let Ok(raw) = std::fs::read(d.join("preferences.json")) {
-            if let Ok(p) = serde_json::from_slice::<Preferences>(&raw) {
-                s.provider = p.provider;
-                s.model = p.model;
-                s.fast_model = p.fast_model;
-                s.base_url = p.base_url;
-                top = p.top
-            }
+fn marker_in(dir: &Path, p: Provider) -> PathBuf {
+    dir.join(format!("{}.configured", p.vendor()))
+}
+
+/// Writes `bytes` to a unique sibling temporary file, flushes and fsyncs it,
+/// then atomically renames it over `path`. Removes the temporary file on error.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings");
+    let tmp = parent.join(format!(".{name}.tmp-{}", owner::random_hex()?));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn is_regular_non_symlink(meta: &std::fs::Metadata) -> bool {
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
         }
     }
-    s.key = load_key(s.provider).unwrap_or_default();
-    (s, top)
+    true
 }
+
+fn backup_corrupt_file(path: &Path, raw: &[u8]) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let suffix = owner::random_hex()
+        .map(|h| h[..8].to_string())
+        .unwrap_or_else(|_| "backup".into());
+    let backup = parent.join(format!("preferences.corrupt-{suffix}.json"));
+    if std::fs::rename(path, &backup).is_ok() {
+        return Some(backup);
+    }
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup)
+        .ok()?;
+    if copy.write_all(raw).is_ok() && copy.flush().is_ok() {
+        Some(backup)
+    } else {
+        let _ = std::fs::remove_file(&backup);
+        None
+    }
+}
+
+pub fn load() -> LoadOutcome {
+    match dir() {
+        Ok(d) => load_in(&d, load_key),
+        Err(_) => LoadOutcome {
+            settings: Settings::default(),
+            top: true,
+            warning: Some(
+                "Không mở được thư mục cài đặt; JayFlow tạm dùng cài đặt mặc định.".into(),
+            ),
+            backup_path: None,
+        },
+    }
+}
+
+fn load_in(
+    dir: &Path,
+    load_key_fn: impl FnOnce(Provider) -> Result<String, String>,
+) -> LoadOutcome {
+    let mut s = Settings::default();
+    let mut top = true;
+    let mut warning = None;
+    let mut backup_path = None;
+    let path = dir.join("preferences.json");
+
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => {
+            warning = Some("Không đọc được tệp cài đặt preferences.json; đã dùng mặc định.".into());
+        }
+        Ok(meta) if !is_regular_non_symlink(&meta) => {
+            warning = Some(
+                "Tệp cài đặt preferences.json không hợp lệ (không phải tệp thường); đã dùng mặc định."
+                    .into(),
+            );
+        }
+        Ok(_) => match std::fs::read(&path) {
+            Err(_) => {
+                warning =
+                    Some("Không đọc được tệp cài đặt preferences.json; đã dùng mặc định.".into());
+            }
+            Ok(raw) => match serde_json::from_slice::<Preferences>(&raw) {
+                Ok(p) => {
+                    s.provider = p.provider;
+                    s.model = p.model;
+                    s.fast_model = p.fast_model;
+                    s.base_url = p.base_url;
+                    s.mode = p.mode.into_mode();
+                    s.target = p.target;
+                    top = p.top;
+                }
+                Err(_) => {
+                    if let Some(backup) = backup_corrupt_file(&path, &raw) {
+                        let name = backup
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("preferences.corrupt.json");
+                        warning = Some(format!(
+                            "Cài đặt cũ bị hỏng nên đã sao lưu sang {name} và khôi phục mặc định."
+                        ));
+                        backup_path = Some(backup);
+                    } else {
+                        warning = Some(
+                            "Cài đặt cũ bị hỏng và không sao lưu được; đã khôi phục mặc định."
+                                .into(),
+                        );
+                    }
+                }
+            },
+        },
+    }
+
+    // Drive approval is never persisted across launches.
+    s.drive_approved = false;
+    s.key = load_key_fn(s.provider).unwrap_or_default();
+    LoadOutcome {
+        settings: s,
+        top,
+        warning,
+        backup_path,
+    }
+}
+
 pub fn save(s: &Settings, top: bool) -> Result<(), String> {
+    let d = dir()?;
+    save_in(&d, s, top, |provider, key| {
+        save_key_with(&d, provider, key, encrypt)
+    })
+}
+
+fn save_in(
+    dir: &Path,
+    s: &Settings,
+    top: bool,
+    save_key_fn: impl FnOnce(Provider, &str) -> Result<(), String>,
+) -> Result<(), String> {
     let p = Preferences {
         provider: s.provider,
         model: s.model.clone(),
         fast_model: s.fast_model.clone(),
         base_url: s.base_url.clone(),
         top,
+        mode: SavedMode::from_mode(s.mode),
+        target: s.target.clone(),
     };
     let raw = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
-    std::fs::write(dir()?.join("preferences.json"), raw).map_err(|e| e.to_string())?;
-    save_key(s.provider, &s.key)
+    atomic_write(&dir.join("preferences.json"), &raw)?;
+    save_key_fn(s.provider, &s.key)
 }
+
 pub fn load_key(provider: Provider) -> Result<String, String> {
-    let path = keyfile(provider)?;
-    if path.is_file() {
-        return decrypt(&std::fs::read(path).map_err(|e| e.to_string())?);
-    }
-    // A deliberately cleared key must not come back from the test bootstrap.
-    if marker(provider)?.exists() {
-        return Ok(String::new());
+    let d = dir()?;
+    if let Some(key) = load_key_in(&d, provider, decrypt)? {
+        return Ok(key);
     }
     if provider == Provider::Gemini {
         #[cfg(windows)]
         if let Some(seed) = option_env!("JAYFLOW_PERSONAL_GEMINI_KEY") {
             if !seed.is_empty() {
-                let _ = save_key(provider, seed);
+                let _ = save_key_with(&d, provider, seed, encrypt);
                 return Ok(seed.into());
             }
         }
     }
     Ok(String::new())
 }
+
+fn load_key_in(
+    dir: &Path,
+    provider: Provider,
+    decrypt_fn: impl FnOnce(&[u8]) -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    let path = keyfile_in(dir, provider);
+    if path.is_file() {
+        return decrypt_fn(&std::fs::read(path).map_err(|e| e.to_string())?).map(Some);
+    }
+    // A deliberately cleared key must not come back from the test bootstrap.
+    if marker_in(dir, provider).exists() {
+        return Ok(Some(String::new()));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
 pub fn save_key(provider: Provider, key: &str) -> Result<(), String> {
-    let path = keyfile(provider)?;
+    save_key_with(&dir()?, provider, key, encrypt)
+}
+
+fn save_key_with(
+    dir: &Path,
+    provider: Provider,
+    key: &str,
+    encrypt_fn: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    let path = keyfile_in(dir, provider);
+    let marker = marker_in(dir, provider);
     if key.is_empty() {
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|e| e.to_string())?
+        // Write marker first so an abrupt exit cannot re-enable any bootstrap key.
+        atomic_write(&marker, b"configured")?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
         }
     } else {
-        let ciphertext = encrypt(key)?;
-        std::fs::write(path, ciphertext).map_err(|e| e.to_string())?;
+        let ciphertext = encrypt_fn(key)?;
+        atomic_write(&path, &ciphertext)?;
+        atomic_write(&marker, b"configured")
     }
-    std::fs::write(marker(provider)?, b"configured").map_err(|e| e.to_string())
 }
+
 #[cfg(not(windows))]
 fn encrypt(_: &str) -> Result<Vec<u8>, String> {
     Err("Credential storage is Windows only".into())
 }
+
 #[cfg(not(windows))]
 fn decrypt(_: &[u8]) -> Result<String, String> {
     Err("Credential storage is Windows only".into())
 }
+
 #[cfg(windows)]
 fn encrypt(key: &str) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::{
@@ -126,6 +453,7 @@ fn encrypt(key: &str) -> Result<Vec<u8>, String> {
         Ok(result)
     }
 }
+
 #[cfg(windows)]
 fn decrypt(bytes: &[u8]) -> Result<String, String> {
     use windows_sys::Win32::{
@@ -167,7 +495,7 @@ fn decrypt(bytes: &[u8]) -> Result<String, String> {
 /// Permission files are scoped to model, decision model, endpoint and session
 /// mode. Actual recipients are still verified by Freefall's consent gate.
 fn permission_fingerprint(settings: &Settings) -> String {
-    let scope = if settings.mode == freefall_client_core::protocol::Mode::Background {
+    let scope = if settings.mode == Mode::Background {
         settings.target.as_str()
     } else {
         "primary-desktop"
@@ -191,8 +519,9 @@ fn permission_fingerprint(settings: &Settings) -> String {
         scope,
         key
     );
-    freefall_client_core::owner::sha256_hex(signature.as_bytes())
+    owner::sha256_hex(signature.as_bytes())
 }
+
 pub fn permission_path(settings: &Settings) -> Result<PathBuf, String> {
     let d = runtime::app_dir()?.join("permissions");
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
@@ -201,10 +530,41 @@ pub fn permission_path(settings: &Settings) -> Result<PathBuf, String> {
         permission_fingerprint(settings)
     )))
 }
+
+pub fn clear_permissions() -> Result<usize, String> {
+    let d = runtime::app_dir()?.join("permissions");
+    if !d.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for entry in std::fs::read_dir(d).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("permission-")
+            && name.ends_with(".json")
+            && entry.file_type().map_err(|e| e.to_string())?.is_file()
+        {
+            std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod permissions_tests {
     use super::*;
-    use freefall_client_core::protocol::Mode;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "jayflow-prefs-{name}-{}",
+            owner::random_hex().unwrap()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn model_scope_or_key_changes_require_new_permission() {
         let mut a = Settings::default();
@@ -227,24 +587,219 @@ mod permissions_tests {
         b.target = "calculator".into();
         assert_ne!(bound, permission_fingerprint(&b));
     }
-}
-pub fn clear_permissions() -> Result<usize, String> {
-    let d = runtime::app_dir()?.join("permissions");
-    if !d.is_dir() {
-        return Ok(0);
+
+    #[test]
+    fn atomic_write_replaces_existing_file_without_leaving_temp_files() {
+        let d = temp_dir("atomic");
+        let path = d.join("preferences.json");
+        atomic_write(&path, br#"{"v":1}"#).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":1}"#);
+        atomic_write(&path, br#"{"v":2}"#).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":2}"#);
+        let names: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["preferences.json"]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
-    let mut removed = 0;
-    for entry in std::fs::read_dir(d).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("permission-")
-            && name.ends_with(".json")
-            && entry.file_type().map_err(|e| e.to_string())?.is_file()
-        {
-            std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
-            removed += 1;
+
+    #[test]
+    fn preferences_persist_mode_and_target_without_drive_approval() {
+        let d = temp_dir("mode-target");
+        for (mode, target) in [
+            (Mode::Background, "calc"),
+            (Mode::Guide, "notepad"),
+            (Mode::Drive, "mspaint"),
+        ] {
+            let mut s = Settings::default();
+            s.provider = Provider::OpenAi;
+            s.model = "gpt-test".into();
+            s.fast_model = "gpt-fast".into();
+            s.base_url = "".into();
+            s.mode = mode;
+            s.target = target.into();
+            s.drive_approved = true;
+            s.key = "synthetic-secret-never-in-json".into();
+            save_in(&d, &s, false, |_, _| Ok(())).unwrap();
+            let raw = std::fs::read_to_string(d.join("preferences.json")).unwrap();
+            assert!(!raw.contains("synthetic-secret-never-in-json"));
+            assert!(!raw.contains("drive_approved"));
+            let loaded = load_in(&d, |_| Ok(String::new()));
+            assert!(loaded.warning.is_none());
+            assert!(loaded.backup_path.is_none());
+            assert_eq!(loaded.settings.provider, Provider::OpenAi);
+            assert_eq!(loaded.settings.model, "gpt-test");
+            assert_eq!(loaded.settings.fast_model, "gpt-fast");
+            assert_eq!(loaded.settings.mode, mode);
+            assert_eq!(loaded.settings.target, target);
+            assert!(!loaded.top);
+            assert!(!loaded.settings.drive_approved);
         }
+        std::fs::remove_dir_all(&d).unwrap();
     }
-    Ok(removed)
+
+    #[test]
+    fn legacy_v023_preferences_without_mode_or_target_load_cleanly() {
+        let d = temp_dir("legacy");
+        let legacy = br#"{
+  "provider": "Gemini",
+  "model": "gemini-3.5-flash-lite",
+  "fast_model": "",
+  "base_url": "",
+  "top": true
+}"#;
+        std::fs::write(d.join("preferences.json"), legacy).unwrap();
+        let loaded = load_in(&d, |_| Ok("fixture-key".into()));
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.provider, Provider::Gemini);
+        assert_eq!(loaded.settings.model, "gemini-3.5-flash-lite");
+        assert_eq!(loaded.settings.mode, Settings::default().mode);
+        assert_eq!(loaded.settings.target, Settings::default().target);
+        assert_eq!(loaded.settings.key, "fixture-key");
+        assert!(loaded.top);
+        assert!(!loaded.settings.drive_approved);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn corrupt_preferences_are_backed_up_reported_and_reset_to_defaults() {
+        let d = temp_dir("corrupt");
+        let corrupt = b"{not-json synthetic-corrupt-payload";
+        std::fs::write(d.join("preferences.json"), corrupt).unwrap();
+
+        let loaded = load_in(&d, |_| Ok(String::new()));
+        let warning = loaded.warning.expect("corrupt file must report warning");
+        let backup = loaded.backup_path.expect("corrupt file must be backed up");
+        assert!(backup.is_file());
+        assert_eq!(std::fs::read(&backup).unwrap(), corrupt);
+        assert!(
+            !warning.contains("synthetic-corrupt-payload"),
+            "warning must not leak raw file contents: {warning}"
+        );
+        assert!(warning.contains(backup.file_name().unwrap().to_str().unwrap()));
+        assert_eq!(loaded.settings.provider, Settings::default().provider);
+        assert!(!loaded.settings.drive_approved);
+        assert!(!d.join("preferences.json").exists());
+
+        // Subsequent launch does not create duplicate backups.
+        let second = load_in(&d, |_| Ok(String::new()));
+        assert!(second.warning.is_none());
+        assert!(second.backup_path.is_none());
+        let backups = std::fs::read_dir(&d)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("preferences.corrupt-")
+            })
+            .count();
+        assert_eq!(backups, 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn provider_drafts_preserve_model_fast_model_base_url_and_unsaved_key_across_switches() {
+        let mut s = Settings::default();
+        s.provider = Provider::OpenAi;
+        s.model = "gpt-custom".into();
+        s.fast_model = "gpt-fast-custom".into();
+        s.key = "synthetic-openai-key".into();
+        let mut drafts = ProviderDrafts::from_settings(&s);
+
+        drafts.switch_provider(&mut s, Provider::OpenAi, Provider::Ollama, |_| {
+            String::new()
+        });
+        assert_eq!(s.provider, Provider::Ollama);
+        assert_eq!(s.base_url, Provider::Ollama.default_url());
+        s.model = "qwen2.5-vl".into();
+        s.base_url = "http://127.0.0.1:11435/v1".into();
+
+        drafts.switch_provider(&mut s, Provider::Ollama, Provider::Gemini, |_| {
+            "loaded-gemini-key".into()
+        });
+        assert_eq!(s.provider, Provider::Gemini);
+        assert_eq!(s.model, "gemini-3.5-flash-lite");
+        assert_eq!(s.key, "loaded-gemini-key");
+
+        drafts.switch_provider(&mut s, Provider::Gemini, Provider::OpenAi, |_| {
+            panic!("should reuse recorded draft without reloading")
+        });
+        assert_eq!(s.model, "gpt-custom");
+        assert_eq!(s.fast_model, "gpt-fast-custom");
+        assert_eq!(s.key, "synthetic-openai-key");
+
+        drafts.switch_provider(&mut s, Provider::OpenAi, Provider::Ollama, |_| {
+            panic!("should reuse recorded draft without reloading")
+        });
+        assert_eq!(s.model, "qwen2.5-vl");
+        assert_eq!(s.base_url, "http://127.0.0.1:11435/v1");
+
+        let debug = format!("{drafts:?}");
+        assert!(debug.contains("[redacted]"));
+        assert!(!debug.contains("synthetic-openai-key"));
+        assert!(!debug.contains("loaded-gemini-key"));
+    }
+
+    #[test]
+    fn save_key_with_uses_atomic_writes_and_writes_marker_before_removing_key() {
+        let d = temp_dir("save-key");
+        save_key_with(&d, Provider::Gemini, "fixture-secret", |k| {
+            Ok(format!("enc:{k}").into_bytes())
+        })
+        .unwrap();
+        assert!(keyfile_in(&d, Provider::Gemini).is_file());
+        assert!(marker_in(&d, Provider::Gemini).is_file());
+        let loaded = load_key_in(&d, Provider::Gemini, |b| {
+            Ok(String::from_utf8(b.to_vec())
+                .unwrap()
+                .strip_prefix("enc:")
+                .unwrap()
+                .into())
+        })
+        .unwrap();
+        assert_eq!(loaded.as_deref(), Some("fixture-secret"));
+
+        save_key_with(&d, Provider::Gemini, "", |_| panic!("must not encrypt")).unwrap();
+        assert!(!keyfile_in(&d, Provider::Gemini).exists());
+        assert!(marker_in(&d, Provider::Gemini).is_file());
+        let cleared = load_key_in(&d, Provider::Gemini, |_| panic!("must not decrypt")).unwrap();
+        assert_eq!(cleared.as_deref(), Some(""));
+        let leftover_tmp = std::fs::read_dir(&d)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            })
+            .count();
+        assert_eq!(leftover_tmp, 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dpapi_key_roundtrip_and_clear_is_atomic() {
+        let d = temp_dir("win-dpapi");
+        let secret = "synthetic-dpapi-fixture-key";
+        save_key_with(&d, Provider::OpenAi, secret, encrypt).unwrap();
+        let raw = std::fs::read(keyfile_in(&d, Provider::OpenAi)).unwrap();
+        assert!(!raw.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        let loaded = load_key_in(&d, Provider::OpenAi, decrypt).unwrap();
+        assert_eq!(loaded.as_deref(), Some(secret));
+        save_key_with(&d, Provider::OpenAi, "", encrypt).unwrap();
+        assert!(!keyfile_in(&d, Provider::OpenAi).exists());
+        assert!(marker_in(&d, Provider::OpenAi).is_file());
+        assert_eq!(
+            load_key_in(&d, Provider::OpenAi, decrypt)
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
