@@ -430,8 +430,8 @@ fn real(
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     use crate::brain_pool::{
-        AcquireResult, BrainCommandArgs, OwnedBrain, TempConfigFile, build_brain_command,
-        fingerprint_for, redact_secrets,
+        AcquireResult, BrainCommandArgs, OwnedBrain, StartFailure, TempConfigFile,
+        build_brain_command, fingerprint_for, redact_secrets,
     };
     use freefall_client_core::{
         consent::Gate,
@@ -507,9 +507,10 @@ fn real(
             // without bind-release-rebind. No API credentials are written to disk or
             // passed as CLI arguments; the session TOML lives until exit is confirmed.
             let _ = tx.send(Event::Status("Starting local brain".into()));
-            let data = crate::runtime::app_dir()?;
-            let (config, config_path) = TempConfigFile::create(&data)?;
-            let token = owner::random_hex()?;
+            let data = crate::runtime::app_dir().map_err(StartFailure::Clean)?;
+            let (config, config_path) =
+                TempConfigFile::create(&data).map_err(StartFailure::Clean)?;
+            let token = owner::random_hex().map_err(StartFailure::Clean)?;
             let cmd = build_brain_command(&BrainCommandArgs {
                 python: &python,
                 config: &config_path,

@@ -365,6 +365,31 @@ pub struct OwnedBrain {
     state: ProcessState,
 }
 
+/// Result of a failed brain startup attempt.
+#[cfg(any(windows, test))]
+pub enum StartFailure<P: BrainProcess> {
+    /// No live child remains (spawn failed, child exited, or stop confirmed exit).
+    Clean(String),
+    /// Child spawned and stop could not confirm exit; caller must quarantine
+    /// both `process` and `config` so retries cannot spawn another live brain.
+    UnconfirmedStop {
+        message: String,
+        process: P,
+        config: TempConfigFile,
+    },
+}
+
+#[cfg(any(windows, test))]
+impl<P: BrainProcess> StartFailure<P> {
+    #[cfg(test)]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Clean(msg) => msg,
+            Self::UnconfirmedStop { message, .. } => message,
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 impl OwnedBrain {
     pub fn start_ephemeral(
@@ -375,12 +400,18 @@ impl OwnedBrain {
         secrets: &[&str],
     ) -> Result<(Self, SocketAddr), String> {
         Self::start_ephemeral_inner(cmd, None, wait, cancel, shutting_down, secrets, Self::stop)
+            .map(|(brain, addr, _)| (brain, addr))
+            .map_err(|err| match err {
+                StartFailure::Clean(msg) => msg,
+                StartFailure::UnconfirmedStop { message, .. } => message,
+            })
     }
 
     /// Starts an ephemeral brain that owns `config`. If spawning fails or the
     /// child is confirmed exited before returning an error, `config` drops and
-    /// deletes the file normally. If a post-spawn stop cannot confirm exit, the
-    /// file is retained so a live child never loses its session config under `?`.
+    /// deletes the file normally. If a post-spawn stop cannot confirm exit, BOTH
+    /// `OwnedBrain` and `TempConfigFile` are returned in `StartFailure::UnconfirmedStop`
+    /// so `BrainPool` quarantines the handle and blocks replacement spawns.
     pub fn start_ephemeral_with_config(
         cmd: Command,
         config: TempConfigFile,
@@ -388,39 +419,39 @@ impl OwnedBrain {
         cancel: &AtomicBool,
         shutting_down: &AtomicBool,
         secrets: &[&str],
-    ) -> Result<(Self, SocketAddr, TempConfigFile), String> {
-        let (brain, addr) = Self::start_ephemeral_inner(
+    ) -> Result<(Self, SocketAddr, TempConfigFile), StartFailure<Self>> {
+        let (brain, addr, config) = Self::start_ephemeral_inner(
             cmd,
-            Some(&config),
+            Some(config),
             wait,
             cancel,
             shutting_down,
             secrets,
             Self::stop,
         )?;
-        Ok((brain, addr, config))
+        Ok((brain, addr, config.expect("config passed in")))
     }
 
     fn start_ephemeral_inner(
         mut cmd: Command,
-        config: Option<&TempConfigFile>,
+        config: Option<TempConfigFile>,
         wait: Duration,
         cancel: &AtomicBool,
         shutting_down: &AtomicBool,
         secrets: &[&str],
         stop_fn: impl FnOnce(&mut Self) -> StopOutcome,
-    ) -> Result<(Self, SocketAddr), String> {
+    ) -> Result<(Self, SocketAddr, Option<TempConfigFile>), StartFailure<Self>> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
-                format!(
+                StartFailure::Clean(format!(
                     "cannot start the local brain ({}): {}",
                     cmd.get_program().to_string_lossy(),
                     redact_secrets(&e.to_string(), secrets)
-                )
+                ))
             })?;
         let output = Arc::new(Mutex::new(Vec::new()));
         let (port_tx, port_rx) = mpsc::channel();
@@ -441,34 +472,48 @@ impl OwnedBrain {
         };
         let deadline = Instant::now() + wait;
         let mut bound_addr: Option<SocketAddr> = None;
-        let retain_if_unconfirmed =
-            |outcome: StopOutcome, config: Option<&TempConfigFile>| -> String {
-                match outcome {
-                    StopOutcome::TimedOut(msg) => {
-                        if let Some(cfg) = config {
-                            cfg.retain_unresolved();
-                        }
-                        format!(
-                            " Brain exit was not confirmed (session config retained): {}",
-                            redact_secrets(&msg, secrets)
-                        )
-                    }
-                    _ => String::new(),
-                }
-            };
+        let fail_unconfirmed = |brain: Self,
+                                config: Option<TempConfigFile>,
+                                msg: String,
+                                prefix: &str,
+                                suffix: &str|
+         -> StartFailure<Self> {
+            let message = format!(
+                "{prefix} and exit was not confirmed (quarantined; session config retained): {}{suffix}",
+                redact_secrets(&msg, secrets)
+            );
+            match config {
+                Some(config) => StartFailure::UnconfirmedStop {
+                    message,
+                    process: brain,
+                    config,
+                },
+                None => StartFailure::Clean(message),
+            }
+        };
         loop {
             if cancel.load(Ordering::SeqCst) || shutting_down.load(Ordering::SeqCst) {
-                let note = retain_if_unconfirmed(stop_fn(&mut brain), config);
-                return Err(format!("Stopped before local brain became ready.{note}"));
+                return match stop_fn(&mut brain) {
+                    StopOutcome::TimedOut(msg) => Err(fail_unconfirmed(
+                        brain,
+                        config,
+                        msg,
+                        "Stopped before local brain became ready",
+                        "",
+                    )),
+                    _ => Err(StartFailure::Clean(
+                        "Stopped before local brain became ready.".into(),
+                    )),
+                };
             }
             if let Ok(Some(status)) = brain.child.try_wait() {
                 brain.state = ProcessState::ConfirmedExited;
                 let _ = brain.join_readers(FORCE_STOP_WAIT);
-                return Err(format!(
+                return Err(StartFailure::Clean(format!(
                     "the brain exited ({}) before it became ready.{}",
                     describe(status),
                     brain.printed_redacted(secrets)
-                ));
+                )));
             }
             if bound_addr.is_none() {
                 match port_rx.try_recv() {
@@ -479,38 +524,51 @@ impl OwnedBrain {
                         // Give the child a brief moment to report its exit status if it just died.
                         std::thread::sleep(Duration::from_millis(50));
                         let exit = brain.child.try_wait().ok().flatten();
-                        let note = if exit.is_some() {
+                        let printed = brain.printed_redacted(secrets);
+                        if let Some(status) = exit {
                             brain.state = ProcessState::ConfirmedExited;
                             let _ = brain.join_readers(FORCE_STOP_WAIT);
-                            String::new()
-                        } else {
-                            retain_if_unconfirmed(stop_fn(&mut brain), config)
-                        };
-                        let reason = match exit {
-                            Some(status) => format!(
-                                "the brain exited ({}) without reporting a listening port.",
+                            return Err(StartFailure::Clean(format!(
+                                "the brain exited ({}) without reporting a listening port.{printed}",
                                 describe(status)
-                            ),
-                            None => "the brain closed stdout without reporting a listening port."
-                                .to_string(),
+                            )));
+                        }
+                        return match stop_fn(&mut brain) {
+                            StopOutcome::TimedOut(msg) => Err(fail_unconfirmed(
+                                brain,
+                                config,
+                                msg,
+                                "the brain closed stdout without reporting a listening port",
+                                &printed,
+                            )),
+                            _ => Err(StartFailure::Clean(format!(
+                                "the brain closed stdout without reporting a listening port.{printed}"
+                            ))),
                         };
-                        return Err(format!("{reason}{note}{}", brain.printed_redacted(secrets)));
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
             if let Some(addr) = bound_addr {
                 if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
-                    return Ok((brain, addr));
+                    return Ok((brain, addr, config));
                 }
             }
             if Instant::now() >= deadline {
-                let note = retain_if_unconfirmed(stop_fn(&mut brain), config);
-                return Err(format!(
-                    "the brain did not become ready within {} s, so it was stopped.{note}{}",
-                    wait.as_secs(),
-                    brain.printed_redacted(secrets)
-                ));
+                let printed = brain.printed_redacted(secrets);
+                return match stop_fn(&mut brain) {
+                    StopOutcome::TimedOut(msg) => Err(fail_unconfirmed(
+                        brain,
+                        config,
+                        msg,
+                        &format!("the brain did not become ready within {} s", wait.as_secs()),
+                        &printed,
+                    )),
+                    _ => Err(StartFailure::Clean(format!(
+                        "the brain did not become ready within {} s, so it was stopped.{printed}",
+                        wait.as_secs()
+                    ))),
+                };
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -745,6 +803,22 @@ impl<P: BrainProcess> WarmBrain<P> {
         }
     }
 
+    /// Quarantines a process whose startup stop did not confirm exit. It is
+    /// never reusable, keeps `config` alive until exit is confirmed, and
+    /// blocks replacement acquires until a retry confirms exit.
+    fn quarantined(process: P, config: TempConfigFile, fingerprint: BrainFingerprint) -> Self {
+        Self {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            token: String::new(),
+            fingerprint,
+            inner: Mutex::new(WarmInner {
+                process: Some(process),
+                config: Some(config),
+                stop_attempted: true,
+            }),
+        }
+    }
+
     pub fn is_reusable(&self) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         !inner.stop_attempted
@@ -923,7 +997,7 @@ impl<P: BrainProcess> BrainPool<P> {
         F: FnOnce(
             &AtomicBool,
             &AtomicBool,
-        ) -> Result<(P, SocketAddr, String, TempConfigFile), String>,
+        ) -> Result<(P, SocketAddr, String, TempConfigFile), StartFailure<P>>,
     {
         if self.is_shutting_down() {
             return Err("App is shutting down.".into());
@@ -973,17 +1047,48 @@ impl<P: BrainProcess> BrainPool<P> {
         if cancel.load(Ordering::SeqCst) || self.is_shutting_down() {
             return Err("Stopped before starting local brain.".into());
         }
-        let (process, addr, token, config) = start(cancel, &self.shutting_down)?;
+        let (process, addr, token, config) = match start(cancel, &self.shutting_down) {
+            Ok(started) => started,
+            Err(StartFailure::Clean(msg)) => return Err(msg),
+            Err(StartFailure::UnconfirmedStop {
+                message,
+                process,
+                config,
+            }) => {
+                // Keep the child handle and config quarantined in the pool so
+                // subsequent acquires cannot spawn another brain until exit is confirmed.
+                let quarantined = Arc::new(WarmBrain::quarantined(process, config, fingerprint));
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.current = Some(quarantined);
+                return Err(message);
+            }
+        };
         let candidate = Arc::new(WarmBrain::new(process, addr, token, fingerprint, config));
         if cancel.load(Ordering::SeqCst) || self.is_shutting_down() {
-            let _ = candidate.stop();
+            let outcome = candidate.stop();
+            if !outcome.confirmed_exited() {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.current = Some(candidate);
+                return Err(
+                    "Stopped before local brain became ready and exit was not confirmed (quarantined; session config retained)."
+                        .into(),
+                );
+            }
             return Err("Stopped before local brain became ready.".into());
         }
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if self.is_shutting_down() {
                 drop(state);
-                let _ = candidate.stop();
+                let outcome = candidate.stop();
+                if !outcome.confirmed_exited() {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.current = Some(candidate);
+                    return Err(
+                        "App is shutting down and brain exit was not confirmed (quarantined; session config retained)."
+                            .into(),
+                    );
+                }
                 return Err("App is shutting down.".into());
             }
             state.current = Some(Arc::clone(&candidate));
@@ -1738,7 +1843,7 @@ mod tests {
         let (cfg_fail, fail_path) = TempConfigFile::create(&dir).unwrap();
         let err = pool.acquire(fp.clone(), &cancel, |_, _| {
             let _owned = cfg_fail;
-            Err("simulated startup failure".into())
+            Err(StartFailure::Clean("simulated startup failure".into()))
         });
         assert!(err.is_err());
         assert!(
@@ -1768,6 +1873,89 @@ mod tests {
         assert!(matches!(ok, AcquireResult::Started(_)));
         assert!(ok_path.exists());
         drop(ok);
+        pool.shutdown_only();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconfirmed_startup_quarantines_process_and_blocks_subsequent_acquire_until_exit_confirmed()
+    {
+        let dir = temp_dir("startup-quarantine");
+        let pool = Arc::new(BrainPool::<FakeBrain>::new());
+        let cancel = AtomicBool::new(false);
+        let fp = fingerprint_with_salt("s", "gemini", "m1", "", "", Path::new("py"), "k1");
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let (cfg_bad, bad_path) = TempConfigFile::create(&dir).unwrap();
+        let mut bad = FakeBrain::new(
+            alive,
+            stop_calls.clone(),
+            Arc::new(Mutex::new(vec![])),
+            "stuck-startup",
+            bad_path.clone(),
+            vec![],
+            StopOutcome::GracefulExit,
+        );
+        bad.outcomes
+            .push_back(StopOutcome::TimedOut("still alive on retry".into()));
+        bad.outcomes.push_back(StopOutcome::GracefulExit);
+
+        let err1 = pool
+            .acquire(fp.clone(), &cancel, |_, _| {
+                Err(StartFailure::UnconfirmedStop {
+                    message: "startup timed out and exit was not confirmed".into(),
+                    process: bad,
+                    config: cfg_bad,
+                })
+            })
+            .err()
+            .expect("unconfirmed startup must fail");
+        assert!(err1.contains("not confirmed"));
+        assert!(
+            bad_path.exists(),
+            "quarantined config must remain until exit is confirmed"
+        );
+
+        let spawns = AtomicUsize::new(0);
+        let err2 = pool
+            .acquire(fp.clone(), &cancel, |_, _| {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                panic!("must not spawn while quarantined brain exit is unconfirmed")
+            })
+            .err()
+            .expect("second acquire must fail while quarantined");
+        assert!(err2.contains("refusing to start a replacement"));
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        assert!(bad_path.exists());
+
+        // Third acquire retries stop, confirms exit, deletes old config, and spawns replacement.
+        let (cfg_new, new_path) = TempConfigFile::create(&dir).unwrap();
+        let lease = pool
+            .acquire(fp, &cancel, |_, _| {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    FakeBrain::new(
+                        Arc::new(AtomicBool::new(true)),
+                        Arc::new(AtomicUsize::new(0)),
+                        Arc::new(Mutex::new(vec![])),
+                        "replacement",
+                        new_path.clone(),
+                        vec![],
+                        StopOutcome::GracefulExit,
+                    ),
+                    SocketAddr::from(([127, 0, 0, 1], 40031)),
+                    "tok2".into(),
+                    cfg_new,
+                ))
+            })
+            .expect("third acquire succeeds after exit confirmed");
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert!(!bad_path.exists(), "old config removed once exit confirmed");
+        assert!(new_path.exists());
+        drop(lease);
         pool.shutdown_only();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1870,33 +2058,102 @@ mod tests {
         let dir = temp_dir("startup-unconfirmed");
         let (config, config_path) = TempConfigFile::create(&dir).unwrap();
         let secret = "synthetic-secret-xyz";
-        let run = || -> Result<(OwnedBrain, SocketAddr, TempConfigFile), String> {
-            let mut cmd = Command::new("python3");
-            cmd.args(["-c", "import time; time.sleep(30)"]);
-            let cancel = AtomicBool::new(true);
-            let shutting_down = AtomicBool::new(false);
-            let (brain, addr) = OwnedBrain::start_ephemeral_inner(
-                cmd,
-                Some(&config),
-                Duration::from_secs(5),
-                &cancel,
-                &shutting_down,
-                &[secret],
-                |_| StopOutcome::TimedOut(format!("simulated unconfirmed stop {secret}")),
-            )?;
-            Ok((brain, addr, config))
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", "import time; time.sleep(30)"]);
+        let cancel = AtomicBool::new(true);
+        let shutting_down = AtomicBool::new(false);
+        let err = OwnedBrain::start_ephemeral_inner(
+            cmd,
+            Some(config),
+            Duration::from_secs(5),
+            &cancel,
+            &shutting_down,
+            &[secret],
+            |_| StopOutcome::TimedOut(format!("simulated unconfirmed stop {secret}")),
+        )
+        .err()
+        .expect("cancel should fail");
+        let (message, process, retained_config) = match err {
+            StartFailure::UnconfirmedStop {
+                message,
+                process,
+                config,
+            } => (message, process, config),
+            StartFailure::Clean(msg) => panic!("expected UnconfirmedStop, got Clean({msg})"),
         };
-        let err = run().err().expect("cancel should fail");
         assert!(
-            err.contains("session config retained"),
-            "expected retention notice in: {err}"
+            message.contains("quarantined; session config retained"),
+            "expected quarantine notice in: {message}"
         );
-        assert!(err.contains("[redacted]"), "expected redaction in: {err}");
-        assert!(!err.contains(secret), "secret leaked in error: {err}");
+        assert!(
+            message.contains("[redacted]"),
+            "expected redaction in: {message}"
+        );
+        assert!(
+            !message.contains(secret),
+            "secret leaked in error: {message}"
+        );
         assert!(
             config_path.exists(),
             "session config must be retained when startup stop is unconfirmed"
         );
+        // Dropping the returned process cleanly stops the sleeping test child;
+        // retain_unresolved ensures config stays until explicitly removed below.
+        drop(process);
+        assert!(config_path.exists());
+        retained_config.remove();
+        assert!(!config_path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_timeout_with_unconfirmed_stop_avoids_stopped_claim_and_quarantines() {
+        let dir = temp_dir("startup-timeout-unconfirmed");
+        let (config, config_path) = TempConfigFile::create(&dir).unwrap();
+        let secret = "synthetic-timeout-secret";
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", "import time; time.sleep(30)"]);
+        let cancel = AtomicBool::new(false);
+        let shutting_down = AtomicBool::new(false);
+        let err = OwnedBrain::start_ephemeral_inner(
+            cmd,
+            Some(config),
+            Duration::from_millis(80),
+            &cancel,
+            &shutting_down,
+            &[secret],
+            |_| StopOutcome::TimedOut(format!("timeout stop unresolved {secret}")),
+        )
+        .err()
+        .expect("timeout should fail");
+        assert!(
+            !err.message().contains("so it was stopped"),
+            "must not claim process was stopped when exit is unconfirmed: {}",
+            err.message()
+        );
+        assert!(err.message().contains("[redacted]"));
+        assert!(!err.message().contains(secret));
+        let (process, retained_config) = match err {
+            StartFailure::UnconfirmedStop {
+                process, config, ..
+            } => (process, config),
+            StartFailure::Clean(msg) => panic!("expected UnconfirmedStop, got Clean({msg})"),
+        };
+        assert!(config_path.exists());
+        let pool = Arc::new(BrainPool::<OwnedBrain>::new());
+        let fp = fingerprint_with_salt("s", "gemini", "m1", "", "", Path::new("py"), "k1");
+        let _ = pool.acquire(fp.clone(), &cancel, |_, _| {
+            Err(StartFailure::UnconfirmedStop {
+                message: "quarantined".into(),
+                process,
+                config: retained_config,
+            })
+        });
+        assert!(config_path.exists());
+        let report = pool.shutdown_only();
+        assert!(matches!(report, Some(StopOutcome::ForcedKill(_))));
+        assert!(!config_path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1919,7 +2176,11 @@ mod tests {
         )
         .err()
         .expect("cancel should fail");
-        assert!(err.contains("Stopped before local brain became ready"));
+        assert!(matches!(err, StartFailure::Clean(_)));
+        assert!(
+            err.message()
+                .contains("Stopped before local brain became ready")
+        );
         assert!(
             !config_path.exists(),
             "session config must be removed after confirmed exit"
@@ -1944,7 +2205,8 @@ mod tests {
         )
         .err()
         .expect("missing executable should fail");
-        assert!(err.contains("cannot start the local brain"));
+        assert!(matches!(err, StartFailure::Clean(_)));
+        assert!(err.message().contains("cannot start the local brain"));
         assert!(
             !config_path.exists(),
             "session config must be removed when spawn never started a child"
@@ -2048,9 +2310,9 @@ time.sleep(30)
         let start_with = |provider_spec: &'static str, data: &Path| {
             let py = python.clone();
             let d = data.to_path_buf();
-            move |c: &AtomicBool, sd: &AtomicBool| {
-                let (cfg, cfg_path) = TempConfigFile::create(&d)?;
-                let token = owner::random_hex()?;
+            move |c: &AtomicBool, sd: &AtomicBool| -> Result<_, StartFailure<OwnedBrain>> {
+                let (cfg, cfg_path) = TempConfigFile::create(&d).map_err(StartFailure::Clean)?;
+                let token = owner::random_hex().map_err(StartFailure::Clean)?;
                 let cmd = build_brain_command(&BrainCommandArgs {
                     python: &py,
                     config: &cfg_path,
@@ -2063,9 +2325,15 @@ time.sleep(30)
                     base_url_env: None,
                     base_url: "",
                 });
-                let (brain, addr) =
-                    OwnedBrain::start_ephemeral(cmd, Duration::from_secs(30), c, sd, &[])?;
-                Ok::<_, String>((brain, addr, token, cfg, cfg_path))
+                let (brain, addr, cfg) = OwnedBrain::start_ephemeral_with_config(
+                    cmd,
+                    cfg,
+                    Duration::from_secs(30),
+                    c,
+                    sd,
+                    &[],
+                )?;
+                Ok((brain, addr, token, cfg, cfg_path))
             }
         };
 
