@@ -116,8 +116,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            provider: Provider::OpenRouter,
-            model: "".into(),
+            provider: Provider::Gemini,
+            model: "gemini-3.5-flash-lite".into(),
             fast_model: "".into(),
             key: "".into(),
             base_url: "".into(),
@@ -128,7 +128,21 @@ impl Default for Settings {
         }
     }
 }
+fn portable_python(executable: &Path) -> Option<PathBuf> {
+    let path = executable
+        .parent()?
+        .join("brain")
+        .join("python")
+        .join("python.exe");
+    path.is_file().then_some(path)
+}
 fn detect_python() -> Option<String> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = portable_python(&exe) {
+            return Some(p.to_string_lossy().into());
+        }
+    }
+    // Fallback for developers who already have a Freefall installation.
     for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
         if let Some(base) = std::env::var_os(var) {
             let p = PathBuf::from(base)
@@ -181,7 +195,7 @@ impl Settings {
         }
         if !Path::new(&self.python).is_file() {
             return Err(
-                "Select the bundled Freefall brain python.exe from its installed folder.".into(),
+                "Bundled runtime missing. Extract the entire JayFlow portable ZIP, including the brain folder, then reopen JayFlow.".into(),
             );
         }
         Ok(())
@@ -481,6 +495,19 @@ fn redact(text: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portable_python_detects_sibling_runtime() {
+        let path =
+            std::env::temp_dir().join(format!("jayflow-portable-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(path.join("brain").join("python")).unwrap();
+        let exe = path.join("JayFlow.exe");
+        assert!(portable_python(&exe).is_none());
+        let runtime = path.join("brain").join("python").join("python.exe");
+        std::fs::write(&runtime, b"fixture").unwrap();
+        assert_eq!(portable_python(&exe), Some(runtime));
+        std::fs::remove_dir_all(path).unwrap();
+    }
     #[test]
     fn provider_model_spec() {
         assert_eq!(

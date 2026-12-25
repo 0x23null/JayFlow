@@ -196,7 +196,7 @@ impl App {
             ui.horizontal(|ui|{
                 egui::Frame::new().fill(ACCENT).corner_radius(9).inner_margin(egui::Margin::symmetric(9,5)).show(ui,|ui|{ui.label(R::new("J").strong().size(24.).color(BG));});
                 ui.vertical(|ui|{ui.label(R::new("JayFlow").size(24.).strong());ui.label(R::new("YOUR DESKTOP, ONE REQUEST AWAY").size(9.).color(MUTED));});
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{Self::pill(ui,"MVP 0.1",ACCENT);});
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{Self::pill(ui,"MVP 0.1.1",ACCENT);});
             });
             ui.add_space(7.);
             ui.horizontal(|ui|{
@@ -212,14 +212,19 @@ impl App {
                     let old=self.settings.provider;
                     Self::section(ui,"PLANNER MODEL");
                     egui::ComboBox::from_id_salt("provider").selected_text(self.settings.provider.name()).width(ui.available_width()).show_ui(ui,|ui|{for p in Provider::ALL{ui.selectable_value(&mut self.settings.provider,p,p.name());}});
-                    if old!=self.settings.provider{self.settings.model.clear();self.settings.fast_model.clear();self.settings.key.clear();self.settings.base_url=self.settings.provider.default_url().into();}
+                    if old!=self.settings.provider{self.settings.model=if self.settings.provider==Provider::Gemini{"gemini-3.5-flash-lite".into()}else{String::new()};self.settings.fast_model.clear();self.settings.key.clear();self.settings.base_url=self.settings.provider.default_url().into();}
                     ui.add(egui::TextEdit::singleline(&mut self.settings.model).hint_text("Model ID (from provider catalog)").desired_width(f32::INFINITY));
                     if self.settings.provider.key_env().is_some(){ui.add(egui::TextEdit::singleline(&mut self.settings.key).password(true).hint_text("API key (optional: use environment variable)").desired_width(f32::INFINITY));}
                     if self.settings.provider.local(){ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).hint_text("http://127.0.0.1:1234/v1").desired_width(f32::INFINITY));}
                     ui.add(egui::TextEdit::singleline(&mut self.settings.fast_model).hint_text("Fast decision model (blank = local checks)").desired_width(f32::INFINITY));
                     if !self.settings.demo {
-                        Self::section(ui,"FREEFALL BRAIN · WINDOWS");
-                        ui.add(egui::TextEdit::singleline(&mut self.settings.python).hint_text("Freefall\\brain\\python\\python.exe").desired_width(f32::INFINITY));
+                        Self::section(ui,"INCLUDED AI RUNTIME");
+                        if std::path::Path::new(&self.settings.python).is_file(){
+                            ui.label(R::new("Ready · bundled runtime detected").color(ACCENT).strong());
+                        }else{
+                            ui.label(R::new("Runtime missing. Extract the entire portable ZIP and reopen JayFlow.").color(WARN));
+                            ui.add(egui::TextEdit::singleline(&mut self.settings.python).hint_text("brain\\python\\python.exe (advanced)").desired_width(f32::INFINITY));
+                        }
                     }
                     if ui.checkbox(&mut self.top,"Keep window on top").changed(){ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.top{egui::WindowLevel::AlwaysOnTop}else{egui::WindowLevel::Normal}));}
                     ui.label(R::new("Keys stay in memory. Model and data recipients are verified per session.").color(MUTED).size(11.));
