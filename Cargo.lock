@@ -1165,6 +1165,7 @@ dependencies = [
  "eframe",
  "freefall-client-core",
  "freefall-windows",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",

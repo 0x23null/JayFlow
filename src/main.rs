@@ -46,7 +46,6 @@ struct App {
     closing: bool,
     details: bool,
     hotkey: Option<windows_ui::Hotkey>,
-    excluded: bool,
     voice: Option<voice::VoiceJob>,
     mic_question: bool,
     voice_approved: bool,
@@ -59,6 +58,9 @@ struct App {
     focus_prompt: bool,
     last_foreground: Option<windows_ui::Foreground>,
     save_status: String,
+    own_hwnd: Option<isize>,
+    capture_protection: windows_ui::CaptureProtectionState,
+    instance_guard: Option<windows_ui::SingleInstanceGuard>,
 }
 impl App {
     fn new(ctx: &egui::Context, smoke: bool) -> Self {
@@ -105,7 +107,6 @@ impl App {
             } else {
                 Some(windows_ui::Hotkey::new(ctx.clone()))
             },
-            excluded: false,
             voice: None,
             mic_question: false,
             voice_approved: false,
@@ -118,12 +119,23 @@ impl App {
             focus_prompt: true,
             last_foreground: windows_ui::external_foreground(),
             save_status: String::new(),
+            own_hwnd: None,
+            capture_protection: windows_ui::CaptureProtectionState::new(),
+            instance_guard: None,
         };
         if smoke {
             a.prompt = "Mở ứng dụng ghi chú".into();
             a.start()
         }
         a
+    }
+    fn set_window_handle(&mut self, hwnd: Option<isize>) {
+        if let Some(h) = hwnd.filter(|&h| h != 0) {
+            self.own_hwnd = Some(h);
+            if let Some(guard) = &self.instance_guard {
+                guard.register_window(h);
+            }
+        }
     }
     fn busy(&self) -> bool {
         self.job.is_some() || self.voice.is_some()
@@ -527,6 +539,14 @@ impl App {
                 self.details = !self.details;
             }
         }
+        if let Some(warn) = self.capture_protection.warning() {
+            ui.label(
+                Rich::new("Cảnh báo: không ẩn được cửa sổ khỏi ảnh chụp")
+                    .size(11.)
+                    .color(AMBER),
+            )
+            .on_hover_text(warn);
+        }
         if self.details {
             egui::Frame::new()
                 .fill(SURFACE)
@@ -776,6 +796,14 @@ impl App {
                             .selectable(true),
                         );
                     });
+                if let Some(warn) = self.capture_protection.warning() {
+                    ui.label(
+                        Rich::new("Cảnh báo: không ẩn được cửa sổ khỏi ảnh chụp")
+                            .size(10.)
+                            .color(AMBER),
+                    )
+                    .on_hover_text(warn);
+                }
             });
     }
     fn render(&mut self, ctx: &egui::Context) {
@@ -797,8 +825,27 @@ impl App {
         // Exclude only while an actual desktop session is active. Restore
         // ordinary screenshot behavior when idle, including after errors.
         let protect = self.job.is_some() && !self.settings.demo && !self.smoke;
-        if self.excluded != protect && windows_ui::set_capture_protection(protect) {
-            self.excluded = protect;
+        if let windows_ui::CaptureProtectionUpdate::Failed {
+            error,
+            attempt,
+            exhausted,
+        } = self
+            .capture_protection
+            .sync(protect, Instant::now(), |enabled| {
+                windows_ui::set_capture_protection_hwnd(self.own_hwnd, enabled)
+            })
+        {
+            eprintln!("jayflow: capture protection failed (attempt {attempt}): {error}");
+            if attempt == 1 || exhausted {
+                self.log.push(format!(
+                    "Cảnh báo bảo vệ chụp màn hình: {error}{}",
+                    if exhausted {
+                        " (đã dừng thử lại)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
         }
         let busy = self.busy();
         if ctx.input(|i| i.viewport().close_requested()) && busy {
@@ -1122,7 +1169,10 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0., 0., 0., 0.]
     }
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.own_hwnd.is_none() {
+            self.set_window_handle(windows_ui::window_hwnd(frame));
+        }
         self.render(ctx)
     }
 }
@@ -1136,6 +1186,28 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let smoke = std::env::args().any(|s| s == "--smoke-ui");
+    let instance_guard = if smoke {
+        None
+    } else {
+        match windows_ui::SingleInstanceGuard::acquire(runtime::app_dir().ok().as_deref()) {
+            Ok(windows_ui::InstanceAcquire::Primary(guard)) => Some(guard),
+            Ok(windows_ui::InstanceAcquire::AlreadyRunning { focused }) => {
+                eprintln!(
+                    "JayFlow is already running ({}).",
+                    if focused {
+                        "activated existing window"
+                    } else {
+                        "existing window not yet ready"
+                    }
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("jayflow: single-instance guard unavailable: {e}");
+                None
+            }
+        }
+    };
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(windows_ui::TITLE)
@@ -1154,7 +1226,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         windows_ui::TITLE,
         native,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, smoke)))),
+        Box::new(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, smoke);
+            app.instance_guard = instance_guard;
+            app.set_window_handle(windows_ui::window_hwnd(cc));
+            Ok(Box::new(app))
+        }),
     )
 }
 
