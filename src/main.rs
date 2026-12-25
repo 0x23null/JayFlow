@@ -22,6 +22,26 @@ const MUTED: C = C::from_rgb(151, 165, 183);
 const MINT: C = C::from_rgb(115, 228, 198);
 const RED: C = C::from_rgb(255, 121, 136);
 const AMBER: C = C::from_rgb(248, 186, 112);
+const UNVERIFIED_COMPLETION: &str = "Đã kết thúc · chưa xác minh";
+const CANCELLED_STATUS: &str = "Đã dừng";
+
+/// The runner's Ok confirms only that the action loop ended, not that the
+/// requested desktop outcome was observed. Keep both result surfaces honest.
+fn completion_label(demo: bool) -> &'static str {
+    if demo {
+        "Hoàn thành mô phỏng offline"
+    } else {
+        UNVERIFIED_COMPLETION
+    }
+}
+
+fn status_tint(status: &str, error: bool) -> C {
+    match status {
+        UNVERIFIED_COMPLETION | CANCELLED_STATUS => AMBER,
+        _ if error => RED,
+        _ => MINT,
+    }
+}
 
 #[derive(PartialEq, Eq)]
 enum Page {
@@ -309,11 +329,7 @@ impl App {
                     self.job = None;
                     match r {
                         Ok(()) => {
-                            self.status = if self.settings.demo {
-                                "Hoàn thành mô phỏng offline".into()
-                            } else {
-                                "Đã kết thúc tác vụ".into()
-                            };
+                            self.status = completion_label(self.settings.demo).into();
                             self.error = false;
                             if self.answer.is_empty() {
                                 self.answer = if !self.live_message.is_empty() {
@@ -321,13 +337,13 @@ impl App {
                                 } else if self.settings.demo {
                                     "Đây là bản mô phỏng. Không gọi AI, không dùng màn hình hay điều khiển máy.".into()
                                 } else {
-                                    "Kiểm tra kết quả trên màn hình. Mở Chi tiết để xem kết quả các thao tác.".into()
+                                    "Chưa xác minh kết quả thực tế. Kiểm tra màn hình; mở Chi tiết để xem các thao tác.".into()
                                 };
                             }
                         }
                         Err(e) => {
                             self.status = if e.contains("Stopped by you") {
-                                "Đã dừng".into()
+                                CANCELLED_STATUS.into()
                             } else {
                                 "Không thực hiện được".into()
                             };
@@ -470,7 +486,7 @@ impl App {
                         Rich::new(&self.status)
                             .size(13.)
                             .strong()
-                            .color(if self.error { RED } else { MINT }),
+                            .color(status_tint(&self.status, self.error)),
                     );
                     egui::ScrollArea::vertical()
                         .max_height(110.)
@@ -491,7 +507,7 @@ impl App {
                             }
                             if ui.small_button("Sao chép lỗi").on_hover_text("Sao chép thông báo và chi tiết phiên; kiểm tra dữ liệu nhạy cảm trước khi gửi").clicked() {
                                 ctx.copy_text(format!("JayFlow 0.2.3\n{}\n{}\n\n{}",self.status,self.answer,self.log.join("\n")));
-                                self.status="Đã sao chép chẩn đoán".into();
+                                // Preserve the terminal result label when copying diagnostics.
                             }
                             if ui.small_button("Xoá").clicked() {
                                 self.answer.clear();
@@ -744,7 +760,7 @@ impl App {
                         Rich::new(&self.status)
                             .strong()
                             .size(11.)
-                            .color(if self.error { RED } else { MINT }),
+                            .color(status_tint(&self.status, self.error)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.busy()
@@ -1161,6 +1177,37 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod overlay_tests {
     use super::*;
+    #[test]
+    fn real_completion_is_unverified_and_never_green() {
+        assert_eq!(completion_label(false), UNVERIFIED_COMPLETION);
+        assert_eq!(status_tint(completion_label(false), false), AMBER);
+        assert_eq!(completion_label(true), "Hoàn thành mô phỏng offline");
+        assert_eq!(status_tint(CANCELLED_STATUS, true), AMBER);
+        assert_eq!(status_tint("Không thực hiện được", true), RED);
+    }
+
+    #[test]
+    fn finished_event_keeps_model_answer_but_does_not_certify_it() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, true);
+        app.stop();
+        app.job = None;
+        app.settings.demo = false;
+        let (tx, rx) = mpsc::channel();
+        app.job = Some(Job {
+            rx,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        tx.send(Event::Log("reply: AI says result is 167".into()))
+            .unwrap();
+        tx.send(Event::Finished(Ok(()))).unwrap();
+        app.drain();
+        assert_eq!(app.status, UNVERIFIED_COMPLETION);
+        assert_eq!(app.bubble_message(), "AI says result is 167");
+        assert_eq!(status_tint(&app.status, app.error), AMBER);
+        assert!(!app.busy());
+    }
+
     #[test]
     fn floating_response_preserves_live_and_finished_text() {
         let ctx = egui::Context::default();
