@@ -3,7 +3,7 @@ use freefall_client_core::protocol::Mode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
 };
@@ -320,10 +320,12 @@ pub fn launch(settings: Settings, prompt: String) -> Result<Job, String> {
     settings.validate(&prompt)?;
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
+    let guard = worker_tracker().register(cancel.clone());
     let c = cancel.clone();
     thread::Builder::new()
         .name("jayflow-session".into())
         .spawn(move || {
+            let _guard = guard;
             let result = if settings.demo {
                 demo(&tx, &c)
             } else {
@@ -379,19 +381,44 @@ fn real(_: Settings, _: &str, _: &Sender<Event>, _: &AtomicBool) -> Result<(), S
     Err("Windows desktop backend is unavailable on this OS.".into())
 }
 
-#[cfg(windows)]
-struct WarmBrain {
-    process: freefall_windows::brain::StartedBrain,
-    addr: std::net::SocketAddr,
-    token: String,
-    fingerprint: String,
+fn worker_tracker() -> &'static Arc<crate::brain_pool::WorkerTracker> {
+    static TRACKER: OnceLock<Arc<crate::brain_pool::WorkerTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Arc::new(crate::brain_pool::WorkerTracker::new()))
 }
 #[cfg(windows)]
-static WARM_BRAIN: std::sync::Mutex<Option<WarmBrain>> = std::sync::Mutex::new(None);
+fn brain_pool() -> &'static Arc<crate::brain_pool::BrainPool<crate::brain_pool::OwnedBrain>> {
+    static POOL: OnceLock<Arc<crate::brain_pool::BrainPool<crate::brain_pool::OwnedBrain>>> =
+        OnceLock::new();
+    POOL.get_or_init(|| Arc::new(crate::brain_pool::BrainPool::new()))
+}
+#[cfg(windows)]
+fn effective_secrets(provider: Provider, configured_key: &str) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if !configured_key.is_empty() {
+        secrets.push(configured_key.to_string());
+    }
+    if let Some(env_name) = provider.key_env() {
+        if let Ok(env_val) = std::env::var(env_name) {
+            if !env_val.is_empty() && !secrets.iter().any(|s| s == &env_val) {
+                secrets.push(env_val);
+            }
+        }
+    }
+    secrets
+}
 pub fn shutdown_warm() {
     #[cfg(windows)]
-    if let Ok(mut pool) = WARM_BRAIN.try_lock() {
-        drop(pool.take());
+    {
+        let _ = crate::brain_pool::orderly_shutdown(
+            worker_tracker(),
+            brain_pool(),
+            Duration::from_secs(3),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        worker_tracker().cancel_all();
+        let _ = worker_tracker().wait_idle(Duration::from_secs(3));
     }
 }
 
@@ -402,14 +429,18 @@ fn real(
     tx: &Sender<Event>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    use crate::brain_pool::{
+        AcquireResult, BrainCommandArgs, OwnedBrain, StartFailure, TempConfigFile,
+        build_brain_command, fingerprint_for, redact_secrets,
+    };
     use freefall_client_core::{
         consent::Gate,
         owner,
         runner::{self, Args, RunHooks},
         safety::{UserEvent, UserEventKind},
     };
-    use freefall_windows::{brain, win};
-    use std::{net::TcpListener, sync::mpsc::RecvTimeoutError};
+    use freefall_windows::win;
+    use std::sync::mpsc::RecvTimeoutError;
     if s.mode == Mode::Drive {
         if let Some(action) = quick_action(prompt) {
             return run_quick(action, tx);
@@ -441,116 +472,82 @@ fn real(
     if cancel.load(Ordering::SeqCst) {
         return Err("Stopped before capture.".into());
     }
-    let mut pool = WARM_BRAIN
-        .lock()
-        .map_err(|_| "AI runtime lock unavailable")?;
     // Reuse only our own authenticated child and only for identical model
-    // configuration. The signature contains a hash, never a raw API key.
-    let fingerprint = owner::sha256_hex(
-        format!(
-            "{:?}\0{}\0{}\0{}\0{}\0{}",
-            s.provider,
-            s.model,
-            s.fast_model,
-            s.base_url,
-            python.display(),
-            s.key
-        )
-        .as_bytes(),
-    );
-    let reuse = pool
-        .as_mut()
-        .is_some_and(|p| p.fingerprint == fingerprint && p.process.exited().is_none());
-    if !reuse {
-        drop(pool.take());
-        // Start our own loopback brain instead of trusting the existing port/process.
-        // No API credentials are written to disk or passed as CLI arguments.
-        let _ = tx.send(Event::Status("Starting local brain".into()));
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-        let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        drop(listener);
-        let token = owner::random_hex()?;
-        let data = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or("LOCALAPPDATA unavailable")?
-            .join("JayFlow");
-        std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
-        // Strict, per-run config. Ignore pre-existing Freefall env overrides; do
-        // not disable the upstream safety gate or allow the drive mode.
-        let config = data.join(format!("session-{}.toml", owner::random_hex()?));
-        struct Clean(PathBuf);
-        impl Drop for Clean {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let _clean = Clean(config.clone());
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&config)
-            .map_err(|e| e.to_string())?;
-        f.write_all(b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_seconds = 120.0\n").map_err(|e|e.to_string())?;
-        drop(f);
-        let mut cmd = brain::command(&python, addr, &token);
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("FREEFALL_")
-            {
-                cmd.env_remove(k);
-            }
-        }
-        cmd.env("FREEFALL_OWNER_TOKEN", &token)
-            .env("FREEFALL_EXIT_WITH_APP", "1")
-            .env("FREEFALL_DATA_DIR", &data)
-            .arg("--config")
-            .arg(&config)
-            .arg("--provider")
-            .arg(s.provider.spec(&s.model)?)
-            .arg("--decider")
-            .arg(if s.fast_model.trim().is_empty() {
-                "local".into()
-            } else {
-                format!("structured:{}", s.provider.spec(&s.fast_model)?)
-            });
-        if let Some(k) = s.provider.key_env() {
-            if !s.key.is_empty() {
-                cmd.env(k, &s.key);
-            }
-        }
-        if s.provider.local() {
-            cmd.env(
-                format!(
-                    "FREEFALL_{}_BASE_URL",
-                    s.provider.vendor().to_ascii_uppercase().replace('-', "_")
-                ),
-                s.base_url.trim(),
-            );
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let brain = brain::StartedBrain::start(cmd, addr, Duration::from_secs(30))?;
-        for note in brain.notes() {
-            let _ = tx.send(Event::Log(redact(&note, &s.key)));
-        }
-
-        *pool = Some(WarmBrain {
-            process: brain,
-            addr,
-            token,
-            fingerprint,
-        });
+    // configuration. The fingerprint is salted per process and never stores a raw key.
+    let provider_spec = s.provider.spec(&s.model)?;
+    let decider_spec = if s.fast_model.trim().is_empty() {
+        "local".to_string()
     } else {
-        let _ = tx.send(Event::Status("Đang dùng phiên AI sẵn sàng…".into()));
-    }
-    let current = pool.as_ref().ok_or("Local brain unavailable")?;
-    let addr = current.addr;
-    let token = current.token.clone();
+        format!("structured:{}", s.provider.spec(&s.fast_model)?)
+    };
+    let secrets = effective_secrets(s.provider, &s.key);
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let effective_key = if !s.key.is_empty() {
+        s.key.as_str()
+    } else {
+        secrets.first().map(String::as_str).unwrap_or("")
+    };
+    let fingerprint = fingerprint_for(
+        s.provider.vendor(),
+        &s.model,
+        &s.fast_model,
+        s.base_url.trim(),
+        &python,
+        effective_key,
+    )?;
+    let base_url_env = s.provider.local().then(|| {
+        format!(
+            "FREEFALL_{}_BASE_URL",
+            s.provider.vendor().to_ascii_uppercase().replace('-', "_")
+        )
+    });
+    let acquired = brain_pool()
+        .acquire(fingerprint, cancel, |cancel, shutting_down| {
+            // Start our own loopback brain on an OS-assigned ephemeral port (port 0)
+            // without bind-release-rebind. No API credentials are written to disk or
+            // passed as CLI arguments; the session TOML lives until exit is confirmed.
+            let _ = tx.send(Event::Status("Starting local brain".into()));
+            let data = crate::runtime::app_dir().map_err(StartFailure::Clean)?;
+            let (config, config_path) =
+                TempConfigFile::create(&data).map_err(StartFailure::Clean)?;
+            let token = owner::random_hex().map_err(StartFailure::Clean)?;
+            let cmd = build_brain_command(&BrainCommandArgs {
+                python: &python,
+                config: &config_path,
+                token: &token,
+                data_dir: &data,
+                provider_spec: &provider_spec,
+                decider_spec: &decider_spec,
+                key_env: s.provider.key_env(),
+                key: &s.key,
+                base_url_env: base_url_env.as_deref(),
+                base_url: s.base_url.trim(),
+            });
+            let (brain, addr, config) = OwnedBrain::start_ephemeral_with_config(
+                cmd,
+                config,
+                Duration::from_secs(30),
+                cancel,
+                shutting_down,
+                &secret_refs,
+            )?;
+            Ok((brain, addr, token, config))
+        })
+        .map_err(|e| redact_secrets(&e, &secret_refs))?;
+    let lease = match acquired {
+        AcquireResult::Reused(l) => {
+            let _ = tx.send(Event::Status("Đang dùng phiên AI sẵn sàng…".into()));
+            l
+        }
+        AcquireResult::Started(l) => {
+            for note in l.notes() {
+                let _ = tx.send(Event::Log(redact_secrets(&note, &secret_refs)));
+            }
+            l
+        }
+    };
+    let addr = lease.addr();
+    let token = lease.token().to_string();
     if cancel.load(Ordering::SeqCst) {
         return Err("Stopped before capture.".into());
     }
@@ -659,7 +656,7 @@ fn real(
         hooks,
         s.drive_approved,
         |line| {
-            let line = redact(&line, &s.key);
+            let line = redact_secrets(&line, &secret_refs);
             if let Some(label) = line.strip_prefix("progress: ") {
                 let _ = tx.send(Event::Status(label.to_string()));
             }
@@ -673,8 +670,8 @@ fn real(
             let _ = tx.send(Event::Log(line));
         },
     )
-    .map_err(|e| redact(&e, &s.key));
-    drop(pool);
+    .map_err(|e| redact_secrets(&e, &secret_refs));
+    drop(lease);
     result
 }
 #[cfg(any(windows, test))]
