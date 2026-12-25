@@ -85,7 +85,7 @@ Compact egui GUI / global hotkey / optional microphone
 | Native action | User then reported “Không thực hiện được” (task failed). The v0.2.1 trace subsequently confirmed capture/request and first action; typing failed with secure_field. Do not claim real desktop action success. |
 | v0.2.1 | Idle capture exclusion now disabled, copy-error button, stage logs for first frame/request/last actual brain error. Built Windows x64; needs user confirmation on real Windows. |
 | v0.2.2 | Root cause: unbound desktop Drive always treated typing as secure. New native UIA focus proof requires a verified non-password Edit/Document control owned by the foreground process, repeats proof before and during injection, and fails closed for unknown focus. Explicit scoped consent may be remembered. Real Windows retest then failed before typing: the brain asked because focused element was unknown. |
-| v0.2.3 | Existing protocol v1 focus report sent before each frame in consented desktop Drive (verified actual UIA role/name only, no value, with last command identity); stale/password/unknown cleared. UI remembers and attempts to restore actual previous foreground app after consent without force. Tests and cross-build; native retest pending. |
+| v0.2.3 | Existing protocol v1 focus report sent before each frame in consented desktop Drive (verified actual UIA role/name only, no value, with last command identity); stale/password/unknown cleared. UI remembers and attempts to restore actual previous foreground app after consent without force. Tests and cross-build. User reported actual Windows Notepad launch and text entry succeeded in v0.2.3 (26 Dec 2026 ICT); other native scenarios remain unverified. |
 | Test evidence | 10 app unit tests with AIO (including full embedded runtime extraction/reuse) and 84 upstream-core tests passed on Linux. Windows cross target type-check/link succeeded. |
 | GUI preview | Software rasterization from real egui layout, not a Windows screen recording. |
 | Unverified | Actual Windows foreground execution, Windows capture edge cases, microphone, shortcut, credential storage behavior, latency and model task accuracy not tested end-to-end on a native test host. |
@@ -116,9 +116,24 @@ choice without weakening secure-field protection. The
 GUI controls capture exclusion only for active sessions.
 
 ## Current next task
-Retest v0.2.3 on native Windows with a harmless Notepad open-and-type task,
-then repeat it after choosing remember; if Drive fails, run Guide and Notepad private-app tiers per issue #3; verify typing succeeds and no
+The maintainer confirmed v0.2.3 opened Notepad and typed successfully on native Windows. Next,
+repeat after choosing remember and run Guide/Notepad private-app tiers per issue #3; verify no
 new consent prompt appears for unchanged scope. Confirm password/unknown
 focus still fails closed and Stop works. Redact credentials and private
 text before posting diagnostics. Only then extend native annotation/cursor
 and measure real Windows latency. Stay on 0.2.x until maintainer approval.
+
+## Native test harness (issue #3)
+
+The `Native Windows smoke` workflow runs on a fresh GitHub-hosted Windows
+runner with `FREEFALL_WINDOWS_E2E=1`. It exercises actual capture, real
+foreground UIA focus reports, Unicode typing into a disposable Win32 editor,
+rejection of an owned synthetic password field, Background-mode fixture
+typing, and keyboard-hook Esc twice. It uses no model credentials or provider
+calls and uploads no captured images. A missing interactive environment is
+a failure, not a skipped pass. The new fixture test checks actual text observed
+by the fixture and verifies only a boolean for the unchanged password.
+This is not a proof of modern Notepad, JayFlow overlay UX, DPAPI, or model
+planning; their integration tests are still required.
+
+**Native milestone, 26 Dec 2026 ICT:** Maintainer reported opening Notepad and entering text successfully using v0.2.3, with no issue noticed. This is a user-reported end-to-end success for a single task, not an automated CI result or proof of every acceptance criterion. Preserve issue #3 until scoped mode, Guide, Stop, consent reuse and broader multi-step scenarios are verified.
