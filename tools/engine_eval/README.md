@@ -56,3 +56,11 @@ review. Both cases remain BLOCKED_OR_FAIL. Native focus testing is separate:
 It requires an actual foreground transition (GetForegroundWindow) and engine
 observation evidence at both steps; no typing, arbitrary input, review override,
 external websites, provider, or user PC. A lost foreground causes a stop.
+
+Run 51864851061 (`6214c0f`) verified both actual native foreground
+transitions for each engine. Native input gate `input_windows.py` tests DeskDive only (ZeroDrag fast-path MCP does not expose standalone arbitrary text input in the pinned source). It uses a
+unique empty WinForms textbox: Unicode typing, second append, Enter captured
+by the fixture. Each step requires fresh target observation, actual foreground
+and focused fixture control, accepted action, independent exact field readback
+and retained focus. A review, refusal, wrong content or lost scope stops;
+no approvals overridden, real model/task acceptance remains NOT_RUN.
