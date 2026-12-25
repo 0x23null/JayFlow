@@ -728,14 +728,21 @@ impl<T: Transport> Client<T> {
     /// last element line focused one, it has keyboard focus, or the last
     /// click landed in one. Reads roles, frames and focus only (no value).
     /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
-    /// to read it for counts as a password field. Without a target nothing
-    /// is read (no other app's tree): Background needs a target, and this
-    /// client refuses Drive, so it counts as one too.
+    /// to read it for counts as a password field. In explicitly consented
+    /// desktop Drive, a native backend can verify only the real focused text
+    /// control locally; unknown or secure focus is still blocked.
     fn types_into_secure(&mut self) -> bool {
         if self.secure_focus {
             return true;
         }
         let Some(target) = self.binding() else {
+            if self.cfg.mode == Mode::Drive && self.cfg.drive_consent {
+                let focus = self.b.ax.desktop_focus_safety();
+                if focus == crate::backend::FocusSafety::PlainText {
+                    return false;
+                }
+                self.log.push(format!("desktop focus unverified/secure: {focus:?}"));
+            }
             return true;
         };
         let (clicked, m) = match self.clicked {

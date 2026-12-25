@@ -2,7 +2,8 @@
 
 The aim is a useful, low-latency model-agnostic Windows assistant, not just
 a demo UI. Coordinate with the maintainer and open issues/PRs before taking
-an area. Mark completed work only after validating it.
+an area. Mark completed work only after validating it. Stay on patch
+releases 0.2.x until the maintainer approves a minor/major bump.
 
 ## P0 — make the basic Windows flow reliable
 - [x] Single-file embedded runtime with integrity check and no external install.
@@ -10,9 +11,11 @@ an area. Mark completed work only after validating it.
 - [x] Optional microphone-to-text implementation, no background listening.
 - [x] Owned warm brain, per-session recipient consent, GUI Drive opt-in,
   stage/error diagnostics and screenshot restoration when idle.
-- [ ] **Reproduce actual user-reported task failure** on Windows after
-  successful brain/Google consent. Use 0.2.1 "Sao chép lỗi" and determine
-  exact cause; add test. Do not guess from startup notes.
+- [x] Identify reported typing denial from the real 0.2.1 diagnostic;
+  unbound Drive marked every text command secure by default. Implement
+  verified text focus and fail-closed regression checks in 0.2.2.
+- [x] Add explicit once/remember scoped consent and a settings reset.
+- [ ] Retest both changes on real Windows; no success claim until verified.
 - [ ] Validate harmless tasks end-to-end on Windows 11: open Notepad, type
   test text into a blank document, stop mid-task, switch target, verify no
   off-target input and credentials/own overlay protected. Test guide (no input).
@@ -24,6 +27,8 @@ an area. Mark completed work only after validating it.
   parity without evidence.
 
 ## P1 — interface and control quality
+- [x] Floating response bubble under pill with live progress, actual model
+  text, Stop and dismiss/open controls; native placement still needs testing.
 - [ ] Native click-through annotation layer (cursor target marker, circle,
   arrow, short text) from actual structured protocol events. Exclude
   overlay from recording and never draw over protected credential fields.

@@ -7,7 +7,7 @@ mod runtime;
 mod voice;
 mod windows_ui;
 use eframe::egui::{self, Color32 as C, RichText as Rich};
-use engine::{Event, Job, Provider, Settings};
+use engine::{ConsentChoice, Event, Job, Provider, Settings};
 use freefall_client_core::protocol::Mode;
 use std::{
     sync::mpsc::{self, Receiver, Sender},
@@ -35,10 +35,12 @@ struct App {
     prompt: String,
     status: String,
     answer: String,
+    live_message: String,
+    bubble_dismissed: bool,
     log: Vec<String>,
     error: bool,
     job: Option<Job>,
-    consent: Option<(String, Sender<bool>)>,
+    consent: Option<(String, Sender<ConsentChoice>)>,
     since: Option<Instant>,
     duration: Option<Duration>,
     closing: bool,
@@ -87,6 +89,8 @@ impl App {
             prompt: String::new(),
             status: "Sẵn sàng".into(),
             answer: String::new(),
+            live_message: String::new(),
+            bubble_dismissed: false,
             log: vec![],
             error: false,
             job: None,
@@ -128,6 +132,8 @@ impl App {
         }
         self.error = false;
         self.answer.clear();
+        self.live_message.clear();
+        self.bubble_dismissed = false;
         self.log.clear();
         self.duration = None;
         self.details = false;
@@ -141,10 +147,17 @@ impl App {
                 self.job = Some(job);
                 self.since = Some(Instant::now());
                 self.status = "Đang chuẩn bị…".into();
+                if !self.smoke {
+                    self.collapsed = true;
+                }
             }
             Err(e) => {
-                self.status = e;
+                self.status = "Không thể bắt đầu".into();
+                self.answer = e;
                 self.error = true;
+                if !self.smoke {
+                    self.collapsed = true;
+                }
             }
         }
     }
@@ -157,7 +170,7 @@ impl App {
             v.cancel();
         }
         if let Some((_, tx)) = self.consent.take() {
-            let _ = tx.send(false);
+            let _ = tx.send(ConsentChoice::Deny);
         }
     }
     fn begin_voice(&mut self) {
@@ -243,7 +256,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|j| j.cancel.load(std::sync::atomic::Ordering::SeqCst))
                     {
-                        if self.settings.mode == Mode::Drive && s == "Working in selected app" {
+                        if !self.smoke && s == "Working in selected app" {
                             self.collapsed = true;
                         }
                         self.status = translate_status(&s)
@@ -256,9 +269,7 @@ impl App {
                         }
                         self.answer.push_str(reply);
                     } else if let Some(reply) = s.strip_prefix("say: ") {
-                        if self.answer.is_empty() {
-                            self.answer.push_str(reply);
-                        }
+                        self.live_message = reply.to_owned();
                     }
                     if s.starts_with("action: acknowledged") {
                         self.status = "Đang thao tác…".into()
@@ -275,14 +286,17 @@ impl App {
                         .as_ref()
                         .is_some_and(|j| j.cancel.load(std::sync::atomic::Ordering::SeqCst))
                     {
-                        let _ = answer.send(false);
+                        let _ = answer.send(ConsentChoice::Deny);
                     } else {
                         self.status = "Cần bạn xác nhận".into();
                         self.consent = Some((question, answer));
                     }
                 }
                 Event::Finished(r) => {
-                    self.collapsed = false;
+                    if !self.smoke {
+                        self.collapsed = true;
+                    }
+                    self.bubble_dismissed = false;
                     self.duration = self.since.take().map(|t| t.elapsed());
                     self.consent = None;
                     self.job = None;
@@ -295,7 +309,9 @@ impl App {
                             };
                             self.error = false;
                             if self.answer.is_empty() {
-                                self.answer = if self.settings.demo {
+                                self.answer = if !self.live_message.is_empty() {
+                                    self.live_message.clone()
+                                } else if self.settings.demo {
                                     "Đây là bản mô phỏng. Không gọi AI, không dùng màn hình hay điều khiển máy.".into()
                                 } else {
                                     "Kiểm tra kết quả trên màn hình. Mở Chi tiết để xem kết quả các thao tác.".into()
@@ -413,6 +429,29 @@ impl App {
                     );
                 }
             });
+            let message = if self.answer.is_empty() {
+                &self.live_message
+            } else {
+                &self.answer
+            };
+            if !message.is_empty() {
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(Rich::new("JayFlow").size(10.).strong().color(MINT));
+                        egui::ScrollArea::vertical()
+                            .max_height(100.)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(Rich::new(message).size(13.).color(TEXT))
+                                        .wrap(),
+                                );
+                            });
+                    });
+            }
         } else if !self.answer.is_empty() || self.error {
             ui.add_space(3.);
             egui::Frame::new()
@@ -444,11 +483,12 @@ impl App {
                                 self.details = !self.details;
                             }
                             if ui.small_button("Sao chép lỗi").on_hover_text("Sao chép thông báo và chi tiết phiên; kiểm tra dữ liệu nhạy cảm trước khi gửi").clicked() {
-                                ctx.copy_text(format!("JayFlow 0.2.1\n{}\n{}\n\n{}",self.status,self.answer,self.log.join("\n")));
+                                ctx.copy_text(format!("JayFlow 0.2.2\n{}\n{}\n\n{}",self.status,self.answer,self.log.join("\n")));
                                 self.status="Đã sao chép chẩn đoán".into();
                             }
                             if ui.small_button("Xoá").clicked() {
                                 self.answer.clear();
+                                self.live_message.clear();
                                 self.log.clear();
                                 self.error = false;
                                 self.status = "Sẵn sàng".into();
@@ -606,6 +646,12 @@ impl App {
                     }
                 });
                 ui.separator();
+                if ui.button("Xoá quyền chia sẻ màn hình đã ghi nhớ").clicked() {
+                    self.save_status = match prefs::clear_permissions() {
+                        Ok(n) => format!("Đã xoá {n} quyền đã ghi nhớ."),
+                        Err(e) => e,
+                    };
+                }
                 section(ui, "GIỌNG NÓI & RUNTIME");
                 ui.label(
                     Rich::new(
@@ -660,6 +706,71 @@ impl App {
             }
         });
     }
+    fn bubble_visible(&self) -> bool {
+        self.busy() || (!self.bubble_dismissed && (!self.answer.is_empty() || self.error))
+    }
+    fn bubble_message(&self) -> &str {
+        if !self.answer.is_empty() {
+            &self.answer
+        } else if !self.live_message.is_empty() {
+            &self.live_message
+        } else if self.voice.is_some() {
+            "Bạn đang nói. Bấm Xong để chuyển thành văn bản."
+        } else {
+            "Đang xử lý yêu cầu của bạn…"
+        }
+    }
+    fn response_bubble(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(5.);
+        egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(egui::Stroke::new(1_f32, BORDER))
+            .corner_radius(14)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if self.busy() {
+                        ui.spinner();
+                    }
+                    ui.label(
+                        Rich::new(&self.status)
+                            .strong()
+                            .size(11.)
+                            .color(if self.error { RED } else { MINT }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.busy()
+                            && ui.small_button("×").on_hover_text("Ẩn phản hồi").clicked()
+                        {
+                            self.bubble_dismissed = true;
+                        }
+                        if ui
+                            .small_button("Mở")
+                            .on_hover_text("Mở chat và chẩn đoán")
+                            .clicked()
+                        {
+                            self.collapsed = false;
+                            self.focus_prompt = !self.busy();
+                        }
+                    });
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("floating_response")
+                    .max_height(86.)
+                    .stick_to_bottom(self.busy())
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                Rich::new(self.bubble_message()).size(13.).color(TEXT),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    });
+            });
+    }
     fn render(&mut self, ctx: &egui::Context) {
         self.drain();
         if self.hotkey.as_ref().is_some_and(|h| h.triggered()) {
@@ -692,21 +803,22 @@ impl App {
         if self.consent.is_some() || self.mic_question || self.page == Page::Settings {
             self.collapsed = false;
         }
+        let bubble = self.collapsed && self.bubble_visible();
         let width = if self.collapsed {
-            if busy { 322. } else { 198. }
+            if bubble { 390. } else { 198. }
         } else {
             610.
         };
         let height = if self.collapsed {
-            58.
+            if bubble { 190. } else { 58. }
         } else if self.page == Page::Settings {
             595.
         } else if self.consent.is_some() || self.mic_question {
             345.
         } else if self.details {
             430.
-        } else if !self.answer.is_empty() || self.error {
-            300.
+        } else if !self.answer.is_empty() || !self.live_message.is_empty() || self.error {
+            310.
         } else if busy {
             188.
         } else {
@@ -729,82 +841,91 @@ impl App {
         }
         if self.collapsed {
             egui::CentralPanel::default()
-                .frame(
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(BG)
                         .stroke(egui::Stroke::new(1.0_f32, BORDER))
                         .corner_radius(23)
-                        .inner_margin(egui::Margin::symmetric(9, 8)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(34., 34.),
-                            egui::Sense::click_and_drag(),
-                        );
-                        for (r, c) in [
-                            (16., C::from_rgb(39, 84, 80)),
-                            (12., C::from_rgb(88, 194, 177)),
-                            (7., MINT),
-                        ] {
-                            ui.painter().circle_filled(rect.center(), r, c);
-                        }
-                        if response.drag_started() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag)
-                        }
-                        if response.clicked() {
-                            self.collapsed = false;
-                            self.focus_prompt = true;
-                        }
-                        ui.vertical(|ui| {
-                            ui.label(
-                                Rich::new(if busy {
-                                    "JayFlow đang làm"
-                                } else {
-                                    "JayFlow"
-                                })
-                                .strong()
-                                .size(13.),
-                            );
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        Rich::new(if busy {
-                                            "Nhấn để xem"
-                                        } else {
-                                            "Nhấn để nhập lệnh"
-                                        })
-                                        .size(10.)
-                                        .color(MUTED),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                )
-                                .clicked()
-                            {
-                                self.collapsed = false;
-                                self.focus_prompt = true;
-                            }
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if busy {
-                                if ui
-                                    .add(
-                                        egui::Button::new(Rich::new("Dừng").color(BG).strong())
-                                            .fill(RED)
-                                            .corner_radius(10),
-                                    )
-                                    .clicked()
-                                {
-                                    self.stop();
+                        .inner_margin(egui::Margin::symmetric(9, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(34., 34.),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                for (r, c) in [
+                                    (16., C::from_rgb(39, 84, 80)),
+                                    (12., C::from_rgb(88, 194, 177)),
+                                    (7., MINT),
+                                ] {
+                                    ui.painter().circle_filled(rect.center(), r, c);
                                 }
-                            } else {
-                                if ui.small_button("+").clicked() {
+                                if response.drag_started() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag)
+                                }
+                                if response.clicked() {
                                     self.collapsed = false;
                                     self.focus_prompt = true;
                                 }
-                            }
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        Rich::new(if busy {
+                                            "JayFlow đang làm"
+                                        } else {
+                                            "JayFlow"
+                                        })
+                                        .strong()
+                                        .size(13.),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                Rich::new(if busy {
+                                                    "Nhấn để xem"
+                                                } else {
+                                                    "Nhấn để nhập lệnh"
+                                                })
+                                                .size(10.)
+                                                .color(MUTED),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.collapsed = false;
+                                        self.focus_prompt = true;
+                                    }
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if busy {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        Rich::new("Dừng").color(BG).strong(),
+                                                    )
+                                                    .fill(RED)
+                                                    .corner_radius(10),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.stop();
+                                            }
+                                        } else {
+                                            if ui.small_button("+").clicked() {
+                                                self.collapsed = false;
+                                                self.focus_prompt = true;
+                                            }
+                                        }
+                                    },
+                                );
+                            });
                         });
-                    });
+                    if bubble {
+                        self.response_bubble(ui);
+                    }
                 });
             return;
         }
@@ -886,13 +1007,13 @@ impl App {
                 ui.set_max_width(550.);
                 ui.label(Rich::new(if self.settings.mode==Mode::Drive{"JayFlow sẽ thấy màn hình chính, di chuyển chuột và nhập phím cho tác vụ này."}else{"JayFlow chỉ đọc và giải thích, không bấm/gõ."}).strong());
                 ui.label(question);ui.label(Rich::new("Có thể dừng ngay bằng Dừng hoặc Esc hai lần. Tác vụ rủi ro cao bị từ chối.").color(AMBER).size(12.));
-                ui.horizontal(|ui|{if ui.button("Không").clicked(){answer=Some(false)}if ui.add(egui::Button::new(Rich::new("Cho phép phiên này").strong().color(BG)).fill(MINT).corner_radius(9)).clicked(){answer=Some(true)}});
+                ui.horizontal(|ui|{if ui.button("Không").clicked(){answer=Some(ConsentChoice::Deny)}if ui.button("Chỉ lần này").clicked(){answer=Some(ConsentChoice::Once);}if ui.add(egui::Button::new(Rich::new("Cho phép & ghi nhớ").strong().color(BG)).fill(MINT).corner_radius(9)).clicked(){answer=Some(ConsentChoice::Remember)}});
             });
             if let Some(value) = answer {
                 if let Some((_, tx)) = self.consent.take() {
                     let _ = tx.send(value);
                 }
-                if !value {
+                if value == ConsentChoice::Deny {
                     self.stop()
                 }
             }
@@ -918,7 +1039,11 @@ fn translate_status(s: &str) -> String {
     match s {
         "Starting local brain" => "Đang kết nối AI…".into(),
         "Waiting for capture permission" => "Đang chờ cấp quyền…".into(),
-        "Working in selected app" => "Đang thao tác…".into(),
+        "Working in selected app" | "Working" => "Đang thao tác…".into(),
+        "Listening" => "Đang nhận yêu cầu…".into(),
+        "Thinking" => "Đang suy nghĩ…".into(),
+        "Waiting for you" => "Đang chờ bạn…".into(),
+        "Speaking" => "Đang trả lời…".into(),
         _ => s.into(),
     }
 }
@@ -1005,4 +1130,26 @@ fn main() -> eframe::Result<()> {
         native,
         Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, smoke)))),
     )
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    #[test]
+    fn floating_response_preserves_live_and_finished_text() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, true);
+        assert!(app.bubble_visible());
+        app.live_message = "Đang mở Notepad".into();
+        assert_eq!(app.bubble_message(), "Đang mở Notepad");
+        app.stop();
+        app.job = None;
+        app.answer = "Đã hoàn thành".into();
+        assert_eq!(app.bubble_message(), "Đã hoàn thành");
+        assert!(app.bubble_visible());
+        app.bubble_dismissed = true;
+        assert!(!app.bubble_visible());
+        assert_eq!(app.answer, "Đã hoàn thành");
+        assert_eq!(translate_status("Thinking"), "Đang suy nghĩ…");
+    }
 }

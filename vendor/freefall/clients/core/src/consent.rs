@@ -111,6 +111,7 @@ impl Gate {
         } else {
             recipients.join(", ")
         };
+        let mut remember_choice = true;
         if self.yes {
             output(format!("consent: accepted with --yes for {whom}"));
         } else {
@@ -131,8 +132,15 @@ impl Gate {
             let answer = (self.ask)(&question, idle);
             let yes = answer.as_deref().is_some_and(|a| {
                 let a = a.trim().to_ascii_lowercase();
-                a.is_empty() || a == "y" || a == "yes"
+                a.is_empty() || a == "y" || a == "yes" || a == "yes-once"
             });
+            // The GUI may allow just this session without persisting permission.
+            if answer
+                .as_deref()
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("yes-once"))
+            {
+                remember_choice = false;
+            }
             if !yes {
                 return Err(match answer {
                     None => "no screen sent: Freefall needs your yes before the first frame, and no one could \
@@ -146,7 +154,9 @@ impl Gate {
         }
         let mut accepted = before.unwrap_or_default();
         accepted.extend(recipients.iter().cloned());
-        self.remember(accepted)?;
+        if remember_choice {
+            self.remember(accepted)?;
+        }
         output_sharing(&self.sharing, output);
         Ok(())
     }
@@ -250,6 +260,20 @@ mod tests {
             answers.pop().flatten()
         });
         (Gate::new(Some(path.to_path_buf()), yes, ask), asked)
+    }
+
+    #[test]
+    fn gui_once_never_persists_but_remember_applies_to_same_recipient() {
+        let d = dir("gui-once");
+        let path = d.join(FILE);
+        let (mut g, asked) = gate(&path, false, &[Some("yes-once"), Some("yes")]);
+        g.check(&names(&["Google"]), &mut |_| {}, &mut || {}).unwrap();
+        assert!(!path.exists(), "one session must not persist");
+        g.check(&names(&["Google"]), &mut |_| {}, &mut || {}).unwrap();
+        assert!(path.exists());
+        g.check(&names(&["Google"]), &mut |_| {}, &mut || {}).unwrap();
+        assert_eq!(asked.borrow().len(), 2);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

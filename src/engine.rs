@@ -240,6 +240,18 @@ pub fn quick_action(prompt: &str) -> Option<QuickAction> {
         _ => None,
     }
 }
+/// Recognize only the safe common "open Notepad and type text" prefix;
+/// the model still plans and performs the remaining screen interactions.
+fn notepad_compound(prompt: &str) -> bool {
+    let request = prompt.trim().to_lowercase();
+    [
+        "mở notepad và nhập ",
+        "mở notepad và gõ ",
+        "open notepad and type ",
+    ]
+    .iter()
+    .any(|p| request.starts_with(p) && request.len() > p.len())
+}
 #[cfg(windows)]
 fn run_quick(action: QuickAction, tx: &Sender<Event>) -> Result<(), String> {
     let root = std::env::var_os("SystemRoot")
@@ -263,6 +275,12 @@ fn run_quick(action: QuickAction, tx: &Sender<Event>) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentChoice {
+    Deny,
+    Once,
+    Remember,
+}
 #[derive(Debug)]
 pub enum Event {
     Status(String),
@@ -270,7 +288,7 @@ pub enum Event {
     #[cfg_attr(not(windows), allow(dead_code))]
     Consent {
         question: String,
-        answer: Sender<bool>,
+        answer: Sender<ConsentChoice>,
     },
     Finished(Result<(), String>),
 }
@@ -387,6 +405,16 @@ fn real(
             return run_quick(action, tx);
         }
     }
+    let enhanced;
+    let prompt = if s.mode == Mode::Drive && notepad_compound(prompt) {
+        run_quick(QuickAction::Notepad, tx)?;
+        enhanced = format!(
+            "The user explicitly requested opening Notepad; it has already been launched locally. Inspect the screen, focus a verified blank Notepad editor (do not overwrite existing content), and perform the requested remaining input. Original request: {prompt}"
+        );
+        enhanced.as_str()
+    } else {
+        prompt
+    };
     let _ = tx.send(Event::Status("Chuẩn bị runtime AI…".into()));
     let python = if crate::runtime::embedded() {
         crate::runtime::ensure()?
@@ -542,10 +570,10 @@ fn real(
     });
     let ctx = tx.clone();
     let co = cancel.clone();
-    // The upstream gate asks the GUI about the ACTUAL disclosed recipients,
-    // every session (path None), before any frame. Never use --yes.
+    // A prior explicit "remember" is valid only for this model/scope and
+    // the actual recipients verified by the authenticated brain.
     let consent = Gate::new(
-        None,
+        Some(crate::prefs::permission_path(&s)?),
         false,
         Box::new(move |q, idle| {
             let (answer, reply) = mpsc::channel();
@@ -563,12 +591,15 @@ fn real(
                     return Some("n".into());
                 }
                 match reply.recv_timeout(Duration::from_millis(50)) {
-                    Ok(yes) => {
+                    Ok(choice) => {
+                        if co.load(Ordering::SeqCst) {
+                            return Some("n".into());
+                        }
                         return Some(
-                            if yes && !co.load(Ordering::SeqCst) {
-                                "y"
-                            } else {
-                                "n"
+                            match choice {
+                                ConsentChoice::Deny => "n",
+                                ConsentChoice::Once => "yes-once",
+                                ConsentChoice::Remember => "yes",
                             }
                             .into(),
                         );
@@ -655,6 +686,13 @@ mod tests {
         std::fs::write(&runtime, b"fixture").unwrap();
         assert_eq!(portable_python(&exe), Some(runtime));
         std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn compound_notepad_only_optimizes_known_launch_prefix() {
+        assert!(notepad_compound("Mở notepad và nhập \"xin chào\""));
+        assert!(notepad_compound("Open Notepad and type hello"));
+        assert!(!notepad_compound("Open PowerShell and type command"));
+        assert!(!notepad_compound("delete Notepad"));
     }
     #[test]
     fn quick_actions_are_exact_not_shell() {

@@ -163,3 +163,88 @@ fn decrypt(bytes: &[u8]) -> Result<String, String> {
         result
     }
 }
+
+/// Permission files are scoped to model, decision model, endpoint and session
+/// mode. Actual recipients are still verified by Freefall's consent gate.
+fn permission_fingerprint(settings: &Settings) -> String {
+    let scope = if settings.mode == freefall_client_core::protocol::Mode::Background {
+        settings.target.as_str()
+    } else {
+        "primary-desktop"
+    };
+    let key = if settings.key.is_empty() {
+        settings
+            .provider
+            .key_env()
+            .and_then(|k| std::env::var(k).ok())
+            .unwrap_or_default()
+    } else {
+        settings.key.clone()
+    };
+    let signature = format!(
+        "{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        settings.provider.vendor(),
+        settings.model,
+        settings.fast_model,
+        settings.base_url,
+        settings.mode.as_str(),
+        scope,
+        key
+    );
+    freefall_client_core::owner::sha256_hex(signature.as_bytes())
+}
+pub fn permission_path(settings: &Settings) -> Result<PathBuf, String> {
+    let d = runtime::app_dir()?.join("permissions");
+    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    Ok(d.join(format!(
+        "permission-{}.json",
+        permission_fingerprint(settings)
+    )))
+}
+#[cfg(test)]
+mod permissions_tests {
+    use super::*;
+    use freefall_client_core::protocol::Mode;
+    #[test]
+    fn model_scope_or_key_changes_require_new_permission() {
+        let mut a = Settings::default();
+        a.key = "fixture-secret".into();
+        let id = permission_fingerprint(&a);
+        assert!(!id.contains("fixture-secret"));
+        let mut b = a.clone();
+        b.model = "other-model".into();
+        assert_ne!(id, permission_fingerprint(&b));
+        b = a.clone();
+        b.mode = Mode::Guide;
+        assert_ne!(id, permission_fingerprint(&b));
+        b = a.clone();
+        b.key = "different".into();
+        assert_ne!(id, permission_fingerprint(&b));
+        b = a.clone();
+        b.mode = Mode::Background;
+        b.target = "notepad".into();
+        let bound = permission_fingerprint(&b);
+        b.target = "calculator".into();
+        assert_ne!(bound, permission_fingerprint(&b));
+    }
+}
+pub fn clear_permissions() -> Result<usize, String> {
+    let d = runtime::app_dir()?.join("permissions");
+    if !d.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for entry in std::fs::read_dir(d).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("permission-")
+            && name.ends_with(".json")
+            && entry.file_type().map_err(|e| e.to_string())?.is_file()
+        {
+            std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}

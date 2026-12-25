@@ -1576,3 +1576,31 @@ fn pointer_lines_on_an_expired_frame_fail_closed() {
     );
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }
+
+#[test]
+fn desktop_drive_only_types_after_native_plain_focus_verification() {
+    use freefall_client_core::backend::FocusSafety;
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let command_line = |id: &str, line: &str| json!([{"cmd_id":id,"line":line,"mode":"drive","frame_seq":1}]);
+    for (id, focus) in [("unknown", FocusSafety::Unknown), ("password", FocusSafety::Password)] {
+        *h.desktop_focus.borrow_mut() = focus;
+        let before = h.posted.borrow().len();
+        let r = command(&mut brain, &mut c, command_line(id, r#"type "hello""#));
+        assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
+        assert_eq!(h.posted.borrow().len(), before, "no secret or unknown input");
+    }
+    *h.desktop_focus.borrow_mut() = FocusSafety::PlainText;
+    let r = command(&mut brain, &mut c, command_line("plain", r#"type "xin chào""#));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(!h.posted.borrow().is_empty());
+    // No unbound accessibility tree or field values are read.
+    assert!(h.ax_reads.borrow().is_empty());
+    *h.desktop_focus.borrow_mut() = FocusSafety::Unknown;
+    let before = h.posted.borrow().len();
+    let r = command(&mut brain, &mut c, command_line("changed", r#"type "more""#));
+    assert_eq!(r[0]["error"], json!("secure_field"));
+    assert_eq!(h.posted.borrow().len(), before);
+}
