@@ -406,10 +406,17 @@ fn real(
         }
     }
     let enhanced;
-    let prompt = if s.mode == Mode::Drive && notepad_compound(prompt) {
-        run_quick(QuickAction::Notepad, tx)?;
+    let prompt = if s.mode == Mode::Drive {
+        let prefix = if notepad_compound(prompt) {
+            run_quick(QuickAction::Notepad, tx)?;
+            "Notepad has already been launched locally. Inspect the actual screen and use a blank editor; do not overwrite existing text. "
+        } else {
+            ""
+        };
+        // Focus changes invalidate the brain's previous state until a fresh
+        // report arrives. Do not combine a focus-changing action with typing.
         enhanced = format!(
-            "The user explicitly requested opening Notepad; it has already been launched locally. Inspect the screen, focus a verified blank Notepad editor (do not overwrite existing content), and perform the requested remaining input. Original request: {prompt}"
+            "{prefix}Windows interaction guidance: if the intended text control is already focused, do not click again. If you must change focus, emit only the focus-changing action and wait 1500 as the final line, then end the turn for a fresh screenshot and verified focus report. Never assume unknown focus. Original request: {prompt}"
         );
         enhanced.as_str()
     } else {

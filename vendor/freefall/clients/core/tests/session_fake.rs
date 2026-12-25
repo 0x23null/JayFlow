@@ -1582,6 +1582,7 @@ fn desktop_drive_only_types_after_native_plain_focus_verification() {
     use freefall_client_core::backend::FocusSafety;
     let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
     assert!(c.capture_once().unwrap());
+    assert!(brain.expect("client.state").get("ax_focus").is_none());
     brain.expect("media");
     brain.expect("media.frame.meta");
     let command_line = |id: &str, line: &str| json!([{"cmd_id":id,"line":line,"mode":"drive","frame_seq":1}]);
@@ -1603,4 +1604,38 @@ fn desktop_drive_only_types_after_native_plain_focus_verification() {
     let r = command(&mut brain, &mut c, command_line("changed", r#"type "more""#));
     assert_eq!(r[0]["error"], json!("secure_field"));
     assert_eq!(h.posted.borrow().len(), before);
+}
+
+#[test]
+fn desktop_drive_reports_verified_focus_and_clears_stale_or_password_focus() {
+    use freefall_client_core::backend::FocusSafety;
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    *h.desktop_focus.borrow_mut() = FocusSafety::PlainText;
+    assert!(c.capture_once().unwrap());
+    let state = brain.expect("client.state");
+    assert_eq!(state["ax_focus"]["role"], json!("field"));
+    assert_eq!(state["ax_focus"]["title"], json!("Fixture editor"));
+    assert!(state["ax_focus"].get("value").is_none());
+    assert!(state["ax_focus"].get("after_cmd").is_none());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id":"c_000000000001","line":"move 10 20","mode":"drive","frame_seq":1}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true));
+    assert!(c.capture_once().unwrap());
+    assert_eq!(
+        brain.expect("client.state")["ax_focus"]["after_cmd"],
+        json!("c_000000000001")
+    );
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    *h.desktop_focus.borrow_mut() = FocusSafety::Password;
+    assert!(c.capture_once().unwrap());
+    assert!(brain.expect("client.state").get("ax_focus").is_none());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert!(h.ax_reads.borrow().is_empty());
 }

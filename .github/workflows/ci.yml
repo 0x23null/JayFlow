@@ -32,4 +32,4 @@ jobs:
       - name: Native target type-check
         run: cargo +stable check --locked
       - name: Upstream core safety and protocol tests
-        run: cargo +stable test --locked --manifest-path vendor/freefall/clients/Cargo.toml -p freefall-client-core --lib
+        run: cargo +stable test --locked --manifest-path vendor/freefall/clients/Cargo.toml -p freefall-client-core --lib --test session_fake --test spec

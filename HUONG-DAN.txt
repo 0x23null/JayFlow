@@ -1,4 +1,4 @@
-JAYFLOW AIO 0.2.2 — WINDOWS x64 (BETA)
+JAYFLOW AIO 0.2.3 — WINDOWS x64 (BETA)
 ====================================
 Chỉ cần một EXE. Không cần giải nén ZIP, không cần cài Freefall hay Python.
 Lần mở đầu app tự chuẩn bị runtime trong thư mục riêng của người dùng.
@@ -26,3 +26,5 @@ Cập nhật 0.2.1: khi tác vụ kết thúc, cửa sổ chụp màn hình đư
 
 Cập nhật 0.2.2: sửa kiểm tra focus khi AI gõ vào ô nhập văn bản Windows; vẫn chặn trường mật khẩu hoặc focus không xác minh được. Chọn Cho phép & ghi nhớ để không phải xác nhận liên tục với cùng phạm vi. Thử lại "Mở Notepad và nhập xin chào".
 Bong bóng phản hồi bên dưới pill hiện trạng thái và lời AI khi làm việc. Bấm Mở để xem chi tiết, Dừng để huỷ, hoặc × để ẩn kết quả.
+
+0.2.3: gửi focus thật cho brain, tự trả focus khi cấp quyền, ghi log trạng thái focus. Nếu vẫn lỗi, thử riêng Hướng dẫn, Ứng dụng riêng (Notepad đã mở), rồi Thao tác. Runtime sửa lỗi được dùng lại; không tự xóa dữ liệu cũ.

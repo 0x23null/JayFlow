@@ -1,10 +1,10 @@
-# JayFlow AIO v0.2.2 — Windows proof of concept
+# JayFlow AIO v0.2.3 — Windows proof of concept
 
 **New contributor or AI agent?** Start with [AGENTS.md](AGENTS.md), [project context](docs/PROJECT_CONTEXT.md), [roadmap](docs/ROADMAP.md) and [contributing](CONTRIBUTING.md).
 
 A model-agnostic Windows desktop agent inspired by the interaction model of
 Skydive and built on Freefall's Windows Rust client and Python brain.
-**Not production-ready Skydive parity.** This is a functional test build; 0.2.2 addresses the reported Windows text-focus denial and repeated consent prompts, and displays model replies in a floating response bubble.
+**Not production-ready Skydive parity.** This is a functional test build; 0.2.3 adds the missing foreground-focus protocol report and attempts to restore the previously focused app after consent. 0.2.2 added scoped consent and floating replies; native typing still needs retest.
 
 ## Use
 - Run the Windows AIO EXE alone. The verified Python brain is compressed in
@@ -24,7 +24,7 @@ Skydive and built on Freefall's Windows Rust client and Python brain.
 - After submitting text, the small pill displays a separate scrollable
   response bubble with model text and live status. Open it for chat details
   or dismiss the result after completion.
-- Stop / Esc twice cancels; mouse/keyboard takeover uses the upstream
+- Stop / Esc twice (or one Esc while JayFlow itself is focused) cancels; mouse/keyboard takeover uses the upstream
   Freefall monitor. A risky confirmation is denied rather than silently
   approved. Settings are separate and credentials may be saved using
   Windows DPAPI. The app excludes its own overlay from capture where
@@ -78,8 +78,19 @@ non-password text control before typing; password or unknown focus stays
 blocked. Scoped consent can be remembered explicitly. Offline regression
 tests and Windows cross-compilation do not replace a native retest.
 
+The 0.2.2 real Windows retest confirmed capture and an acknowledged action,
+then the brain refused typing before sending the command: “the focused
+element is unknown”. 0.2.3 sends authentic UI Automation focus metadata
+via protocol v1 client.state.ax_focus (role/name, never a field value), clear
+when unknown/password, with the last acknowledged command id. The brain
+retains its original risk/confirmation rules; the client independently
+verifies focus again before and during typing. No native success claim yet.
+
 The cloud computer runs Linux, so native screen capture, mouse,
 keyboard, microphone, hotkey and DPAPI behavior need a real Windows test.
+Unsigned development EXEs may trigger Windows SmartScreen or Smart App
+Control. Verify the SHA-256 from the artifact delivery with
+`Get-FileHash .\JayFlow-AIO-0.2.3.exe -Algorithm SHA256`.
 No measured real Windows latency or guaranteed task correctness yet.
 Native ink annotations, multimodal continuous conversation, concurrent correction
 during a task, multiple monitor selection and UI confirmation of high-risk

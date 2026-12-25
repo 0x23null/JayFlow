@@ -15,7 +15,10 @@ releases 0.2.x until the maintainer approves a minor/major bump.
   unbound Drive marked every text command secure by default. Implement
   verified text focus and fail-closed regression checks in 0.2.2.
 - [x] Add explicit once/remember scoped consent and a settings reset.
-- [ ] Retest both changes on real Windows; no success claim until verified.
+- [x] Actual 0.2.2 test isolated a second layer: brain refused before typing
+  because it never got protocol v1 client.state.ax_focus. 0.2.3 supplies
+  real focus report and restores previous foreground after consent.
+- [ ] Retest on real Windows; no success claim until verified.
 - [ ] Validate harmless tasks end-to-end on Windows 11: open Notepad, type
   test text into a blank document, stop mid-task, switch target, verify no
   off-target input and credentials/own overlay protected. Test guide (no input).
@@ -27,6 +30,8 @@ releases 0.2.x until the maintainer approves a minor/major bump.
   parity without evidence.
 
 ## P1 — interface and control quality
+- [x] Reuse verified runtime-repair directories (partial issue #4); no
+  destructive cleanup of possibly active runtime folders.
 - [x] Floating response bubble under pill with live progress, actual model
   text, Stop and dismiss/open controls; native placement still needs testing.
 - [ ] Native click-through annotation layer (cursor target marker, circle,
@@ -42,6 +47,7 @@ releases 0.2.x until the maintainer approves a minor/major bump.
   warm/cold startup, runtime unpacking, idle CPU/RAM and active performance.
 
 ## P2 — richer conversation
+- [x] Fix the 250 ms minimum recording threshold in 16-bit PCM (partial #9).
 - [ ] Streaming text/audio provider adapter and realtime model path,
   while keeping text-first and optional mic. Retain provider independence.
 - [ ] Optional device selector, local speech-to-text and text-to-speech.

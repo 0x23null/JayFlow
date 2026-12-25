@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::{FocusSafety, Input};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{AxFocus, Mode, Point};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, VARIANT_TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -20,7 +20,7 @@ use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationValuePattern, TreeScope_Subtree, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled,
@@ -469,6 +469,59 @@ pub(super) fn verify_desktop_focus(uia: &IUIAutomation) -> Result<VerifiedDeskto
     }
 }
 impl VerifiedDesktopFocus {
+    /// The protocol's safety-only focus metadata is the actual UIA role and
+    /// accessible name, not the text of the editor or a video-model guess.
+    pub(super) fn report(&self, uia: &IUIAutomation) -> Option<AxFocus> {
+        if !self.still_current(uia) {
+            return None;
+        }
+        unsafe {
+            let ty = self.element.CurrentControlType().ok()?;
+            let role = if ty == UIA_EditControlTypeId {
+                "field"
+            } else if ty == UIA_DocumentControlTypeId {
+                "document"
+            } else {
+                return None;
+            };
+            let title = self.element.CurrentName().ok()?.to_string().chars().take(200).collect();
+            // Capture the real dialog caption if any, never a field value.
+            let walker = uia.RawViewWalker().ok()?;
+            let mut cur = self.element.clone();
+            let mut context = None;
+            for _ in 0..MAX_ANCESTOR_DEPTH {
+                let Ok(parent) = walker.GetParentElement(&cur) else {
+                    break;
+                };
+                if parent.CurrentProcessId().ok().map(|p| p as u32) != Some(self.pid) {
+                    break;
+                }
+                if local_password_state(&parent, false) != FocusSafety::PlainText {
+                    return None;
+                }
+                let is_dialog = parent
+                    .GetCurrentPropertyValue(UIA_IsDialogPropertyId)
+                    .ok()
+                    .and_then(|v| bool::try_from(&v).ok())
+                    .unwrap_or(false);
+                if is_dialog {
+                    context = parent
+                        .CurrentName()
+                        .ok()
+                        .map(|n| n.to_string().chars().take(200).collect());
+                    break;
+                }
+                cur = parent;
+            }
+            self.still_current(uia).then_some(AxFocus {
+                role: role.into(),
+                title,
+                context,
+                after_cmd: None,
+            })
+        }
+    }
+
     /// Check identity and the password property again before keyboard input.
     /// A focus switch during typing, even within the same window, stops the line.
     fn still_current(&self, uia: &IUIAutomation) -> bool {
@@ -896,7 +949,7 @@ impl WinInput {
             });
         let verified = if needs_focus {
             let uia = self.uia().cloned().ok_or("secure_field: focus unavailable")?;
-            let proof = verify_desktop_focus(&uia).map_err(|_| "secure_field: focused field not verified")?;
+            let proof = verify_desktop_focus(&uia).map_err(|reason| format!("secure_field: focus {reason:?}"))?;
             Some((uia, proof))
         } else {
             None
@@ -947,6 +1000,16 @@ impl WinInput {
 impl Input for WinInput {
     fn name(&self) -> &'static str {
         "win32"
+    }
+    fn pointer(&self) -> Option<Point> {
+        let mut p = POINT::default();
+        unsafe {
+            GetCursorPos(&mut p).ok()?;
+        }
+        Some(Point {
+            x: p.x as f64,
+            y: p.y as f64,
+        })
     }
 
     fn post(

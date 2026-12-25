@@ -198,6 +198,7 @@ pub struct Client<T: Transport> {
     /// The last element line acted on a password field (`focus #N`,
     /// `press #N`, a confirmed `type #N`).
     secure_focus: bool,
+    last_desktop_focus: Option<crate::backend::FocusSafety>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -238,6 +239,7 @@ impl<T: Transport> Client<T> {
             monitor: None,
             clicked: None,
             secure_focus: false,
+            last_desktop_focus: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -405,6 +407,34 @@ impl<T: Transport> Client<T> {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
+        }
+        // Send genuine foreground focus before the frame can cause the brain
+        // to plan. The existing brain safety gate rejects missing/stale focus;
+        // it must see an OS-derived report, not a guessed model target.
+        if self.cfg.mode == Mode::Drive && self.cfg.drive_consent && self.binding().is_none() {
+            if let Some(pointer) = self.b.input.pointer() {
+                let report = self.b.ax.desktop_focus_report();
+                let safety = match &report {
+                    Ok(_) => crate::backend::FocusSafety::PlainText,
+                    Err(reason) => *reason,
+                };
+                if self.last_desktop_focus != Some(safety) {
+                    self.log.push(format!("desktop focus report: {safety:?}"));
+                    self.last_desktop_focus = Some(safety);
+                }
+                let mut focus = report.ok();
+                if let Some(f) = &mut focus {
+                    f.after_cmd = self.results.last().map(|r| r.cmd_id.clone());
+                }
+                let state = ClientState {
+                    held: self.b.input.held(),
+                    frontmost_app: None,
+                    pointer,
+                    drive_consent: Some(true),
+                    ax_focus: focus,
+                };
+                self.send(ev::CLIENT_STATE, &state)?;
+            }
         }
         self.seq += 1;
         let seq = self.seq;
@@ -976,6 +1006,7 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: None,
         };
         self.send(ev::CLIENT_STATE, &state)
     }

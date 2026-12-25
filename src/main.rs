@@ -57,6 +57,7 @@ struct App {
     last_width: f32,
     collapsed: bool,
     focus_prompt: bool,
+    last_foreground: Option<windows_ui::Foreground>,
     save_status: String,
 }
 impl App {
@@ -115,6 +116,7 @@ impl App {
             last_width: 0.,
             collapsed: !smoke,
             focus_prompt: true,
+            last_foreground: windows_ui::external_foreground(),
             save_status: String::new(),
         };
         if smoke {
@@ -142,6 +144,11 @@ impl App {
         // followed by the actual-recipient + desktop-control consent screen.
         let mut settings = self.settings.clone();
         settings.drive_approved = settings.mode == Mode::Drive;
+        if settings.drive_approved && !settings.demo && !self.smoke {
+            if let Some(previous) = self.last_foreground {
+                windows_ui::restore_foreground(previous);
+            }
+        }
         match engine::launch(settings, self.prompt.clone()) {
             Ok(job) => {
                 self.job = Some(job);
@@ -483,7 +490,7 @@ impl App {
                                 self.details = !self.details;
                             }
                             if ui.small_button("Sao chép lỗi").on_hover_text("Sao chép thông báo và chi tiết phiên; kiểm tra dữ liệu nhạy cảm trước khi gửi").clicked() {
-                                ctx.copy_text(format!("JayFlow 0.2.2\n{}\n{}\n\n{}",self.status,self.answer,self.log.join("\n")));
+                                ctx.copy_text(format!("JayFlow 0.2.3\n{}\n{}\n\n{}",self.status,self.answer,self.log.join("\n")));
                                 self.status="Đã sao chép chẩn đoán".into();
                             }
                             if ui.small_button("Xoá").clicked() {
@@ -772,6 +779,14 @@ impl App {
             });
     }
     fn render(&mut self, ctx: &egui::Context) {
+        if !self.smoke {
+            if let Some(foreground) = windows_ui::external_foreground() {
+                self.last_foreground = Some(foreground);
+            }
+            // Small idle poll remembers the actual target before the user
+            // opens the pill. The native focus guard remains authoritative.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         self.drain();
         if self.hotkey.as_ref().is_some_and(|h| h.triggered()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1010,6 +1025,17 @@ impl App {
                 ui.horizontal(|ui|{if ui.button("Không").clicked(){answer=Some(ConsentChoice::Deny)}if ui.button("Chỉ lần này").clicked(){answer=Some(ConsentChoice::Once);}if ui.add(egui::Button::new(Rich::new("Cho phép & ghi nhớ").strong().color(BG)).fill(MINT).corner_radius(9)).clicked(){answer=Some(ConsentChoice::Remember)}});
             });
             if let Some(value) = answer {
+                if value != ConsentChoice::Deny && self.settings.mode == Mode::Drive {
+                    if let Some(previous) = self.last_foreground {
+                        if !windows_ui::restore_foreground(previous) {
+                            self.log.push(
+                                "Không thể tự trả focus; AI phải chọn lại cửa sổ đích.".into(),
+                            );
+                        }
+                    }
+                    self.collapsed = true;
+                    self.focus_prompt = false;
+                }
                 if let Some((_, tx)) = self.consent.take() {
                     let _ = tx.send(value);
                 }

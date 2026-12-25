@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::backend::{Accessibility, AxAction, Backends, Capture, FocusSafety, Frame, Input};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, AxFocus, DisplayInfo, Mode, Point};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
@@ -117,6 +117,17 @@ impl Accessibility for FakeAccessibility {
     fn desktop_focus_safety(&mut self) -> FocusSafety {
         *self.desktop_focus.borrow()
     }
+    fn desktop_focus_report(&mut self) -> Result<AxFocus, FocusSafety> {
+        let safety = *self.desktop_focus.borrow();
+        (safety == FocusSafety::PlainText)
+            .then_some(AxFocus {
+                role: "field".into(),
+                title: "Fixture editor".into(),
+                context: None,
+                after_cmd: None,
+            })
+            .ok_or(safety)
+    }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
         if let Some(e) = self.fail.borrow().clone() {
@@ -150,6 +161,9 @@ pub struct FakeInput {
 impl Input for FakeInput {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn pointer(&self) -> Option<Point> {
+        Some(Point { x: 10.0, y: 20.0 })
     }
     fn post(
         &mut self,

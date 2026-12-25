@@ -15,7 +15,7 @@
 
 use freefall_client_core::backend::{Accessibility, AxAction, FocusSafety};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
-use freefall_client_core::protocol::AxElement;
+use freefall_client_core::protocol::{AxElement, AxFocus};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
@@ -204,6 +204,10 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
 }
 
 impl Accessibility for WinAx {
+    fn desktop_focus_report(&mut self) -> Result<AxFocus, FocusSafety> {
+        let proof = super::input::verify_desktop_focus(&self.uia)?;
+        proof.report(&self.uia).ok_or(FocusSafety::Unstable)
+    }
     fn desktop_focus_safety(&mut self) -> FocusSafety {
         // Start/menu transitions are asynchronous. Wait briefly for a
         // verifiable focused field, but never retry a proved password field.
