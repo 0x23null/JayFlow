@@ -1,0 +1,46 @@
+# Roadmap (agent handoff)
+
+The aim is a useful, low-latency model-agnostic Windows assistant, not just
+a demo UI. Coordinate with the maintainer and open issues/PRs before taking
+an area. Mark completed work only after validating it.
+
+## P0 — make the basic Windows flow reliable
+- [x] Single-file embedded runtime with integrity check and no external install.
+- [x] Text-first collapsible UI, model settings, global hotkey implementation.
+- [x] Optional microphone-to-text implementation, no background listening.
+- [x] Owned warm brain, per-session recipient consent, GUI Drive opt-in,
+  stage/error diagnostics and screenshot restoration when idle.
+- [ ] **Reproduce actual user-reported task failure** on Windows after
+  successful brain/Google consent. Use 0.2.1 "Sao chép lỗi" and determine
+  exact cause; add test. Do not guess from startup notes.
+- [ ] Validate harmless tasks end-to-end on Windows 11: open Notepad, type
+  test text into a blank document, stop mid-task, switch target, verify no
+  off-target input and credentials/own overlay protected. Test guide (no input).
+- [ ] Validate app's global shortcut, DPAPI reload, correct UI restoration,
+  microphone consent/record/cancel, runtime first-run and update behavior.
+- [ ] Record Windows hardware/OS, provider route, success rate, t_first_feedback,
+  t_first_acknowledged_action, end-to-end, cancellation latency; p50/p95
+  with repetitions. Keep screenshots/logs anonymized. No claim of Skydive
+  parity without evidence.
+
+## P1 — interface and control quality
+- [ ] Native click-through annotation layer (cursor target marker, circle,
+  arrow, short text) from actual structured protocol events. Exclude
+  overlay from recording and never draw over protected credential fields.
+- [ ] Robust multimonitor and mixed DPI selection/mapping; verify physical
+  and logical coordinate transforms.
+- [ ] Handle user interruption/updated text while working; maintain safe
+  task context and stop old actions before applying a correction.
+- [ ] Explicit confirmation UI for specific high-risk actions if implemented;
+  no global allow or bypass. Default remains deny.
+- [ ] Reduce capture/encoding cost and ensure bounded memory. Benchmark
+  warm/cold startup, runtime unpacking, idle CPU/RAM and active performance.
+
+## P2 — richer conversation
+- [ ] Streaming text/audio provider adapter and realtime model path,
+  while keeping text-first and optional mic. Retain provider independence.
+- [ ] Optional device selector, local speech-to-text and text-to-speech.
+- [ ] Reproducible unsigned development build and signed public release
+  strategy (maintainer-controlled, never publish personal EXE).
+- [ ] More real-device tests and benchmark harness; contribution docs updated
+  as features become verified.

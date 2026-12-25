@@ -1,5 +1,7 @@
 # JayFlow AIO v0.2.1 — Windows proof of concept
 
+**New contributor or AI agent?** Start with [AGENTS.md](AGENTS.md), [project context](docs/PROJECT_CONTEXT.md), [roadmap](docs/ROADMAP.md) and [contributing](CONTRIBUTING.md).
+
 A model-agnostic Windows desktop agent inspired by the interaction model of
 Skydive and built on Freefall's Windows Rust client and Python brain.
 **Not production-ready Skydive parity.** This is a functional test build; 0.2.1 improves diagnostics for Windows testing.

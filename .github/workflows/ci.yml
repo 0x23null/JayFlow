@@ -1,0 +1,35 @@
+name: Lightweight checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxi-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev
+      - name: Format
+        run: cargo +stable fmt --check
+      - name: App tests (no credentials or real desktop)
+        run: cargo +stable test --locked
+      - name: Native target type-check
+        run: cargo +stable check --locked
+      - name: Upstream core safety and protocol tests
+        run: cargo +stable test --locked --manifest-path vendor/freefall/clients/Cargo.toml -p freefall-client-core --lib
