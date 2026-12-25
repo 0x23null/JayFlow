@@ -1,4 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod brain_pool;
 mod engine;
 mod prefs;
 #[cfg(not(windows))]
@@ -44,6 +45,7 @@ struct App {
     since: Option<Instant>,
     duration: Option<Duration>,
     closing: bool,
+    closing_since: Option<Instant>,
     details: bool,
     hotkey: Option<windows_ui::Hotkey>,
     excluded: bool,
@@ -99,6 +101,7 @@ impl App {
             since: None,
             duration: None,
             closing: false,
+            closing_since: None,
             details: false,
             hotkey: if smoke {
                 None
@@ -803,10 +806,16 @@ impl App {
         let busy = self.busy();
         if ctx.input(|i| i.viewport().close_requested()) && busy {
             self.closing = true;
+            self.closing_since.get_or_insert_with(Instant::now);
             self.stop();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose)
         }
-        if self.closing && !busy {
+        if self.closing
+            && (!busy
+                || self
+                    .closing_since
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(3)))
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close)
         }
         if busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -988,6 +997,7 @@ impl App {
                         {
                             if busy {
                                 self.closing = true;
+                                self.closing_since.get_or_insert_with(Instant::now);
                                 self.stop()
                             } else {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close)
@@ -1115,7 +1125,9 @@ fn configure(ctx: &egui::Context) {
 impl Drop for App {
     fn drop(&mut self) {
         self.stop();
-        engine::shutdown_warm();
+        if !self.smoke {
+            engine::shutdown_warm();
+        }
     }
 }
 impl eframe::App for App {

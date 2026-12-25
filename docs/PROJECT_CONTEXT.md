@@ -43,8 +43,12 @@ Compact egui GUI / global hotkey / optional microphone
 - Brain: Freefall v0.3.1 official Windows release runtime (Python 3.13).
   Upstream core source at a85dec96ac00fbbd59b36a1f308a3b57c9a1c16a, same
   protocol version. See vendor and the patch notes. The authenticated owned
-  brain starts on an ephemeral loopback port and is reused across
-  compatible requests; configuration changes restart it.
+  brain binds an OS-assigned loopback port (port 0) via a static bootstrap
+  and reports the bound port back directly (no bind-release-rebind); its
+  temp config lives until stop/replacement, its reuse fingerprint is salted
+  per process, and the pool mutex is held only to inspect/swap the handle.
+  Shutdown cancels workers, waits up to a bounded limit, then deliberately
+  stops the brain (logging forced kills). Configuration changes restart it.
 - Provider: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio,
   local OpenAI-compatible endpoint. Gemini Flash-Lite is a default, not
   a dependency of planner architecture. A fast-decision model is optional.
