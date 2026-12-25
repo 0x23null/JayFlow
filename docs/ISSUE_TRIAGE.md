@@ -7,7 +7,7 @@ acceptance tests must actually pass; no API keys or full private logs.
 | Issue | Evidence and next step |
 |---|---|
 | #2 P0, own-window focus | Confirmed missing focus restore. 0.2.3 records real external HWND/process identity and attempts restoring it on Drive start/approval. Own-window guards remain; same-batch and overlay obstruction still need native tests. Separate observed blocker: 0.2.2 brain refused unknown focus before issuing typing command. Actual embedded runtime accepts `client.state.ax_focus`; previous client omitted it. Added genuine UIA report, after_cmd, clearing, and fresh-turn planner guidance. |
-| #3 P0, E2E | Valid and blocking release readiness. Windows user evidence: capture, brain/model, one action acknowledged, then typing denied. Test Guide, private Notepad, Drive; stop and document real result. |
+| #3 P0, E2E | Valid and blocking release readiness. Windows user evidence: 0.2.2 typing denied; 0.2.3 maintainer reported Notepad opened and typed successfully on real Windows. Still verify Guide, private Notepad, Stop, consent reuse and broader tasks. Native fixture CI PR #14 pending. |
 | #4 P1, runtime repairs | Confirmed. Reuse healthy repair directories with matching marker/required files, validate digest format at compile time, regression test; stale cleanup deferred until single-instance guard (#5), no data deletion. |
 | #5 P1, instances/capture | Valid: title lookup checks PID but shared title may find other instance. Single-instance guard, reliable HWND, bounded capture status next. |
 | #6 P1, lifecycle | Valid lock spans task; binding then dropping listener creates race; config lifetime needs testing. Separate scoped design to narrow lock and manage owned child. |
