@@ -368,11 +368,47 @@ pub struct OwnedBrain {
 #[cfg(any(windows, test))]
 impl OwnedBrain {
     pub fn start_ephemeral(
-        mut cmd: Command,
+        cmd: Command,
         wait: Duration,
         cancel: &AtomicBool,
         shutting_down: &AtomicBool,
         secrets: &[&str],
+    ) -> Result<(Self, SocketAddr), String> {
+        Self::start_ephemeral_inner(cmd, None, wait, cancel, shutting_down, secrets, Self::stop)
+    }
+
+    /// Starts an ephemeral brain that owns `config`. If spawning fails or the
+    /// child is confirmed exited before returning an error, `config` drops and
+    /// deletes the file normally. If a post-spawn stop cannot confirm exit, the
+    /// file is retained so a live child never loses its session config under `?`.
+    pub fn start_ephemeral_with_config(
+        cmd: Command,
+        config: TempConfigFile,
+        wait: Duration,
+        cancel: &AtomicBool,
+        shutting_down: &AtomicBool,
+        secrets: &[&str],
+    ) -> Result<(Self, SocketAddr, TempConfigFile), String> {
+        let (brain, addr) = Self::start_ephemeral_inner(
+            cmd,
+            Some(&config),
+            wait,
+            cancel,
+            shutting_down,
+            secrets,
+            Self::stop,
+        )?;
+        Ok((brain, addr, config))
+    }
+
+    fn start_ephemeral_inner(
+        mut cmd: Command,
+        config: Option<&TempConfigFile>,
+        wait: Duration,
+        cancel: &AtomicBool,
+        shutting_down: &AtomicBool,
+        secrets: &[&str],
+        stop_fn: impl FnOnce(&mut Self) -> StopOutcome,
     ) -> Result<(Self, SocketAddr), String> {
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -405,10 +441,25 @@ impl OwnedBrain {
         };
         let deadline = Instant::now() + wait;
         let mut bound_addr: Option<SocketAddr> = None;
+        let retain_if_unconfirmed =
+            |outcome: StopOutcome, config: Option<&TempConfigFile>| -> String {
+                match outcome {
+                    StopOutcome::TimedOut(msg) => {
+                        if let Some(cfg) = config {
+                            cfg.retain_unresolved();
+                        }
+                        format!(
+                            " Brain exit was not confirmed (session config retained): {}",
+                            redact_secrets(&msg, secrets)
+                        )
+                    }
+                    _ => String::new(),
+                }
+            };
         loop {
             if cancel.load(Ordering::SeqCst) || shutting_down.load(Ordering::SeqCst) {
-                brain.stop();
-                return Err("Stopped before local brain became ready.".into());
+                let note = retain_if_unconfirmed(stop_fn(&mut brain), config);
+                return Err(format!("Stopped before local brain became ready.{note}"));
             }
             if let Ok(Some(status)) = brain.child.try_wait() {
                 brain.state = ProcessState::ConfirmedExited;
@@ -428,12 +479,13 @@ impl OwnedBrain {
                         // Give the child a brief moment to report its exit status if it just died.
                         std::thread::sleep(Duration::from_millis(50));
                         let exit = brain.child.try_wait().ok().flatten();
-                        if exit.is_some() {
+                        let note = if exit.is_some() {
                             brain.state = ProcessState::ConfirmedExited;
                             let _ = brain.join_readers(FORCE_STOP_WAIT);
+                            String::new()
                         } else {
-                            brain.stop();
-                        }
+                            retain_if_unconfirmed(stop_fn(&mut brain), config)
+                        };
                         let reason = match exit {
                             Some(status) => format!(
                                 "the brain exited ({}) without reporting a listening port.",
@@ -442,7 +494,7 @@ impl OwnedBrain {
                             None => "the brain closed stdout without reporting a listening port."
                                 .to_string(),
                         };
-                        return Err(format!("{reason}{}", brain.printed_redacted(secrets)));
+                        return Err(format!("{reason}{note}{}", brain.printed_redacted(secrets)));
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
@@ -453,9 +505,9 @@ impl OwnedBrain {
                 }
             }
             if Instant::now() >= deadline {
-                brain.stop();
+                let note = retain_if_unconfirmed(stop_fn(&mut brain), config);
                 return Err(format!(
-                    "the brain did not become ready within {} s, so it was stopped.{}",
+                    "the brain did not become ready within {} s, so it was stopped.{note}{}",
                     wait.as_secs(),
                     brain.printed_redacted(secrets)
                 ));
@@ -1810,6 +1862,94 @@ mod tests {
             "expected redacted marker in: {err}"
         );
         assert!(!err.contains(secret), "secret leaked in error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_cancel_with_unconfirmed_stop_retains_temp_config_across_error_propagation() {
+        let dir = temp_dir("startup-unconfirmed");
+        let (config, config_path) = TempConfigFile::create(&dir).unwrap();
+        let secret = "synthetic-secret-xyz";
+        let run = || -> Result<(OwnedBrain, SocketAddr, TempConfigFile), String> {
+            let mut cmd = Command::new("python3");
+            cmd.args(["-c", "import time; time.sleep(30)"]);
+            let cancel = AtomicBool::new(true);
+            let shutting_down = AtomicBool::new(false);
+            let (brain, addr) = OwnedBrain::start_ephemeral_inner(
+                cmd,
+                Some(&config),
+                Duration::from_secs(5),
+                &cancel,
+                &shutting_down,
+                &[secret],
+                |_| StopOutcome::TimedOut(format!("simulated unconfirmed stop {secret}")),
+            )?;
+            Ok((brain, addr, config))
+        };
+        let err = run().err().expect("cancel should fail");
+        assert!(
+            err.contains("session config retained"),
+            "expected retention notice in: {err}"
+        );
+        assert!(err.contains("[redacted]"), "expected redaction in: {err}");
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+        assert!(
+            config_path.exists(),
+            "session config must be retained when startup stop is unconfirmed"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_cancel_with_confirmed_stop_removes_temp_config() {
+        let dir = temp_dir("startup-confirmed");
+        let (config, config_path) = TempConfigFile::create(&dir).unwrap();
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", "import time; time.sleep(30)"]);
+        let cancel = AtomicBool::new(true);
+        let shutting_down = AtomicBool::new(false);
+        let err = OwnedBrain::start_ephemeral_with_config(
+            cmd,
+            config,
+            Duration::from_secs(5),
+            &cancel,
+            &shutting_down,
+            &[],
+        )
+        .err()
+        .expect("cancel should fail");
+        assert!(err.contains("Stopped before local brain became ready"));
+        assert!(
+            !config_path.exists(),
+            "session config must be removed after confirmed exit"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn startup_spawn_failure_removes_temp_config() {
+        let dir = temp_dir("startup-spawn-fail");
+        let (config, config_path) = TempConfigFile::create(&dir).unwrap();
+        let cmd = Command::new("definitely-missing-jayflow-python-binary");
+        let cancel = AtomicBool::new(false);
+        let shutting_down = AtomicBool::new(false);
+        let err = OwnedBrain::start_ephemeral_with_config(
+            cmd,
+            config,
+            Duration::from_secs(1),
+            &cancel,
+            &shutting_down,
+            &[],
+        )
+        .err()
+        .expect("missing executable should fail");
+        assert!(err.contains("cannot start the local brain"));
+        assert!(
+            !config_path.exists(),
+            "session config must be removed when spawn never started a child"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

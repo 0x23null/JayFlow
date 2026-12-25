@@ -522,8 +522,9 @@ fn real(
                 base_url_env: base_url_env.as_deref(),
                 base_url: s.base_url.trim(),
             });
-            let (brain, addr) = OwnedBrain::start_ephemeral(
+            let (brain, addr, config) = OwnedBrain::start_ephemeral_with_config(
                 cmd,
+                config,
                 Duration::from_secs(30),
                 cancel,
                 shutting_down,

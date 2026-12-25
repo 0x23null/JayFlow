@@ -28,18 +28,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
       - name: Install MSI extraction tools
         run: |
           sudo apt-get update
           sudo apt-get install -y msitools zip
-      - name: Fetch, verify SHA-256, and package Freefall v0.3.1 brain as data
+      - name: Fetch, verify SHA-256, and package Freefall v0.3.1 brain with provenance as data
         run: |
           set -euo pipefail
           WORK="$(mktemp -d)"
           trap 'rm -rf "$WORK"' EXIT
+          BASE_URL="https://github.com/walidboulanouar/freefall/releases/download/v0.3.1"
           MSI="$WORK/Freefall-windows-x64.msi"
-          curl -fsSL -o "$MSI" "https://github.com/walidboulanouar/freefall/releases/download/v0.3.1/Freefall-windows-x64.msi"
+          SBOM="$WORK/freefall-sbom.spdx.json"
+          SUMS="$WORK/SHA256SUMS"
+          curl -fsSL -o "$SUMS" "$BASE_URL/SHA256SUMS"
+          curl -fsSL -o "$MSI" "$BASE_URL/Freefall-windows-x64.msi"
+          curl -fsSL -o "$SBOM" "$BASE_URL/freefall-sbom.spdx.json"
           echo "b77bcde14680b6ed3bdc911cbbb604e88d149e8f4d581507bfbb9a40cf45cddc  $MSI" | sha256sum -c -
+          echo "52fa727756289284e7d9be1185c81167cc380e57f66e5f4dfc583e9e05df0a18  $SBOM" | sha256sum -c -
+          (cd "$WORK" && grep -E '  (Freefall-windows-x64\.msi|freefall-sbom\.spdx\.json)$' "$SUMS" | sha256sum -c -)
           EXTRACT="$WORK/extracted"
           mkdir -p "$EXTRACT"
           msiextract -C "$EXTRACT" "$MSI" >/dev/null
@@ -55,10 +63,32 @@ jobs:
             test -f "$PYDIR/$req" || { echo "Missing required runtime file: $req" >&2; exit 1; }
           done
           STAGE="$WORK/stage"
-          mkdir -p "$STAGE"
+          mkdir -p "$STAGE/provenance"
           cp -a "$BRAINDIR" "$STAGE/brain"
+          cp "$SBOM" "$STAGE/provenance/freefall-sbom.spdx.json"
+          cp "$SUMS" "$STAGE/provenance/SHA256SUMS"
+          cp "${{ github.workspace }}/vendor/freefall/LICENSE" "$STAGE/provenance/FREEFALL-LICENSE"
+          cp "${{ github.workspace }}/THIRD_PARTY_NOTICES.txt" "$STAGE/provenance/THIRD_PARTY_NOTICES.txt"
+          mapfile -t MSI_LICENSES < <(find "$EXTRACT" -type f ! -path "$BRAINDIR/*" \( -iname '*license*' -o -iname '*notice*' -o -iname '*copying*' \))
+          if [ "${#MSI_LICENSES[@]}" -gt 0 ]; then
+            mkdir -p "$STAGE/provenance/MSI_LICENSES"
+            for lic in "${MSI_LICENSES[@]}"; do
+              rel="${lic#$EXTRACT/}"
+              mkdir -p "$STAGE/provenance/MSI_LICENSES/$(dirname "$rel")"
+              cp "$lic" "$STAGE/provenance/MSI_LICENSES/$rel"
+            done
+          fi
+          cat > "$STAGE/provenance/PROVENANCE.txt" <<EOF
+          upstream_repo=https://github.com/walidboulanouar/freefall
+          upstream_tag=v0.3.1
+          release_url=https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1
+          msi_sha256=b77bcde14680b6ed3bdc911cbbb604e88d149e8f4d581507bfbb9a40cf45cddc
+          sbom_sha256=52fa727756289284e7d9be1185c81167cc380e57f66e5f4dfc583e9e05df0a18
+          extraction_method=data-only msiextract (MSI never executed)
+          policy=CI-only short-retention smoke artifact (retention-days=1); not a public release and contains no credentials
+          EOF
           mkdir -p "${{ github.workspace }}/runtime-artifact"
-          (cd "$STAGE" && zip -qr "${{ github.workspace }}/runtime-artifact/freefall-v0.3.1-brain.zip" brain)
+          (cd "$STAGE" && zip -qr "${{ github.workspace }}/runtime-artifact/freefall-v0.3.1-brain.zip" brain provenance)
           ls -lh "${{ github.workspace }}/runtime-artifact/freefall-v0.3.1-brain.zip"
       - name: Upload verified runtime artifact (short retention, no credentials)
         uses: actions/upload-artifact@v4
@@ -90,10 +120,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dest = "${{ github.workspace }}/runtime-v031"
           Expand-Archive -LiteralPath "${{ github.workspace }}/runtime-v031-zip/freefall-v0.3.1-brain.zip" -DestinationPath $dest -Force
-          $py = Join-Path $dest "brain/python/python.exe"
-          if (-not (Test-Path -LiteralPath $py -PathType Leaf)) {
-            throw "Pinned runtime python.exe missing at $py"
+          $required = @(
+            "brain/python/python.exe",
+            "provenance/freefall-sbom.spdx.json",
+            "provenance/SHA256SUMS",
+            "provenance/FREEFALL-LICENSE",
+            "provenance/THIRD_PARTY_NOTICES.txt",
+            "provenance/PROVENANCE.txt"
+          )
+          foreach ($rel in $required) {
+            $full = Join-Path $dest $rel
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+              throw "Missing required runtime or provenance file: $full"
+            }
           }
+          $py = Join-Path $dest "brain/python/python.exe"
           "JAYFLOW_TEST_BRAIN_PYTHON=$py" >> $env:GITHUB_ENV
       - name: Pinned Freefall v0.3.1 ephemeral brain lifecycle smoke (no credentials)
         shell: pwsh
