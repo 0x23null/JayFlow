@@ -26,17 +26,7 @@ jobs:
           persist-credentials: false
           path: engine
       - name: Verify exact source and apply patch
-        shell: pwsh
-        working-directory: engine
-        run: |
-          if ((git rev-parse HEAD) -ne '9a5fb9011aed3fc96e622193b4cd1970949c69d7') { throw 'Source mismatch' }
-          git config core.autocrlf false
-          git checkout-index --all --force
-          if ($LASTEXITCODE -ne 0) { throw 'Source checkout failed' }
-          git apply --check ../jayflow/rebuild/deskdive/native-hud.patch
-          if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
-          git apply ../jayflow/rebuild/deskdive/native-hud.patch
-          if ($LASTEXITCODE -ne 0) { throw 'Patch apply failed' }
+        run: python jayflow/rebuild/deskdive/apply_pinned_patch.py jayflow engine
       - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -105,16 +95,7 @@ jobs:
           persist-credentials: false
           path: engine
       - name: Verify source and apply exact patch
-        shell: pwsh
-        working-directory: engine
-        run: |
-          if ((git rev-parse HEAD) -ne '9a5fb9011aed3fc96e622193b4cd1970949c69d7') { throw 'Source mismatch' }
-          git config core.autocrlf false
-          git checkout-index --all --force
-          git apply --check ../jayflow/rebuild/deskdive/native-hud.patch
-          if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
-          git apply ../jayflow/rebuild/deskdive/native-hud.patch
-          if ($LASTEXITCODE -ne 0) { throw 'Patch apply failed' }
+        run: python jayflow/rebuild/deskdive/apply_pinned_patch.py jayflow engine
       - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a
       - name: Build optimized unsigned desktop EXE (not published)
         working-directory: engine
