@@ -142,3 +142,25 @@ persistent credentials. CI checks explicit Settings HWND/masked input/Cancel
 and actual no-argument disconnected HUD, exact owner PID, no modal and clean stop.
 Actual physical HUD-to-settings-to-resident handoff and real model consent
 remain separately required. Never fake approval or claim live-model pass.
+
+### Preview 1 stabilization
+
+On a connected Windows GUI, exact requests such as `mở Notepad`,
+`mở máy tính` and `open Paint` use the Windows system directory and
+the normal Owner launch path. Compound tasks still go to the selected
+model. The same browser shortcut parser now serves initial admission
+and live focus checks. Guide, DryRun and review policy still apply.
+If Windows cannot resolve an installed application normally, the native
+launcher also recognizes exact Paint and Notepad aliases alongside
+Calculator in its system directory fallback.
+
+Local desktop steps have no independent goal verifier yet. The reply,
+details and companion keep the result unverified after desktop actions,
+even when a step succeeds. The protocol still reports individual action
+receipts. A named or query-based click on common Vietnamese high-impact
+labels requires review under Standard and Reduced. This classifier cannot
+identify a label from a coordinate alone.
+
+Opening AI settings from a connected GUI now warns before shutdown.
+Cancel at this warning keeps the existing session. Continuing ends it,
+clears the key and opens the disconnected setup flow described above.
