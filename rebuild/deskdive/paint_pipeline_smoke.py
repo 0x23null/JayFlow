@@ -29,6 +29,14 @@ ANCHORS=[(15,15,(215,35,131)),(345,15,(26,194,111)),
 STROKES=[((75,60),(285,60)),((120,100),(120,155)),
          ((240,100),(240,155)),((100,190),(260,190))]
 
+# Original simple side-profile dog, fully inside the disposable Paint BMP.
+# This fixture tests native multi-stroke actuation, not live model planning.
+DOG_OUTLINE=[(55,105),(82,82),(100,62),(126,87),(232,87),(278,58),
+             (287,67),(251,109),(249,185),(235,185),(228,147),(152,147),
+             (143,185),(130,185),(129,126),(76,124),(55,113),(55,105)]
+DOG_STROKES=list(zip(DOG_OUTLINE,DOG_OUTLINE[1:]))+[
+    ((102,79),(113,104)),((113,104),(129,88)),((84,95),(92,95)),((64,110),(76,110))]
+
 
 def bitmap(path):
     stride=(W*3+3)&~3
@@ -165,12 +173,50 @@ def ink(frame,geometry):
     return results
 
 
-def run(exe,root):
+def dog_pixels(frame,geometry,stage):
+    """Independently qualify the cumulative intended path and all unexpected
+    dark pixels inside the original BMP. Only inset line samples score each
+    segment so adjoining endpoints do not falsely count as another stroke."""
+    x,y,width,height,pixels=frame
+    allowed=set()
+    def black(px,py):
+        xx,yy=px-x,py-y
+        if not (0<=xx<width and 0<=yy<height):return False
+        i=(yy*width+xx)*4
+        return max(pixels[i:i+3])<180
+    counts=[]
+    for idx,(a,b) in enumerate(DOG_STROKES):
+        px,py=project(geometry,a);qx,qy=project(geometry,b)
+        length=max(abs(qx-px),abs(qy-py),1)
+        if idx<stage:
+            for t in range(length+1):
+                cx=round(px+(qx-px)*t/length);cy=round(py+(qy-py)*t/length)
+                for dy in range(-3,4):
+                    for dx in range(-3,4):allowed.add((cx+dx,cy+dy))
+        hits=0
+        for t in (.24,.32,.40,.48,.56,.64,.72,.80):
+            cx=round(px+(qx-px)*t);cy=round(py+(qy-py)*t)
+            hits+=int(any(black(cx+dx,cy+dy) for dx in range(-2,3) for dy in range(-2,3)))
+        counts.append(hits)
+    left,top=project(geometry,(3,3));right,bottom=project(geometry,(W-4,H-4))
+    if not(x<=left<right<x+width and y<=top<bottom<y+height):return None
+    stray=0
+    for py in range(top,bottom+1):
+        for px in range(left,right+1):
+            if black(px,py) and (px,py) not in allowed:stray+=1
+    # Four original fiducials have no fully dark pixels; require genuine
+    # trace coverage on each completed segment, plus no unintended ink.
+    return {"counts":counts,"unexpected_dark_pixels":stray,
+            "exact":all(n>=7 for n in counts[:stage]) and stray==0}
+
+
+def run(exe,root,dog=False):
     env=local_env(root)
+    strokes=DOG_STROKES if dog else STROKES
     nonce="JFPaint"+secrets.token_hex(6)
     path=root/(nonce+".bmp")
     report={"scope":"actual_microsoft_paint_with_scripted_gemini_wire",
-            "real_model_test":"NOT_RUN","paint_available":False,"fixture_ready":False,
+            "real_model_test":"NOT_RUN","drawing":"dog_outline" if dog else "four_strokes","paint_available":False,"fixture_ready":False,
             "owner_verified":False,"owner_stopped":False,"steps":[]}
     paint=owner=server=None;stage=0;geometry=None;surface=None
     lock=threading.Lock()
@@ -180,6 +226,12 @@ def run(exe,root):
         if not frame:return False
         found=locate(frame)
         if found!=geometry:return False
+        if dog:
+            evidence=dog_pixels(frame,geometry,n)
+            if evidence is not None:
+                report["drawing_pixels"]={"stage":n,"verified_segments":sum(v>=7 for v in evidence["counts"][:n]),
+                                          "unexpected_dark_pixels":evidence["unexpected_dark_pixels"]}
+            return bool(evidence and evidence["exact"])
         counts=ink(frame,geometry)
         if counts is None:return False
         return all(c>=7 if i<n else c==0 for i,c in enumerate(counts))
@@ -217,10 +269,10 @@ def run(exe,root):
                             self.send_error(409);return
                     if not observe(stage):
                         self.send_error(409);return
-                    if stage==len(STROKES):
+                    if stage==len(strokes):
                         stage+=1;part={"text":"Drawing fixture complete."}
                     else:
-                        a,b=STROKES[stage];stage+=1
+                        a,b=strokes[stage];stage+=1
                         part={"functionCall":{"id":f"paint-{stage}","name":"drag","args":{"from":norm(a),"to":norm(b)}}}
                     data=json.dumps({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]}).encode()
                 self.send_response(200);self.send_header("Content-Type","application/json")
@@ -266,18 +318,18 @@ def run(exe,root):
             time.sleep(.5)
         if not report["owner_verified"] or not observe(0):raise RuntimeError("owner_or_paint_unavailable")
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",
-                               f"Vẽ các nét kiểm thử đơn giản trong hình ảnh Paint. Fixture {nonce}."],
-                              cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
+                               (f"Vẽ một con chó trong Paint. Fixture {nonce}." if dog else f"Vẽ các nét kiểm thử đơn giản trong hình ảnh Paint. Fixture {nonce}.")],
+                              cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=180 if dog else 90)
         report["cli_exit_code"]=result.returncode
-        report["all_ink_verified"]=observe(len(STROKES))
-        report["prompt_completed"]=result.returncode==0 and stage==len(STROKES)+1
+        report["all_ink_verified"]=observe(len(strokes))
+        report["prompt_completed"]=result.returncode==0 and stage==len(strokes)+1
         status=daemon_status(exe,root,env)
         if (status.get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
         return (report["all_ink_verified"] and report["prompt_completed"] and report["owner_stopped"]
-                and len(report["steps"])==len(STROKES) and all(x["ink_verified"] for x in report["steps"]))
+                and len(report["steps"])==len(strokes) and all(x["ink_verified"] for x in report["steps"]))
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__
         return not report["fixture_ready"]
@@ -285,7 +337,7 @@ def run(exe,root):
         terminate(owner);terminate(paint)
         if server:server.shutdown();server.server_close()
         report["paint_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
-            "VERIFIED_WITH_SCRIPTED_STUB" if report.get("all_ink_verified") and report.get("prompt_completed") and report["owner_stopped"] and len(report["steps"])==len(STROKES) and all(x["ink_verified"] for x in report["steps"]) else "FAIL")
+            "VERIFIED_WITH_SCRIPTED_STUB" if report.get("all_ink_verified") and report.get("prompt_completed") and report["owner_stopped"] and len(report["steps"])==len(strokes) and all(x["ink_verified"] for x in report["steps"]) else "FAIL")
         print(json.dumps(report,sort_keys=True))
 
 
@@ -293,4 +345,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-paint-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder)):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),dog="--dog-outline" in sys.argv[2:]):raise SystemExit(2)
