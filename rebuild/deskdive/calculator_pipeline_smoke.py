@@ -25,6 +25,7 @@ from paint_pipeline_smoke import Surface
 
 BUTTONS=["num2Button","num5Button","plusButton","num1Button","num7Button","equalButton"]
 EXPECTED=[2,25,25,1,17,42]
+KEYS=["2","5","+","1","7","="]
 
 
 class Calculator:
@@ -222,10 +223,10 @@ if('{ident}' -ne ''){{
         if self.handle:self.native.cleanup(self.handle);self.handle=None
 
 
-def run(exe,root):
+def run(exe,root,keys=False):
     env=local_env(root);nonce=secrets.token_hex(8)
     report={"scope":"actual_calculator_arithmetic_with_scripted_gemini_wire",
-            "real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
+            "route":"native_keyboard" if keys else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
             "owner_verified":False,"owner_stopped":False,"steps":[],"prompt_completed":False}
     app=owner=server=calc=surface=None;stage=0;lock=threading.Lock()
 
@@ -244,10 +245,10 @@ def run(exe,root):
                     self.send_error(400);return
                 body=json.loads(self.rfile.read(size));messages=body.get("contents",[])
                 tools=[d for t in body.get("tools",[]) for d in t.get("functionDeclarations",[])]
-                if nonce not in json.dumps(messages) or not any(d.get("name")=="click" for d in tools):
+                if nonce not in json.dumps(messages) or not any(d.get("name")==("key" if keys else "click") for d in tools):
                     self.send_error(400);return
                 with lock:
-                    read=calc.read(BUTTONS[stage] if stage<len(BUTTONS) else None)
+                    read=calc.read(BUTTONS[stage] if not keys and stage<len(BUTTONS) else None)
                     expected=EXPECTED[stage-1] if stage else 0
                     if stage:
                         status=None
@@ -266,9 +267,16 @@ def run(exe,root):
                     if stage==len(BUTTONS):
                         stage+=1;part={"text":"25 + 17 = 42."}
                     else:
-                        stage+=1;point=norm((read["x"],read["y"]))
-                        part={"functionCall":{"id":f"calc-{stage}","name":"click","args":{
-                            "target":point,"button":"left","count":1}}}
+                        stage+=1
+                        if keys:
+                            # Fixed harmless arithmetic on exact owned verified
+                            # foreground Calculator; policy still evaluates
+                            # printable keys and can stop. No generic Return.
+                            part={"functionCall":{"id":f"calc-{stage}","name":"key","args":{"chord":[KEYS[stage-1]]}}}
+                        else:
+                            point=norm((read["x"],read["y"]))
+                            part={"functionCall":{"id":f"calc-{stage}","name":"click","args":{
+                                "target":point,"button":"left","count":1}}}
                     data=json.dumps({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]}).encode()
                 self.send_response(200);self.send_header("Content-Type","application/json")
                 self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
@@ -287,11 +295,11 @@ def run(exe,root):
         deadline=time.monotonic()+20
         while time.monotonic()<deadline:
             if calc.hwnd or calc.qualify():
-                initial=calc.read(BUTTONS[0])
+                initial=calc.read(None if keys else BUTTONS[0])
                 if initial and initial["value"]==0:
                     # Make sure all exact expected controls are present before
                     # allowing any input; unsupported localized/legacy UI BLOCKED.
-                    if all(calc.read(button) is not None for button in BUTTONS):
+                    if keys or all(calc.read(button) is not None for button in BUTTONS):
                         report["fixture_ready"]=True;break
             time.sleep(.25)
         if not report["fixture_ready"]:
@@ -331,6 +339,10 @@ def run(exe,root):
         final=calc.read();report["result_exact_42"]=bool(final and final.get("value")==42)
         report["prompt_completed"]=result.returncode==0 and stage==len(BUTTONS)+1
         status=daemon_status(exe,root,env)
+        session=status.get("session") or {}
+        report["owner_state_after_prompt"]=session.get("state")
+        report["pause_cause_after_prompt"]=session.get("pause_cause")
+        report["review_pending_after_prompt"]=session.get("review_id") is not None
         if (status.get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
@@ -352,4 +364,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-calculator-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder)):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:]):raise SystemExit(2)

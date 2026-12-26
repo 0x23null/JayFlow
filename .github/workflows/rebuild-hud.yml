@@ -143,16 +143,29 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --anthropic
-      - name: Probe held-out short stroke coordinates and hover negative
+      - name: Probe held-out short stroke coordinates and hover negative (three trials)
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
-        run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --anthropic --held-out
+        shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($trial in 1..3) {
+            Write-Host "Held-out native trial $trial"
+            python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --anthropic --held-out
+            if ($LASTEXITCODE -ne 0) { $failed++ }
+          }
+          if ($failed -ne 0) { throw "$failed of 3 held-out trials incomplete" }
       - name: Probe actual Calculator result 25 + 17 = 42 (BLOCKED if native controls unavailable)
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/calculator_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Probe separate Calculator keyboard route using independently read results
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/calculator_pipeline_smoke.py engine/target/debug/deskdive.exe --keys
       - name: Check cold and warm native browser routes separately (BLOCKED if preflight unavailable)
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:

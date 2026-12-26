@@ -135,7 +135,7 @@ $g.Dispose();$bmp.Dispose()
             "steps":[],"prompt_completed":False,"owner_stopped":False,"held_out":held_out}
     owner=form=server=None
     lock=threading.Lock()
-    stage=0;geometry=None;hover_sent=False
+    stage=0;geometry=None;hover_sent=False;recovery_stage=None;recovery_observation=None
 
     def ink():
         try:
@@ -195,6 +195,7 @@ $g.Dispose();$bmp.Dispose()
             kind=next(iter(verdict),None) if isinstance(verdict,dict) else None
             detail=verdict.get(kind,{}) if kind else {}
             return {"status":status if status in {"verified","executed","applied_unverified","failed","nack","planned"} else "unknown",
+                    "observation_id":data.get("observation_id") if isinstance(data.get("observation_id"),int) else None,
                     "code":str(data.get("code",""))[:100],
                     "reason":str(data.get("reason",""))[:200],
                     "verdict":kind,
@@ -205,7 +206,7 @@ $g.Dispose();$bmp.Dispose()
         def log_message(self,*_):pass
 
         def do_POST(self):
-            nonlocal stage,hover_sent
+            nonlocal stage,hover_sent,recovery_stage,recovery_observation
             try:
                 size=int(self.headers.get("Content-Length","0"))
                 expected_path="/v1beta/models/fixture-model:generateContent" if gemini_grid else "/v1/responses" if responses_wire else "/v1/messages" if anthropic_wire else "/v1/chat/completions"
@@ -294,7 +295,16 @@ $g.Dispose();$bmp.Dispose()
                         if not (report["hover_negative"]["no_ink"] and report["hover_negative"]["native_hover"]
                                 and info["status"] in {"verified","executed","applied_unverified"}):
                             self.send_error(409);return
-                    if stage:
+                    if held_out and recovery_stage==stage:
+                        info=receipt(messages,f"recover-{stage}")
+                        fresh=info.get("observation_id")
+                        report["steps"][-1]["fresh_inspect_reconciled"]=(
+                            info["status"] in {"executed","verified"} and isinstance(fresh,int) and
+                            fresh>0 and fresh!=recovery_observation and exact(stage) and active_title(title))
+                        if not report["steps"][-1]["fresh_inspect_reconciled"]:
+                            self.send_error(409);return
+                        recovery_stage=None;recovery_observation=None
+                    elif stage:
                         info=receipt(messages,f"stroke-{stage}")
                         token=info["status"]
                         entry={"step":stage,"engine_status":token,"native_ink_exact":ink_exact(stage),
@@ -304,6 +314,20 @@ $g.Dispose();$bmp.Dispose()
                         report["steps"].append(entry)
                         if token not in {"verified","executed","applied_unverified"} or not entry["native_ink_exact"] or not entry["endpoints_exact"] or not entry["fixture_foreground"]:
                             self.send_error(409);return
+                        if held_out and token=="applied_unverified":
+                            # Landed ink is never replayed. Request one safe
+                            # read-only fresh frame; guard admission remains
+                            # authoritative for subsequent distinct strokes.
+                            if "inspect" not in names or not info.get("observation_id"):
+                                self.send_error(409);return
+                            recovery_stage=stage;recovery_observation=info["observation_id"]
+                            entry["inspect_requested"]=True
+                            records=[{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":f"recover-{stage}","name":"inspect","input":{}}},
+                                     {"type":"content_block_stop","index":0},{"type":"message_stop"}]
+                            wire="".join("data: "+json.dumps(x)+"\n\n" for x in records).encode()
+                            self.send_response(200);self.send_header("Content-Type","text/event-stream")
+                            self.send_header("Content-Length",str(len(wire)));self.end_headers();self.wfile.write(wire)
+                            return
                     if stage==len(strokes):
                         delta={"content":"Synthetic drawing task complete."};reason="stop";stage+=1
                     else:
