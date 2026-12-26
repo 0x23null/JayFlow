@@ -4466,7 +4466,7 @@ index ea81598..f32ab06 100644
 +    }
 +}
 diff --git a/src/models/brain/gemini_http.rs b/src/models/brain/gemini_http.rs
-index 3d4eb2c..2566f99 100644
+index 3d4eb2c..079eb7d 100644
 --- a/src/models/brain/gemini_http.rs
 +++ b/src/models/brain/gemini_http.rs
 @@ -17,7 +17,54 @@ pub(crate) const OPERATIONAL: bool = true;
@@ -4525,7 +4525,7 @@ index 3d4eb2c..2566f99 100644
  
  pub(in crate::models) fn endpoint(base: &str, model: &str) -> String {
      let base = base.trim_end_matches('/');
-@@ -40,20 +87,119 @@ impl GeminiHttp {
+@@ -40,20 +87,132 @@ impl GeminiHttp {
          motor: MotorMode,
          vision: Vision,
      ) -> Result<Self, ModelError> {
@@ -4589,6 +4589,11 @@ index 3d4eb2c..2566f99 100644
 +            grid_target_schema(target);
 +        }
 +    }
++    if name == "stroke_path" {
++        if let Some(item) = props["points"].get_mut("items") {
++            grid_target_schema(item);
++        }
++    }
 +    if name == "action_block" {
 +        let actions = &mut props["steps"]["items"]["properties"];
 +        for name in ["move", "click", "scroll"] {
@@ -4631,6 +4636,14 @@ index 3d4eb2c..2566f99 100644
 +                decode_grid_target(target).unwrap_or_else(|| json!({"invalid_point_1000":true}));
 +        }
 +    }
++    if name == "stroke_path"
++        && let Some(points) = args.get_mut("points").and_then(Value::as_array_mut)
++    {
++        for target in points {
++            *target =
++                decode_grid_target(target).unwrap_or_else(|| json!({"invalid_point_1000":true}));
++        }
++    }
 +    if name == "action_block"
 +        && let Some(steps) = args.get_mut("steps").and_then(Value::as_array_mut)
 +    {
@@ -4647,7 +4660,7 @@ index 3d4eb2c..2566f99 100644
      }
  }
  
-@@ -65,6 +211,10 @@ pub(in crate::models) struct Reply {
+@@ -65,6 +224,10 @@ pub(in crate::models) struct Reply {
  }
  
  impl Codec for Gemini {
@@ -4658,7 +4671,7 @@ index 3d4eb2c..2566f99 100644
      type Reply = Reply;
  
      fn user(&self, text: &str) -> Value {
-@@ -98,12 +248,24 @@ impl Codec for Gemini {
+@@ -98,12 +261,24 @@ impl Codec for Gemini {
          messages: Vec<Value>,
      ) -> Result<reqwest::RequestBuilder, ModelError> {
          for tool in &mut tools {
@@ -4684,7 +4697,7 @@ index 3d4eb2c..2566f99 100644
          }
          Ok(cfg.transport.post("").json(&body))
      }
-@@ -123,17 +285,17 @@ impl Codec for Gemini {
+@@ -123,17 +298,17 @@ impl Codec for Gemini {
          for part in parts.drain(..) {
              if let Some(function) = part.get("functionCall") {
                  let id = function.get("id").and_then(Value::as_str);
@@ -4709,7 +4722,7 @@ index 3d4eb2c..2566f99 100644
                      extra_content: id.map(|s| json!(s)),
                  });
              } else if part["thought"] != true
-@@ -174,3 +336,156 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
+@@ -174,3 +349,184 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
      assert_eq!(contents[1]["parts"], parts);
      assert!(contents[2]["parts"][1]["inlineData"]["data"].is_string());
  }
@@ -4848,6 +4861,34 @@ index 3d4eb2c..2566f99 100644
 +
 +#[cfg(all(test, feature = "jayflow-desktop"))]
 +#[test]
++fn jayflow_gemini_stroke_path_uses_strict_grid_and_original_block() {
++    use super::tools::{checked, declarations};
++    let mut tools = declarations(MotorMode::Direct);
++    let tool = tools
++        .iter_mut()
++        .find(|v| v["name"] == "stroke_path")
++        .unwrap();
++    grid_tool_schema(tool);
++    let points = &tool["parameters"]["properties"]["points"];
++    assert_eq!(points["maxItems"], 4);
++    assert_eq!(points["items"]["required"], json!(["point_1000"]));
++    let mut args =
++        json!({"points":[{"point_1000":{"x":200,"y":300}},{"point_1000":{"x":400,"y":500}}]});
++    decode_grid_args("stroke_path", &mut args);
++    assert!(checked(MotorMode::Direct, "stroke_path", args, false).is_ok());
++    for invalid in [
++        json!({"point_1000":{"x":200.5,"y":300}}),
++        json!({"point_1000":{"x":-1,"y":300}}),
++        json!({"point":{"x":0.2,"y":0.3}}),
++    ] {
++        let mut args = json!({"points":[invalid,{"point_1000":{"x":400,"y":500}}]});
++        decode_grid_args("stroke_path", &mut args);
++        assert!(checked(MotorMode::Direct, "stroke_path", args, false).is_err());
++    }
++}
++
++#[cfg(all(test, feature = "jayflow-desktop"))]
++#[test]
 +fn jayflow_gemini_drag_block_grid_endpoints_are_validated() {
 +    use super::tools::{checked, declarations};
 +    let mut tools = declarations(MotorMode::Direct);
@@ -4867,10 +4908,20 @@ index 3d4eb2c..2566f99 100644
 +    assert!(checked(MotorMode::Direct, "action_block", invalid, false).is_err());
 +}
 diff --git a/src/models/brain/history.rs b/src/models/brain/history.rs
-index 4bc2302..76eab54 100644
+index 4bc2302..5fae0f7 100644
 --- a/src/models/brain/history.rs
 +++ b/src/models/brain/history.rs
-@@ -44,6 +44,20 @@ impl UsageMeter {
+@@ -32,7 +32,8 @@ pub(in crate::models) fn tool_allowed(
+     if name == "save_screenshot" {
+         return still && matches!(mode, ExecutionMode::Standard | ExecutionMode::StepConfirm);
+     }
+-    (mode != ExecutionMode::Guide || guide_tool(name)) && (blocks || name != "action_block")
++    (mode != ExecutionMode::Guide || guide_tool(name))
++        && (blocks || !matches!(name, "action_block" | "stroke_path"))
+ }
+ 
+ impl UsageMeter {
+@@ -44,6 +45,20 @@ impl UsageMeter {
      }
  }
  
@@ -4891,6 +4942,57 @@ index 4bc2302..76eab54 100644
  pub(in crate::models) fn declarations_for_mode(
      motor: super::MotorMode,
      mode: ExecutionMode,
+@@ -52,13 +67,47 @@ pub(in crate::models) fn declarations_for_mode(
+ ) -> Vec<Value> {
+     let mut declarations = tools::declarations(motor);
+     declarations.retain(|tool| {
+-        tool["name"]
+-            .as_str()
+-            .is_some_and(|name| tool_allowed(name, mode, blocks, still))
++        tool["name"].as_str().is_some_and(|name| {
++            tool_allowed(name, mode, blocks, still)
++                && (name != "stroke_path" || motor == super::MotorMode::Direct)
++        })
+     });
+     declarations
+ }
+ 
++#[cfg(feature = "jayflow-desktop")]
++#[test]
++fn jayflow_stroke_path_requires_existing_block_opt_in_and_direct_mode() {
++    use super::MotorMode;
++    let offered = |motor, mode, blocks| {
++        declarations_for_mode(motor, mode, blocks, false)
++            .iter()
++            .any(|v| v["name"] == "stroke_path")
++    };
++    assert!(offered(MotorMode::Direct, ExecutionMode::Standard, true));
++    assert!(offered(MotorMode::Direct, ExecutionMode::StepConfirm, true));
++    assert!(!offered(MotorMode::Direct, ExecutionMode::Standard, false));
++    assert!(!offered(MotorMode::Direct, ExecutionMode::Guide, true));
++    assert!(!offered(MotorMode::Grounded, ExecutionMode::Standard, true));
++    assert!(!offered(
++        MotorMode::Unspecified,
++        ExecutionMode::Standard,
++        true
++    ));
++    assert!(!tool_allowed(
++        "stroke_path",
++        ExecutionMode::Standard,
++        false,
++        false
++    ));
++    assert!(!tool_allowed(
++        "stroke_path",
++        ExecutionMode::Guide,
++        true,
++        false
++    ));
++}
++
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+ pub struct EpochId(pub u64);
+ 
 diff --git a/src/models/brain/mod.rs b/src/models/brain/mod.rs
 index 587581c..9c9c9f6 100644
 --- a/src/models/brain/mod.rs
@@ -4920,7 +5022,7 @@ index 587581c..9c9c9f6 100644
      }
  
 diff --git a/src/models/brain/tools.rs b/src/models/brain/tools.rs
-index 8a93f5c..8da834e 100644
+index 8a93f5c..52b884b 100644
 --- a/src/models/brain/tools.rs
 +++ b/src/models/brain/tools.rs
 @@ -33,6 +33,8 @@ impl FinishOnSuccess {
@@ -4994,7 +5096,7 @@ index 8a93f5c..8da834e 100644
              json!({"shapes":{
                  "type":"array",
                  "description":"1 to 16 overlay shapes; each item supplies one of circle, box, arrow, or label.",
-@@ -206,15 +214,27 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -206,15 +214,37 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          function("clear", &drawing("Clear the annotations."), json!({}), &[]),
          function(
              "semantic_action",
@@ -5021,11 +5123,21 @@ index 8a93f5c..8da834e 100644
 +            block["parameters"]["properties"]["steps"]["items"]["properties"]["drag"] = json!({"type":"object","properties":{"from":target,"to":target},"required":["from","to"]});
 +        }
 +    }
++    // Unspecified is used only for the shared schema lookup; an actual
++    // declaration is filtered to direct mode and existing block opt-in.
++    if cfg!(feature = "jayflow-desktop") && motor != super::MotorMode::Grounded {
++        declarations.push(function(
++            "stroke_path",
++            "Draw connected straight segments in the actual app (not an overlay). With the correct drawing tool selected and visible canvas, provide 2 to 4 points on the same canvas. Each adjacent pair is one separate released drag; at most 3 segments. Stop, review or uncertainty aborts remaining segments; inspect the result before proceeding. Not a goal-completion signal.",
++            json!({"points":{"type":"array","minItems":2,"maxItems":4,"items":{"type":"object","properties":{"point":point},"required":["point"]}}}),
++            &["points"],
++        ));
++    }
 +    declarations
  }
  
  pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
-@@ -353,7 +373,15 @@ fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolEr
+@@ -353,7 +383,15 @@ fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolEr
          return Ok(());
      };
      for step in steps {
@@ -5042,7 +5154,22 @@ index 8a93f5c..8da834e 100644
              if let Some(args) = step.get(name) {
                  check_mode(motor, name, args)?;
              }
-@@ -712,7 +740,7 @@ fn normalize_block_targets(steps: &mut Value, allow_strings: bool) -> Result<(),
+@@ -424,6 +462,14 @@ fn coordinate_pair(query: &str) -> bool {
+ }
+ 
+ fn check_mode(motor: super::MotorMode, name: &str, args: &Value) -> Result<(), ToolError> {
++    if name == "stroke_path"
++        && (!cfg!(feature = "jayflow-desktop") || motor != super::MotorMode::Direct)
++    {
++        return Err(ToolError {
++            error: invalid("Experimental stroke paths require direct motor mode"),
++            code: TARGET_MODE_MISMATCH,
++        });
++    }
+     if motor == super::MotorMode::Grounded {
+         let valid = match name {
+             "action_block" => {
+@@ -712,7 +758,7 @@ fn normalize_block_targets(steps: &mut Value, allow_strings: bool) -> Result<(),
          return Ok(());
      };
      for step in steps {
@@ -5051,7 +5178,52 @@ index 8a93f5c..8da834e 100644
              if let Some(args) = step.get_mut(name) {
                  normalize_action_targets(name, args, allow_strings)?;
              }
-@@ -758,9 +786,26 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+@@ -732,6 +778,44 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+             .ok_or_else(|| invalid(format!("{key} must be a string")))
+     };
+     let action = match name {
++        "stroke_path" => {
++            // A convenience decoder only: the same exact ActionBlock,
++            // elementary admission, verification, Stop and tail abort.
++            let points = args["points"]
++                .as_array()
++                .filter(|p| (2..=4).contains(&p.len()))
++                .ok_or_else(|| invalid("Expected 2 to 4 direct-coordinate points"))?;
++            let targets = points
++                .iter()
++                .map(|v| {
++                    let fields = v
++                        .as_object()
++                        .filter(|o| o.len() == 1)
++                        .and_then(|o| o.get("point"))
++                        .and_then(Value::as_object)
++                        .filter(|o| o.len() == 2 && o.contains_key("x") && o.contains_key("y"))
++                        .ok_or_else(|| invalid("Every point must have exactly x and y"))?;
++                    let p = point(&Value::Object(fields.clone()), "points")?;
++                    if !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y) {
++                        return Err(invalid("Every point must be in [0,1]"));
++                    }
++                    Ok(Target::Point(p))
++                })
++                .collect::<Result<Vec<_>, ModelError>>()?;
++            let mut steps = Vec::with_capacity(targets.len() - 1);
++            for pair in targets.windows(2) {
++                if pair[0] == pair[1] {
++                    return Err(invalid("Adjacent stroke points must differ"));
++                }
++                steps.push(crate::control::ActionBlockStep::Drag {
++                    from: pair[0].clone(),
++                    to: pair[1].clone(),
++                });
++            }
++            return Ok(Update::Block(
++                ActionBlock::new(steps).map_err(|_| invalid("Invalid stroke path"))?,
++            ));
++        }
+         "action_block" => {
+             let mut steps = args["steps"].clone();
+             normalize_block_targets(&mut steps, true)?;
+@@ -758,9 +842,26 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                  changes,
              });
          }
@@ -5079,10 +5251,47 @@ index 8a93f5c..8da834e 100644
                  target: string("target")?,
                  expected_effect: string("expected_effect")?,
              });
-@@ -930,6 +975,49 @@ mod tests {
+@@ -930,6 +1031,86 @@ mod tests {
          );
      }
  
++    #[cfg(feature = "jayflow-desktop")]
++    #[test]
++    fn jayflow_stroke_path_is_only_a_strict_bounded_drag_block() {
++        use super::super::MotorMode;
++        let p = |x, y| json!({"point":{"x":x,"y":y}});
++        let points = vec![p(0.2, 0.3), p(0.4, 0.3), p(0.4, 0.5), p(0.2, 0.5)];
++        let args = json!({"points":points});
++        let (Update::Block(block), finish) =
++            checked(MotorMode::Direct, "stroke_path", args.clone(), false)
++                .unwrap_or_else(|_| panic!("valid path rejected"))
++        else {
++            panic!("not a block")
++        };
++        assert_eq!(finish, FinishOnSuccess::Never);
++        assert_eq!(block.steps().len(), 3);
++        for (i, step) in block.steps().iter().enumerate() {
++            let crate::control::ActionBlockStep::Drag { from, to } = step else {
++                panic!("not a drag")
++            };
++            assert_eq!(json!(from), points[i]);
++            assert_eq!(json!(to), points[i + 1]);
++        }
++        assert!(checked(MotorMode::Grounded, "stroke_path", args.clone(), false).is_err());
++        assert!(checked(MotorMode::Unspecified, "stroke_path", args, false).is_err());
++        for invalid in [
++            json!({"points":[p(0.1,0.2)]}),
++            json!({"points":[p(0.1,0.2),p(0.1,0.2)]}),
++            json!({"points":[p(0.1,0.2),p(1.1,0.2)]}),
++            json!({"points":[p(0.1,0.2),p(0.2,0.2),p(0.3,0.2),p(0.4,0.2),p(0.5,0.2)]}),
++            json!({"points":[p(0.1,0.2),{"query":"toolbar"}]}),
++            json!({"points":[p(0.1,0.2),{"point":{"x":0.2,"y":0.3,"z":0.4}}]}),
++            json!({"points":[p(0.1,0.2),p(0.2,0.3)],"extra":true}),
++        ] {
++            assert!(checked(MotorMode::Direct, "stroke_path", invalid, false).is_err());
++        }
++    }
++
 +    #[cfg(feature = "jayflow-desktop")]
 +    #[test]
 +    fn jayflow_drag_blocks_require_direct_homogeneous_strokes() {
@@ -5129,7 +5338,7 @@ index 8a93f5c..8da834e 100644
      #[test]
      fn annotate_requires_one_to_sixteen_shapes() {
          let shape = json!({"circle":{"center":{"x":0.5,"y":0.5},"radius_px":0.5}});
-@@ -1076,3 +1164,65 @@ mod tests {
+@@ -1076,3 +1257,65 @@ mod tests {
          );
      }
  }

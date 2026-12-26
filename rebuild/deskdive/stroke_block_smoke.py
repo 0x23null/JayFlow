@@ -5,13 +5,15 @@ and Stop-at-review cases; fail if a remaining stroke lands after uncertainty.
 """
 import http.server, json, os, subprocess, sys, tempfile, threading, time
 from pathlib import Path
-from stroke_block_fixture import fixture_1, foreground, read_json, STROKES
+from stroke_block_fixture import fixture_1, foreground, read_json, STROKES, PATH_STROKES
 from desktop_smoke import local_env, terminate
 from model_pipeline_smoke import daemon_status, read_events
 from wire_frame_probe import frame_receipt
 
-def run(exe, root, case):
-    title, marker, geom, script = fixture_1(root)
+def run(exe, root, case, connected=False):
+    title, marker, geom, script = fixture_1(root, connected=connected)
+    strokes=PATH_STROKES if connected else STROKES
+    tool_name="stroke_path" if connected else "action_block"
     if case=="unconfirmed":
         # Deliberately suppress ink for the first released mouse stroke only.
         # Native counts still update, so a tail dispatch cannot hide.
@@ -20,7 +22,7 @@ def run(exe, root, case):
         if s.count(orig)!=2:raise RuntimeError("unexpected fixture drawing code")
         script.write_text(s.replace(orig,"if($state.down -ne 1){$g.DrawLine($pen,$state.x,$state.y,$e.X,$e.Y)};$pen.Dispose()"),encoding="utf-8")
     env=local_env(root)
-    result={"scope":"actual_synthetic_stroke_block_with_scripted_gemini_wire","real_model_test":"NOT_RUN",
+    result={"scope":"actual_synthetic_stroke_path_alias_with_scripted_gemini_wire" if connected else "actual_synthetic_stroke_block_with_scripted_gemini_wire","real_model_test":"NOT_RUN",
             "case":case,"fixture_ready":False,"owner_verified":False,"owner_stopped":False,
             "provider_calls":0,"blocks_received":[],"fixture_exact":False,"no_gap":False}
     form=owner=server=prompt_proc=None
@@ -39,7 +41,7 @@ def run(exe, root, case):
         return (v.get("down")==n and v.get("up")==n and v.get("moves",0)>=n
                 and v.get("ink")==[i<drawn for i in range(5)] and v.get("stray") is False
                 and len(endpoints)==n and all(len(e)==4 and all(abs(v-t)<=2 for v,t in zip(e,(*a,*b)))
-                    for e,(a,b) in zip(endpoints,STROKES[:n])))
+                    for e,(a,b) in zip(endpoints,strokes[:n])))
     def exact(n,drawn=None):
         return snapshot_exact(ink(),n,drawn)
     def stable_exact(n,drawn,label):
@@ -76,13 +78,15 @@ def run(exe, root, case):
         if not (0<x<g["w"]-1 and 0<y<g["h"]-1): raise ValueError("outside fixture")
         return {"point_1000":{"x":round(1000*(g["x"]+x-g["vx"])/(g["vw"]-1)),
                               "y":round(1000*(g["y"]+y-g["vy"])/(g["vh"]-1))}}
-    def steps(start,end):
-        return [{"drag":{"from":point(a),"to":point(b)}} for a,b in STROKES[start:end]]
+    def action_args(start,end):
+        if connected:
+            return {"points":[point(strokes[start][0])]+[point(b) for a,b in strokes[start:end]]}
+        return {"steps":[{"drag":{"from":point(a),"to":point(b)}} for a,b in strokes[start:end]]}
     def response_receipt(messages, ident):
         for msg in messages:
             for part in msg.get("parts",[]):
                 fr=part.get("functionResponse",{})
-                if fr.get("id")==ident and fr.get("name")=="action_block":
+                if fr.get("id")==ident and fr.get("name")==tool_name:
                     return fr.get("response",{}).get("result")
         return None
 
@@ -103,13 +107,19 @@ def run(exe, root, case):
                     previous_frame,cat,latest=frame_receipt(messages,previous_frame)
                     result.setdefault("frame_receipts",[]).append(cat)
                     declarations=[x for g in body.get("tools",[]) for x in g.get("functionDeclarations",[])]
-                    block=next((x for x in declarations if x.get("name")=="action_block"),{})
-                    fields=block.get("parameters",{}).get("properties",{}).get("steps",{}).get("items",{}).get("properties",{}).get("drag",{}).get("properties",{})
-                    if not latest or not all(fields.get(f,{}).get("required")==["point_1000"] for f in ("from","to")):
+                    block=next((x for x in declarations if x.get("name")==tool_name),{})
+                    properties=block.get("parameters",{}).get("properties",{})
+                    if connected:
+                        fields=properties.get("points",{})
+                        valid=(fields.get("maxItems")==4 and fields.get("minItems")==2 and fields.get("items",{}).get("required")==["point_1000"])
+                    else:
+                        fields=properties.get("steps",{}).get("items",{}).get("properties",{}).get("drag",{}).get("properties",{})
+                        valid=all(fields.get(f,{}).get("required")==["point_1000"] for f in ("from","to"))
+                    if not latest or not valid:
                         self.send_error(409);return
                     if stage==0:
                         if not owned() or not exact(0):self.send_error(409);return
-                        part={"thoughtSignature":"fixture-signature","functionCall":{"id":"block-1","name":"action_block","args":{"steps":steps(0,3)}}}
+                        part={"thoughtSignature":"fixture-signature","functionCall":{"id":"block-1","name":tool_name,"args":action_args(0,3)}}
                         stage=1
                     else:
                         receipt=response_receipt(messages,f"block-{stage}")
@@ -126,7 +136,7 @@ def run(exe, root, case):
                             if outcome.get("status")!="completed" or outcome.get("completed_steps")!=(3 if stage==1 else 2) or not owned() or not exact(expected):
                                 self.send_error(409);return
                             if stage==1:
-                                part={"thoughtSignature":"fixture-signature","functionCall":{"id":"block-2","name":"action_block","args":{"steps":steps(3,5)}}};stage=2
+                                part={"thoughtSignature":"fixture-signature","functionCall":{"id":"block-2","name":tool_name,"args":action_args(3,5)}};stage=2
                             else:
                                 part={"text":"Synthetic fixture complete."};stage=3
                         else:self.send_error(409);return
@@ -138,7 +148,12 @@ def run(exe, root, case):
     try:
         form=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(script)],
                               stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        for _ in range(30):
+        # Cold PowerShell/WinForms setup can take longer on a new CI host.
+        # This waits only for the freshly owned blank fixture before starting
+        # the provider/owner. Never retry a dispatched stroke or accept a
+        # wrong title, PID, geometry or blank-state marker.
+        started=time.monotonic()
+        for _ in range(90):
             geometry=read_json(geom)
             title_exact,pid_exact=foreground(title,form.pid)
             alive=form.poll() is None
@@ -148,9 +163,15 @@ def run(exe, root, case):
             result["fixture_predicates"]={"process_alive":alive,"exact_foreground_title":title_exact,
                 "exact_foreground_pid":pid_exact,"marker_valid":marker_valid,
                 "blank_ink_exact":blank_exact,"geometry_valid":geometry is not None,"geometry_ok":geometry_ok}
+            try:
+                phase=(root/"fixture-stage.txt").read_text(encoding="utf-8").strip()
+            except (OSError,UnicodeError):phase="unavailable"
+            result["fixture_launch_stage"]=phase if phase in {"started","assemblies-loaded","dpi-ready","form-ready","shown","ready"} else "unavailable"
             if alive and title_exact and pid_exact and blank_exact and geometry_ok:
                 result["fixture_ready"]=True;break
+            if not alive:break
             time.sleep(.5)
+        result["fixture_preflight_ms"]=round((time.monotonic()-started)*1000)
         if not result["fixture_ready"]:
             result["blocked_phase"]="fixture_preflight"
             raise RuntimeError("fixture blocked")
@@ -255,4 +276,4 @@ if __name__=="__main__":
     case=sys.argv[2]
     if case not in {"positive","unconfirmed","stop_review"}:raise SystemExit("Invalid case")
     with tempfile.TemporaryDirectory(prefix="jayflow-stroke-block-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),case):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),case,connected="--path" in sys.argv[3:]):raise SystemExit(2)
