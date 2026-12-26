@@ -169,6 +169,7 @@ $g.Dispose();$bmp.Dispose()
                 size=int(self.headers.get("Content-Length","0"))
                 expected_path="/v1beta/models/fixture-model:generateContent" if gemini_grid else "/v1/responses" if responses_wire else "/v1/messages" if anthropic_wire else "/v1/chat/completions"
                 if self.path!=expected_path or not 0<size<=12*1024*1024:
+                    if anthropic_wire:report["anthropic_rejection"]={"stage":stage,"reason":"path_or_size"}
                     self.send_error(400);return
                 body=json.loads(self.rfile.read(size))
                 if gemini_grid:
@@ -210,20 +211,27 @@ $g.Dispose();$bmp.Dispose()
                     messages=body.get("messages",[])
                     names={x.get("name") for x in body.get("tools",[])}
                     if self.headers.get("anthropic-version")!="2023-06-01":
+                        report["anthropic_rejection"]={"stage":stage,"reason":"version"}
                         self.send_error(400);return
                     if stage:
                         parts=[x for msg in messages if isinstance(msg.get("content"),list) for x in msg["content"]]
                         previous=[x for x in parts if x.get("type")=="tool_use" and x.get("id")==f"stroke-{stage}"]
                         signed=[x for x in parts if x.get("type")=="thinking" and x.get("signature")==f"fixture-signature-{stage}"]
-                        if (len(previous)!=1 or previous[0].get("name")!="drag" or
-                            previous[0].get("input")!={"from":norm(STROKES[stage-1][0]),"to":norm(STROKES[stage-1][1])} or
-                            len(signed)!=1 or signed[0].get("thinking")!="fixture-reasoning"):
+                        call_exact=(len(previous)==1 and previous[0].get("name")=="drag" and
+                            previous[0].get("input")=={"from":norm(STROKES[stage-1][0]),"to":norm(STROKES[stage-1][1])})
+                        thinking_exact=len(signed)==1 and signed[0].get("thinking")==f"fixture-reasoning-{stage}"
+                        if not call_exact or not thinking_exact:
+                            # Never log raw input, thought, signatures or screenshots.
+                            report["anthropic_rejection"]={"stage":stage,"reason":"exact_replay",
+                                "call_count":len(previous),"signed_count":len(signed),
+                                "call_exact":call_exact,"thinking_exact":thinking_exact}
                             self.send_error(400);return
                 else:
                     messages=body.get("messages",[])
                     names={x.get("function",{}).get("name") for x in body.get("tools",[])}
                 with lock:
                     if nonce not in json.dumps(messages) or "drag" not in names:
+                        if anthropic_wire:report["anthropic_rejection"]={"stage":stage,"reason":"prompt_or_tool"}
                         self.send_error(400);return
                     report["prompt_reached_provider"]=True
                     if stage:
@@ -268,9 +276,12 @@ $g.Dispose();$bmp.Dispose()
                                      {"type":"content_block_stop","index":0}]
                         else:
                             records=[
-                                {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"fixture-reasoning","signature":f"fixture-signature-{stage}"}},
+                                {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}},
+                                {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":f"fixture-reasoning-{stage}"}},
+                                {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":f"fixture-signature-{stage}"}},
                                 {"type":"content_block_stop","index":0},
-                                {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":f"stroke-{stage}","name":"drag","input":args}},
+                                {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":f"stroke-{stage}","name":"drag","input":{}}},
+                                {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":json.dumps(args)}},
                                 {"type":"content_block_stop","index":1}
                             ]
                         records.append({"type":"message_stop"})
@@ -282,7 +293,8 @@ $g.Dispose();$bmp.Dispose()
                         wire=("".join("data: "+json.dumps(c)+"\n\n" for c in chunks)+"data: [DONE]\n\n").encode()
                         content_type="text/event-stream"
                 self.send_response(200);self.send_header("Content-Type",content_type);self.send_header("Content-Length",str(len(wire)));self.end_headers();self.wfile.write(wire)
-            except (ValueError,OSError,TypeError,KeyError,IndexError,AttributeError):
+            except (ValueError,OSError,TypeError,KeyError,IndexError,AttributeError) as exc:
+                if anthropic_wire:report["anthropic_rejection"]={"stage":stage,"reason":type(exc).__name__}
                 self.send_error(400)
 
     try:
