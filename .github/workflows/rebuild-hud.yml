@@ -267,7 +267,7 @@ jobs:
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         shell: pwsh
         run: |
-          if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Disposable CI only.' }
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub-hosted CI only.' }
           $edgePolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
           New-Item -Path $edgePolicy -Force | Out-Null
           $settings = @{

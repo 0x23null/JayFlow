@@ -295,20 +295,26 @@ TITLE_KEYWORDS=("welcome","sign in","new tab","set up","restore","privacy","acce
 UIA_KEYWORDS=("welcome","sign in","start without","complete setup","confirm","continue","privacy","personalize","import","get started","not now","accept","close","new tab","address and search bar","microsoft edge","jayflow")
 ALLOWED_BROWSER_CLASSES={"Chrome_WidgetWin_1","Chrome_WidgetWin_0","MozillaWindowClass","IEFrame"}
 ALLOWED_LEDGER_ACTUATION_KEYS={"dispatch","refusal","reason","code","kind","action","observation_id","origin","step","error"}
-ALLOWED_LEDGER_FACT_KINDS={"turn_opened","turn_closed","actuation_settled","verification_settled","review_opened","review_settled","pause_entered","error_recorded","stop_requested","gap"}
+ALLOWED_REFUSAL_CODES={"confirmation_unavailable","policy_denied","policy_unavailable","stale_target","entry_evidence_required","protected_entry","preflight_unavailable","input_unavailable","elevated_target","adapter_unavailable","observation_expired","stream_stalled","surface_revoked","stale_context"}
+ALLOWED_LEDGER_FACT_KINDS={"turn_opened","observation_published","view_delivered","action_proposed","policy_evaluated","review_settled","actuation_settled","verification_settled","input_state_changed","intervention","session_resumed","authority_revoked","exchange_bound","turn_closed","gap"}
+ALLOWED_POLICY_REASONS={"app_not_allowed","url_host_not_allowed","action_not_allowed","identity_unavailable","protected_entry","entry_evidence_required","external_denied","evaluator_unavailable","expired"}
 
 
 def gui_failure_category(reason):
     text=str(reason or "").strip().lower()
     if not text:return "empty"
+    if text in ALLOWED_REFUSAL_CODES:return text
+    norm=text.replace("_"," ")
     for needle,cat in (
         ("stale target","stale_target"),("staletarget","stale_target"),("target changed","stale_target"),
         ("stale context","stale_context"),("stalecontext","stale_context"),("stale observation","stale_context"),
         ("protected","protected_entry"),("password","protected_entry"),
         ("entry evidence","entry_evidence_required"),("entryevidencerequired","entry_evidence_required"),("unknown focus","entry_evidence_required"),
         ("policy","policy_denied"),("denied","policy_denied"),
-        ("input unavailable","input_unavailable"),("inputunavailable","input_unavailable"),("sendinput","input_unavailable"),("elevated","input_unavailable"),
+        ("elevated target","elevated_target"),("elevated","input_unavailable"),
+        ("input unavailable","input_unavailable"),("inputunavailable","input_unavailable"),("sendinput","input_unavailable"),
         ("preflight","preflight_unavailable"),
+        ("adapter unavailable","adapter_unavailable"),("stream stalled","stream_stalled"),
         ("confirmation","confirmation_or_review_unavailable"),("review","confirmation_or_review_unavailable"),
         ("surface","surface_revoked"),("expired","observation_expired"),
         ("no longer a browser","not_browser"),("contradicted","contradicted"),
@@ -317,7 +323,7 @@ def gui_failure_category(reason):
         ("foreground","window_or_focus"),("focus","window_or_focus"),("window","window_or_focus"),
         ("chord","key_or_unsupported"),("unsupported","key_or_unsupported"),("key","key_or_unsupported"),
     ):
-        if needle in text:return cat
+        if needle in norm:return cat
     return "other"
 
 
@@ -326,16 +332,34 @@ def safe_ledger_summary(events):
     opened=[e["fact"]["turn_opened"].get("origin") for e in events if "turn_opened" in e.get("fact",{})]
     closed=[e["fact"]["turn_closed"].get("outcome") for e in events if "turn_closed" in e.get("fact",{}) and len(opened)==1 and e["fact"]["turn_closed"].get("origin")==opened[0]]
     fact_kinds=[]
+    policy_decisions=[]
+    interventions=[]
     for e in events[:32]:
         fact=e.get("fact",{})
         if isinstance(fact,dict) and len(fact)==1:
             k=next(iter(fact))
             fact_kinds.append(k if k in ALLOWED_LEDGER_FACT_KINDS else "other")
+            val=fact[k]
+            if k=="policy_evaluated" and isinstance(val,dict):
+                dec=val.get("decision")
+                if dec=="pass":policy_decisions.append("pass")
+                elif isinstance(dec,dict) and "require_review" in dec:policy_decisions.append("require_review")
+                elif isinstance(dec,dict) and "deny" in dec:
+                    r=dec["deny"]
+                    policy_decisions.append("deny:"+(r if r in ALLOWED_POLICY_REASONS else "other"))
+                else:policy_decisions.append("other")
+            elif k=="intervention" and isinstance(val,dict):
+                ik=val.get("kind")
+                if isinstance(ik,str) and 0<len(ik)<=32 and ik.isascii() and all(c.islower() or c=="_" for c in ik):
+                    interventions.append(ik)
+                else:interventions.append("other")
     return {
         "dispatch_categories":[a.get("dispatch") if a.get("dispatch") in ("dispatched","not_dispatched","partial","uncertain","already_satisfied") else "other" for a in acts],
         "ledger_actuation_keys":sorted({k for a in acts for k in a.keys() if k in ALLOWED_LEDGER_ACTUATION_KEYS}),
         "ledger_refusals":[gui_failure_category(a.get("refusal") or a.get("reason") or a.get("code") or a.get("error") or "") for a in acts if any(k in a for k in ("refusal","reason","code","error"))],
         "ledger_verification":[v.get("disposition") if v.get("disposition") in {"confirmed","contradicted","uncertain","unavailable","not_requested"} else "other" for e in events if (v:=e.get("fact",{}).get("verification_settled"))],
+        "ledger_policy_decisions":policy_decisions,
+        "ledger_interventions":interventions,
         "ledger_fact_kinds":fact_kinds,
         "no_gap":not any("gap" in e.get("fact",{}) for e in events),
         "terminal_outcome":closed[0] if len(closed)==1 and closed[0] in {"completed","planned","cancelled","stopped","failed","applied_unverified"} else "missing_or_ambiguous",
@@ -981,7 +1005,7 @@ const intervalPair=setInterval(()=>{{
                         if status not in {"verified","executed","applied_unverified"}:
                             self.send_error(409);return
                         # A native dispatch receipt alone is not page success.
-                        deadline=time.monotonic()+8
+                        deadline=time.monotonic()+(25 if not warm else 12)
                         while time.monotonic()<deadline:
                             report["page_requested"]=got_page.is_set()
                             pid=proven_page_pid()
