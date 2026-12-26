@@ -131,6 +131,18 @@ jobs:
       - name: Build actual Windows native executable with desktop setup (not released)
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive
+      - name: Verify named native button exact positive and safe refusals in owned WinForms
+        continue-on-error: true
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach($case in @('unique','duplicate','disabled','hidden','missing')) {
+            python jayflow/rebuild/deskdive/named_button_fixture_smoke.py engine/target/debug/deskdive.exe $case
+            if($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          if($failed){throw 'One or more named button cases failed; inspect each independent result'}
       - name: Verify actual setup dialog and no-model resident desktop startup
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
