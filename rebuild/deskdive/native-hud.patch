@@ -2120,10 +2120,10 @@ index d81c933..4bab939 100644
          let before = observation(1, &[]);
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
-index 0000000..a85fe71
+index 0000000..5465c37
 --- /dev/null
 +++ b/src/jayflow_setup.rs
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,581 @@
 +//! Experimental JayFlow native setup. No live provider calls happen here.
 +//! Credentials are session-only, never passed through argv or environment and
 +//! never serialized. The actual existing Owner still controls all desktop input.
@@ -2245,7 +2245,7 @@ index 0000000..a85fe71
 +                if !key.expose().trim().is_empty()
 +                    && !key.expose().chars().any(char::is_control) =>
 +            {
-+                Some(key)
++                Some(SecretValue::new(key.expose().trim()))
 +            }
 +            (true, _) => {
 +                return Err(ModelError::Config(
@@ -2281,29 +2281,56 @@ index 0000000..a85fe71
 +
 +// These flags are set only by the native GUI entry point, never by a model
 +// or IPC command. The idle GUI has no hosted route and no API credential.
-+static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
-+static GUI_IDLE: AtomicBool = AtomicBool::new(false);
-+static SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
++struct GuiHandoff {
++    active: AtomicBool,
++    idle: AtomicBool,
++    settings_requested: AtomicBool,
++}
++impl GuiHandoff {
++    const fn new() -> Self {
++        Self {
++            active: AtomicBool::new(false),
++            idle: AtomicBool::new(false),
++            settings_requested: AtomicBool::new(false),
++        }
++    }
++    fn enter_gui(&self, idle: bool) {
++        self.idle.store(idle, Ordering::Release);
++        self.active.store(true, Ordering::Release);
++    }
++    fn gui_active(&self) -> bool {
++        self.active.load(Ordering::Acquire)
++    }
++    fn gui_idle(&self) -> bool {
++        self.idle.load(Ordering::Acquire)
++    }
++    fn request_settings(&self) {
++        if self.gui_active() {
++            self.settings_requested.store(true, Ordering::Release);
++        }
++    }
++    fn take_settings_request(&self) -> bool {
++        self.settings_requested.swap(false, Ordering::AcqRel)
++    }
++}
++static GUI_HANDOFF: GuiHandoff = GuiHandoff::new();
 +
 +pub fn enter_gui(idle: bool) {
-+    GUI_IDLE.store(idle, Ordering::Release);
-+    GUI_ACTIVE.store(true, Ordering::Release);
++    GUI_HANDOFF.enter_gui(idle);
 +}
 +pub fn gui_active() -> bool {
-+    GUI_ACTIVE.load(Ordering::Acquire)
++    GUI_HANDOFF.gui_active()
 +}
 +pub fn gui_idle() -> bool {
-+    GUI_IDLE.load(Ordering::Acquire)
++    GUI_HANDOFF.gui_idle()
 +}
 +
 +/// Called by the resident's local panel only after input/Owner stopped.
 +pub fn request_settings() {
-+    if gui_active() {
-+        SETTINGS_REQUESTED.store(true, Ordering::Release);
-+    }
++    GUI_HANDOFF.request_settings();
 +}
 +pub fn take_settings_request() -> bool {
-+    SETTINGS_REQUESTED.swap(false, Ordering::AcqRel)
++    GUI_HANDOFF.take_settings_request()
 +}
 +
 +pub fn reopen(settings: bool) -> Result<(), &'static str> {
@@ -2532,6 +2559,123 @@ index 0000000..a85fe71
 +    }
 +
 +    #[test]
++    fn jayflow_setup_trims_pasted_key_and_preserves_control_rejection() {
++        let (_, bound) = Choice {
++            provider: Provider::Gemini,
++            model: "synthetic-test-model".into(),
++            key: Some(SecretValue::new("  synthetic-not-a-real-secret  ")),
++        }
++        .into_config()
++        .unwrap();
++        assert_eq!(
++            bound.key.as_ref().unwrap().expose(),
++            "synthetic-not-a-real-secret"
++        );
++        for invalid in ["  ", "synthetic\nsecret", "\tsecret"] {
++            let result = Choice {
++                provider: Provider::Gemini,
++                model: "synthetic-test-model".into(),
++                key: Some(SecretValue::new(invalid)),
++            }
++            .into_config();
++            assert!(result.is_err());
++        }
++    }
++
++    // The session static lives for a single resident process. Reset on
++    // entry and unwind. The Windows setup suite uses --test-threads=1.
++    #[test]
++    fn jayflow_setup_session_store_is_bound_and_fail_closed() {
++        struct Reset;
++        impl Drop for Reset {
++            fn drop(&mut self) {
++                clear_session();
++            }
++        }
++        clear_session();
++        let _reset = Reset;
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("synthetic-credentials.env");
++        let store = SessionStore::new(EnvFileStore::new(path.clone()));
++        let (app, bound) = Choice {
++            provider: Provider::Gemini,
++            model: "synthetic-test-model".into(),
++            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
++        }
++        .into_config()
++        .unwrap();
++        let selected = &app.providers["jayflow"];
++        assert!(store.resolve(selected).is_err());
++        assert!(
++            store
++                .store(SESSION_REF, &SecretValue::new("synthetic-denied"))
++                .is_err()
++        );
++        assert!(!path.exists());
++        *SESSION.lock().unwrap() = Some(bound);
++        let (key, source) = store.resolve(selected).unwrap();
++        assert_eq!(source, SecretSource::SessionOnly);
++        assert_eq!(
++            key.as_ref().unwrap().expose(),
++            "synthetic-not-a-real-secret"
++        );
++        let mut mismatch = selected.clone();
++        mismatch.model = Some("other-model".into());
++        assert!(store.resolve(&mismatch).is_err());
++        mismatch = selected.clone();
++        mismatch.credential_name = Some("other-reference".into());
++        assert!(store.resolve(&mismatch).is_err());
++        mismatch = selected.clone();
++        mismatch.endpoint = Some("https://example.invalid".into());
++        assert!(store.resolve(&mismatch).is_err());
++        assert!(
++            store
++                .store(SESSION_REF, &SecretValue::new("synthetic-denied"))
++                .is_err()
++        );
++        assert!(!path.exists());
++        store.remove(SESSION_REF).unwrap();
++        assert!(store.resolve(selected).is_err());
++        assert!(!path.exists());
++        let (_, bound) = Choice {
++            provider: Provider::Gemini,
++            model: "synthetic-test-model".into(),
++            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
++        }
++        .into_config()
++        .unwrap();
++        *SESSION.lock().unwrap() = Some(bound);
++        clear_session();
++        assert!(store.resolve(selected).is_err());
++        assert!(!path.exists());
++    }
++
++    #[test]
++    fn jayflow_setup_gui_handoff_is_local_and_one_shot() {
++        // Exercise the exact implementation, not the singleton, so the
++        // layout tests cannot see an active/idle GUI during parallel tests.
++        let handoff = GuiHandoff::new();
++        assert!(!handoff.gui_active());
++        assert!(!handoff.gui_idle());
++        handoff.request_settings();
++        assert!(!handoff.take_settings_request());
++        handoff.enter_gui(true);
++        assert!(handoff.gui_active());
++        assert!(handoff.gui_idle());
++        assert!(!handoff.take_settings_request());
++        handoff.request_settings();
++        handoff.request_settings();
++        assert!(handoff.take_settings_request());
++        assert!(!handoff.take_settings_request());
++        handoff.enter_gui(false);
++        assert!(handoff.gui_active());
++        assert!(!handoff.gui_idle());
++        handoff.request_settings();
++        assert!(handoff.take_settings_request());
++        assert!(!handoff.take_settings_request());
++    }
++
++    #[test]
 +    fn jayflow_setup_hosted_requires_key() {
 +        assert!(
 +            Choice {
@@ -2563,7 +2707,7 @@ index 0000000..a85fe71
 +}
 diff --git a/src/jayflow_setup/win32.rs b/src/jayflow_setup/win32.rs
 new file mode 100644
-index 0000000..92728e3
+index 0000000..fca08a8
 --- /dev/null
 +++ b/src/jayflow_setup/win32.rs
 @@ -0,0 +1,409 @@
@@ -2885,7 +3029,7 @@ index 0000000..92728e3
 +                    return 0;
 +                }
 +                // Key is never displayed, inserted into a command line, or saved.
-+                let key = provider.hosted().then(|| SecretValue::new(key.as_str()));
++                let key = provider.hosted().then(|| SecretValue::new(key.trim()));
 +                unsafe {
 +                    SetWindowTextW(state.key, w!(""));
 +                }
