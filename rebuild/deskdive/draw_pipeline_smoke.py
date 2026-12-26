@@ -136,10 +136,13 @@ $g.Dispose();$bmp.Dispose()
                     # exists in this disposable fixture. Preserve bounded
                     # engine reasons to distinguish target/guard/review errors.
                     verdict=data.get("verdict")
+                    kind=next(iter(verdict),None) if isinstance(verdict,dict) else None
+                    detail=verdict.get(kind,{}) if kind else {}
                     return {"status":status if status in {"verified","executed","applied_unverified","failed","nack","planned"} else "unknown",
                             "code":str(data.get("code",""))[:100],
                             "reason":str(data.get("reason",""))[:200],
-                            "verdict":next(iter(verdict),None) if isinstance(verdict,dict) else None}
+                            "verdict":kind,
+                            "verdict_reason":str(detail.get("reason",""))[:200] if isinstance(detail,dict) else ""}
         return {"status":"missing","code":"","reason":"","verdict":None}
 
     class Model(http.server.BaseHTTPRequestHandler):
@@ -162,7 +165,7 @@ $g.Dispose();$bmp.Dispose()
                         token=info["status"]
                         entry={"step":stage,"engine_status":token,"native_ink_exact":exact(stage),
                                "fixture_foreground":active_title(title),
-                               "engine_code":info["code"],"engine_reason":info["reason"],"engine_verdict":info["verdict"]}
+                               "engine_code":info["code"],"engine_reason":info["reason"],"engine_verdict":info["verdict"],"engine_verdict_reason":info.get("verdict_reason","")}
                         report["steps"].append(entry)
                         if token not in {"verified","executed","applied_unverified"} or not entry["native_ink_exact"] or not entry["fixture_foreground"]:
                             self.send_error(409);return

@@ -216,6 +216,23 @@ index 98a82e6..893c192 100644
                              progress = Some(gate::ActionProgress::Compared(made_progress));
                          }
                      }
+diff --git a/src/control/owner/feedback.rs b/src/control/owner/feedback.rs
+index 7971788..2de99e1 100644
+--- a/src/control/owner/feedback.rs
++++ b/src/control/owner/feedback.rs
+@@ -401,6 +401,12 @@ impl DesktopBackend for ActionFeedback {
+         self.desktop.release_all_inputs()
+     }
+ 
++    // Forward read-only release evidence through the visual feedback wrapper.
++    // Unknown input state must never be treated as released.
++    fn held_inputs(&self) -> Option<crate::control::HeldInputs> {
++        self.desktop.held_inputs()
++    }
++
+     fn capabilities(&self) -> Capabilities {
+         self.desktop.capabilities()
+     }
 diff --git a/src/control/owner/ledger.rs b/src/control/owner/ledger.rs
 index c8c7215..c490d24 100644
 --- a/src/control/owner/ledger.rs
@@ -428,7 +445,7 @@ index de124dc..42aa8e5 100644
          capture_request: Default::default(),
          client_frame: false,
 diff --git a/src/control/work.rs b/src/control/work.rs
-index 34e1a81..bdcb145 100644
+index 34e1a81..9454da6 100644
 --- a/src/control/work.rs
 +++ b/src/control/work.rs
 @@ -63,6 +63,8 @@ pub(super) struct Work {
@@ -458,26 +475,32 @@ index 34e1a81..bdcb145 100644
          Ok(())
      }
  
-@@ -1192,6 +1195,18 @@ impl Work {
+@@ -1192,6 +1195,24 @@ impl Work {
              Err(failure) => return Ok(failure),
          };
          let observation_id = after.observation_id;
-+        let local_drag_evidence = self.binding.kind == SurfaceKind::Native
-+            && self.desktop.binding() == self.binding
-+            && self.desktop.held_inputs().is_some_and(|held| held.clear())
-+            && self.attempt.as_ref().is_some_and(|attempt| {
++        let drag_evidence = self.drag_path.map(|(from, to)| {
++            if self.binding.kind != SurfaceKind::Native || self.desktop.binding() != self.binding {
++                return Err("native_binding_changed");
++            }
++            if !self.desktop.held_inputs().is_some_and(|held| held.clear()) {
++                return Err("release_state_unavailable");
++            }
++            if !self.attempt.as_ref().is_some_and(|attempt| {
 +                let p = attempt.progress.lock().unwrap();
 +                p.dispatch == DispatchDisposition::Dispatched
 +                    && p.last_completed_at
 +                        .is_some_and(|at| after.captured_at >= at)
-+            })
-+            && self
-+                .drag_path
-+                .is_some_and(|(from, to)| crate::frame::thin_drag_trace(&before, &after, from, to));
++            }) {
++                return Err("fresh_dispatch_evidence_unavailable");
++            }
++            crate::frame::thin_drag_trace(&before, &after, from, to)
++        });
++        let local_drag_evidence = matches!(drag_evidence, Some(Ok(())));
          let check = Check {
              target_roi,
              before,
-@@ -1200,7 +1215,7 @@ impl Work {
+@@ -1200,7 +1221,7 @@ impl Work {
              predicate,
              stop_condition: None,
          };
@@ -486,7 +509,7 @@ index 34e1a81..bdcb145 100644
              native::verify_focused_window_id(&check.after, expected_id)
          } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
              && native::focused(&check.after, target)
-@@ -1223,6 +1238,14 @@ impl Work {
+@@ -1223,6 +1244,21 @@ impl Work {
                  }
              }
          };
@@ -497,11 +520,18 @@ index 34e1a81..bdcb145 100644
 +                    reason: "Observed pixel change along the dispatched drag path".into(),
 +                };
 +            }
++        } else if let (Some(Err(category)), Verdict::Uncertain { reason }) =
++            (drag_evidence, &mut verdict)
++        {
++            // Bounded reason codes only; never include frame or app content.
++            reason.push_str(" (drag path: ");
++            reason.push_str(category);
++            reason.push(')');
 +        }
          Ok(ResultMsg::Verified(Evidence {
              observation_id,
              verdict,
-@@ -1235,7 +1258,10 @@ impl execution::Attempt {
+@@ -1235,7 +1271,10 @@ impl execution::Attempt {
      fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
          use DispatchDisposition::*;
          match result {
@@ -514,10 +544,10 @@ index 34e1a81..bdcb145 100644
                  self.refuse(*code);
                  if sent {
 diff --git a/src/frame.rs b/src/frame.rs
-index d81c933..b90937d 100644
+index d81c933..4bab939 100644
 --- a/src/frame.rs
 +++ b/src/frame.rs
-@@ -498,6 +498,80 @@ pub(crate) fn compare_roi(
+@@ -498,6 +498,91 @@ pub(crate) fn compare_roi(
      }
  }
  
@@ -530,11 +560,13 @@ index d81c933..b90937d 100644
 +    after: &Observation,
 +    from: (i32, i32),
 +    to: (i32, i32),
-+) -> bool {
++) -> Result<(), &'static str> {
 +    let (Some(a), Some(b)) = (&before.active_window, &after.active_window) else {
-+        return false;
++        return Err("foreground_unknown");
 +    };
-+    let Some(bounds) = a.bounds else { return false };
++    let Some(bounds) = a.bounds else {
++        return Err("foreground_bounds_unknown");
++    };
 +    if a.id.is_empty()
 +        || a.id != b.id
 +        || a.app.is_none()
@@ -546,10 +578,14 @@ index d81c933..b90937d 100644
 +        || !bounds.contains(from.0, from.1)
 +        || !bounds.contains(to.0, to.1)
 +        || before.observation_id == after.observation_id
-+        || compare_roi(before, after, before.bounds, CaretContext::Public)
-+            != RoiComparison::CursorFlickerOnly
 +    {
-+        return false;
++        return Err("foreground_or_scope_changed");
++    }
++    match compare_roi(before, after, before.bounds, CaretContext::Public) {
++        RoiComparison::CursorFlickerOnly => {}
++        RoiComparison::Unchanged => return Err("pixels_unchanged"),
++        RoiComparison::MeaningfulChange => return Err("not_thin_only"),
++        RoiComparison::Inconclusive => return Err("geometry_changed"),
 +    }
 +    let point = |(x, y)| {
 +        frame_roi(
@@ -564,11 +600,11 @@ index d81c933..b90937d 100644
 +        .map(|(x, y, _, _)| (f64::from(x), f64::from(y)))
 +    };
 +    let (Some((ax, ay)), Some((bx, by))) = (point(from), point(to)) else {
-+        return false;
++        return Err("endpoint_mapping_failed");
 +    };
 +    // A small caret or pointer-sized change cannot establish a long path.
 +    if (bx - ax).hypot(by - ay) < 18. {
-+        return false;
++        return Err("path_too_short");
 +    }
 +    let mut hits = [false; 9];
 +    let size = before.frame.dimensions();
@@ -590,15 +626,20 @@ index d81c933..b90937d 100644
 +            })
 +        });
 +    }
-+    hits.iter().filter(|&&hit| hit).count() >= 7
++    if hits.iter().filter(|&&hit| hit).count() >= 7
 +        && hits[..2].iter().any(|&hit| hit)
 +        && hits[7..].iter().any(|&hit| hit)
++    {
++        Ok(())
++    } else {
++        Err("path_samples_missing")
++    }
 +}
 +
  /// Map inclusive source pixel endpoints into a possibly reduced capture.
  pub(crate) fn frame_roi(obs: &Observation, roi: Rect) -> Option<(u32, u32, u32, u32)> {
      fn axis(origin: i32, length: u32, start: i32, size: u32, pixels: u32) -> Option<(u32, u32)> {
-@@ -566,6 +640,48 @@ mod tests {
+@@ -566,6 +651,43 @@ mod tests {
          FrameGate::default().compare_roi(before, after, ROI)
      }
  
@@ -615,33 +656,28 @@ index d81c933..b90937d 100644
 +        before.active_window = Some(window.clone());
 +        let mut aligned = observation(2, &[(50, 50, 1, 30)]);
 +        aligned.active_window = Some(window.clone());
-+        assert!(thin_drag_trace(&before, &aligned, (50, 50), (50, 79)));
++        assert!(thin_drag_trace(&before, &aligned, (50, 50), (50, 79)).is_ok());
 +        let mut off_path = observation(2, &[(55, 50, 1, 30)]);
 +        off_path.active_window = Some(window.clone());
-+        assert!(!thin_drag_trace(&before, &off_path, (50, 50), (50, 79)));
++        assert!(thin_drag_trace(&before, &off_path, (50, 50), (50, 79)).is_err());
 +        let mut blot = observation(2, &[(50, 65, 1, 8)]);
 +        blot.active_window = Some(window.clone());
-+        assert!(!thin_drag_trace(&before, &blot, (50, 50), (50, 79)));
++        assert!(thin_drag_trace(&before, &blot, (50, 50), (50, 79)).is_err());
 +        let mut blank = observation(2, &[]);
 +        blank.active_window = Some(window.clone());
-+        assert!(!thin_drag_trace(&before, &blank, (50, 50), (50, 79)));
++        assert!(thin_drag_trace(&before, &blank, (50, 50), (50, 79)).is_err());
 +        let mut wrong = aligned.clone();
 +        wrong.active_window.as_mut().unwrap().id = "different-window".into();
-+        assert!(!thin_drag_trace(&before, &wrong, (50, 50), (50, 79)));
++        assert!(thin_drag_trace(&before, &wrong, (50, 50), (50, 79)).is_err());
 +        let mut changed = aligned.clone();
 +        changed.bounds.width = 201;
-+        assert!(!thin_drag_trace(&before, &changed, (50, 50), (50, 79)));
++        assert!(thin_drag_trace(&before, &changed, (50, 50), (50, 79)).is_err());
 +        let mut edit_before = before.clone();
 +        edit_before.active_window.as_mut().unwrap().editable = Some(true);
 +        let mut edit_after = aligned.clone();
 +        edit_after.active_window.as_mut().unwrap().editable = Some(true);
-+        assert!(!thin_drag_trace(
-+            &edit_before,
-+            &edit_after,
-+            (50, 50),
-+            (50, 79)
-+        ));
-+        assert!(!thin_drag_trace(&before, &aligned, (50, 50), (50, 61)));
++        assert!(thin_drag_trace(&edit_before, &edit_after, (50, 50), (50, 79)).is_err());
++        assert!(thin_drag_trace(&before, &aligned, (50, 50), (50, 61)).is_err());
 +    }
 +
      #[test]
