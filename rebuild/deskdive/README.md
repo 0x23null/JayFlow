@@ -53,3 +53,9 @@ only non-secret generated config is saved to a separate JayFlow profile.
 Speech is disabled and Standard local review remains on. Regular CLI
 commands and upstream ownership lock remain unchanged. This is not yet a
 remembered-key implementation, live-provider test, installer or release.
+
+`desktop_smoke.py` checks the built GUI-subsystem executable's actual native
+setup HWND and masked input control, cancels it without consent, then launches
+a wholly credential-free disabled-model Owner on the disposable Windows
+runner and checks exact child IPC PID, visible HUD, Standard review and a
+clean owned shutdown. Never enters a key, approves an action, or calls a model.

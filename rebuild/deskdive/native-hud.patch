@@ -162,10 +162,10 @@ index c43122a..59b9356 100644
                  self.shell.resume = None;
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
-index 0000000..4311499
+index 0000000..490bf2a
 --- /dev/null
 +++ b/src/jayflow_setup.rs
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,241 @@
 +//! Experimental JayFlow native setup. No live provider calls happen here.
 +//! Credentials are session-only, never passed through argv or environment and
 +//! never serialized. The actual existing Owner still controls all desktop input.
@@ -227,17 +227,14 @@ index 0000000..4311499
 +    key: Option<SecretValue>,
 +}
 +impl Choice {
-+    fn into_config(self) -> Result<(AppConfig, Option<BoundSecret>), ModelError> {
++    fn into_config(self) -> Result<(AppConfig, BoundSession), ModelError> {
 +        let provider = self.provider.provider(&self.model)?;
 +        let key = match (self.provider.hosted(), self.key) {
 +            (true, Some(key))
 +                if !key.expose().trim().is_empty()
 +                    && !key.expose().chars().any(char::is_control) =>
 +            {
-+                Some(BoundSecret {
-+                    provider: provider.resolved_access()?,
-+                    key,
-+                })
++                Some(key)
 +            }
 +            (true, _) => {
 +                return Err(ModelError::Config(
@@ -246,6 +243,7 @@ index 0000000..4311499
 +            }
 +            (false, _) => None,
 +        };
++        let access = provider.resolved_access()?;
 +        let mut app = AppConfig::default();
 +        app.providers.insert("jayflow".into(), provider);
 +        app.routing.brain = "jayflow".into();
@@ -254,14 +252,20 @@ index 0000000..4311499
 +        app.control.review_policy = crate::control::ReviewPolicy::Standard;
 +        app.control.execution_mode = crate::control::ExecutionMode::Standard;
 +        RoutePlan::resolve(&app, &Catalog::builtin())?;
-+        Ok((app, key))
++        Ok((
++            app,
++            BoundSession {
++                provider: access,
++                key,
++            },
++        ))
 +    }
 +}
-+struct BoundSecret {
++struct BoundSession {
 +    provider: ProviderConfig,
-+    key: SecretValue,
++    key: Option<SecretValue>,
 +}
-+static SESSION: Mutex<Option<BoundSecret>> = Mutex::new(None);
++static SESSION: Mutex<Option<BoundSession>> = Mutex::new(None);
 +
 +/// Only the exact selected provider/model/destination can resolve this key.
 +/// Route projection may normalize the endpoint; compare canonical access.
@@ -272,6 +276,9 @@ index 0000000..4311499
 +        && p.model == bound.model
 +        && p.credential_name == bound.credential_name
 +        && p.protocol == bound.protocol
++        && p.api_key_env == bound.api_key_env
++        && p.region == bound.region
++        && p.workspace_id == bound.workspace_id
 +        && p.http_headers == bound.http_headers)
 +}
 +
@@ -288,23 +295,29 @@ index 0000000..4311499
 +        &self,
 +        provider: &ProviderConfig,
 +    ) -> Result<(Option<SecretValue>, SecretSource), ModelError> {
-+        if provider.credential_name.as_deref() != Some(SESSION_REF) {
-+            return self.fallback.resolve(provider);
-+        }
 +        let session = SESSION
 +            .lock()
 +            .map_err(|_| ModelError::Unavailable("Session credential unavailable".into()))?;
-+        if let Some(bound) = session.as_ref()
-+            && session_matches(&bound.provider, provider)?
-+        {
-+            return Ok((
-+                Some(SecretValue::new(bound.key.expose())),
-+                SecretSource::SessionOnly,
++        if let Some(bound) = session.as_ref() {
++            if !session_matches(&bound.provider, provider)? {
++                return Err(ModelError::Config(
++                    "The selected session provider changed; no credential supplied.".into(),
++                ));
++            }
++            return Ok(match &bound.key {
++                Some(key) => (
++                    Some(SecretValue::new(key.expose())),
++                    SecretSource::SessionOnly,
++                ),
++                None => (None, SecretSource::Keyless),
++            });
++        }
++        if provider.credential_name.as_deref() == Some(SESSION_REF) {
++            return Err(ModelError::Config(
++                "Open JayFlow setup to enter a session credential.".into(),
 +            ));
 +        }
-+        Err(ModelError::Config(
-+            "Selected session credential is unavailable or the provider changed.".into(),
-+        ))
++        self.fallback.resolve(provider)
 +    }
 +    fn store(&self, name: &str, value: &SecretValue) -> Result<(), ModelError> {
 +        if name == SESSION_REF {
@@ -326,13 +339,14 @@ index 0000000..4311499
 +    }
 +}
 +
-+/// Returns an app-owned non-secret config path only after a physical local
-+/// Start click and consent; the caller starts the resident Owner in this process.
++/// Returns an app-owned non-secret config path only after explicit local
++/// Start and consent. This is not the trusted physical action-review card;
++/// existing Owner review and target checks remain unchanged.
 +pub fn show() -> Result<Option<PathBuf>, &'static str> {
 +    let Some(choice) = win32::show()? else {
 +        return Ok(None);
 +    };
-+    let (app, key) = choice
++    let (app, bound) = choice
 +        .into_config()
 +        .map_err(|_| "The provider settings could not be validated.")?;
 +    let root = crate::private_fs::account_home()
@@ -344,7 +358,7 @@ index 0000000..4311499
 +        .map_err(|_| "Could not save the dedicated JayFlow configuration.")?;
 +    *SESSION
 +        .lock()
-+        .map_err(|_| "Could not prepare the session credential.")? = key;
++        .map_err(|_| "Could not prepare the session credential.")? = Some(bound);
 +    Ok(Some(path))
 +}
 +pub fn alert(message: &str) {
@@ -372,13 +386,12 @@ index 0000000..4311499
 +                app.control.review_policy,
 +                crate::control::ReviewPolicy::Standard
 +            );
-+            if let Some(bound) = bound {
-+                let selected = &app.providers["jayflow"];
-+                assert!(session_matches(&bound.provider, selected).unwrap());
-+                let mut changed = selected.clone();
-+                changed.model = Some("other-model".into());
-+                assert!(!session_matches(&bound.provider, &changed).unwrap());
-+            }
++            let selected = &app.providers["jayflow"];
++            assert!(session_matches(&bound.provider, selected).unwrap());
++            let mut changed = selected.clone();
++            changed.model = Some("other-model".into());
++            assert!(!session_matches(&bound.provider, &changed).unwrap());
++            assert_eq!(bound.key.is_some(), p.hosted());
 +        }
 +    }
 +    #[test]

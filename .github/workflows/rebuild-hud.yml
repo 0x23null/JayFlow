@@ -78,3 +78,7 @@ jobs:
       - name: Build actual Windows native executable with desktop setup (not released)
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive
+      - name: Verify actual setup dialog and no-model resident desktop startup
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/desktop_smoke.py engine/target/debug/deskdive.exe
