@@ -24,7 +24,8 @@ STROKES = [((80,80),(220,80)), ((110,120),(110,150)),
            ((80,210),(220,210))]
 
 
-def run(exe, root, gemini_grid=False, responses_wire=False, anthropic_wire=False, held_out=False):
+def run(exe, root, gemini_grid=False, responses_wire=False, anthropic_wire=False, held_out=False, lossless_png=False):
+    if lossless_png and not gemini_grid:raise ValueError("PNG test requires Gemini grid")
     if held_out and not anthropic_wire:raise ValueError("held-out fixture requires Messages wire")
     strokes=([((65,65),(95,65)),((125,95),(137,95)),((180,130),(196,130)),
               ((230,160),(238,160)),((100,205),(126,205))] if held_out else STROKES)
@@ -132,7 +133,7 @@ $g.Dispose();$bmp.Dispose()
 """,encoding="utf-8")
     report={"scope":"scripted_model_native_drawing_canvas","real_model_test":"NOT_RUN",
             "fixture_ready":False,"owner_verified":False,"prompt_reached_provider":False,
-            "provider_dialect":"gemini_http_grid" if gemini_grid else "openai_responses" if responses_wire else "anthropic_messages" if anthropic_wire else "openai_compat",
+            "provider_dialect":"gemini_http_grid_lossless_png" if lossless_png else "gemini_http_grid" if gemini_grid else "openai_responses" if responses_wire else "anthropic_messages" if anthropic_wire else "openai_compat",
             "steps":[],"prompt_completed":False,"owner_stopped":False,"held_out":held_out}
     owner=form=server=None
     lock=threading.Lock()
@@ -221,7 +222,7 @@ $g.Dispose();$bmp.Dispose()
                     # The local stub knows coordinates, but a real stateless
                     # planner needs the latest clean JPEG in each request.
                     with lock:
-                        previous_frame, category, latest=frame_receipt(messages,previous_frame)
+                        previous_frame, category, latest=frame_receipt(messages,previous_frame,mime="image/png" if lossless_png else "image/jpeg")
                         report.setdefault("gemini_frame_receipts",[]).append(category)
                     if not latest:
                         self.send_error(409);return
@@ -411,6 +412,9 @@ $g.Dispose();$bmp.Dispose()
         dialect="gemini-http" if gemini_grid else "openai-responses" if responses_wire else "anthropic" if anthropic_wire else "openai-compat"
         version="v1beta" if gemini_grid else "v1"
         cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "{dialect}"\nendpoint = "http://127.0.0.1:{server.server_address[1]}/{version}"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
+        if lossless_png:
+            config=cfg.read_text(encoding="utf-8").replace('model = "fixture-model"','model = "fixture-model"\nvision_detail = "original"',1)
+            cfg.write_text(config,encoding="utf-8")
         if responses_wire:
             config=cfg.read_text(encoding="utf-8").replace('model = "fixture-model"','model = "fixture-model"\nsupports_store_false = true',1)
             cfg.write_text(config,encoding="utf-8")
@@ -461,4 +465,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-draw-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),gemini_grid="--gemini-grid" in sys.argv[2:],responses_wire="--responses" in sys.argv[2:],anthropic_wire="--anthropic" in sys.argv[2:],held_out="--held-out" in sys.argv[2:]):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),gemini_grid="--gemini-grid" in sys.argv[2:],responses_wire="--responses" in sys.argv[2:],anthropic_wire="--anthropic" in sys.argv[2:],held_out="--held-out" in sys.argv[2:],lossless_png="--lossless-png" in sys.argv[2:]):raise SystemExit(2)
