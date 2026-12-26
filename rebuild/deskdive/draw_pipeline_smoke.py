@@ -132,8 +132,15 @@ $g.Dispose();$bmp.Dispose()
                 data=json.loads(val) if isinstance(val,str) else val
                 if isinstance(data,dict):
                     status=data.get("status")
-                    return status if status in {"verified","executed","applied_unverified","failed","nack","planned"} else "unknown"
-        return "missing"
+                    # No real credentials, model output or personal content
+                    # exists in this disposable fixture. Preserve bounded
+                    # engine reasons to distinguish target/guard/review errors.
+                    verdict=data.get("verdict")
+                    return {"status":status if status in {"verified","executed","applied_unverified","failed","nack","planned"} else "unknown",
+                            "code":str(data.get("code",""))[:100],
+                            "reason":str(data.get("reason",""))[:200],
+                            "verdict":next(iter(verdict),None) if isinstance(verdict,dict) else None}
+        return {"status":"missing","code":"","reason":"","verdict":None}
 
     class Model(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
@@ -151,9 +158,11 @@ $g.Dispose();$bmp.Dispose()
                         self.send_error(400);return
                     report["prompt_reached_provider"]=True
                     if stage:
-                        token=receipt(messages,f"stroke-{stage}")
+                        info=receipt(messages,f"stroke-{stage}")
+                        token=info["status"]
                         entry={"step":stage,"engine_status":token,"native_ink_exact":exact(stage),
-                               "fixture_foreground":active_title(title)}
+                               "fixture_foreground":active_title(title),
+                               "engine_code":info["code"],"engine_reason":info["reason"],"engine_verdict":info["verdict"]}
                         report["steps"].append(entry)
                         if token not in {"verified","executed","applied_unverified"} or not entry["native_ink_exact"] or not entry["fixture_foreground"]:
                             self.send_error(409);return
@@ -206,7 +215,10 @@ $g.Dispose();$bmp.Dispose()
         report["ink_final"]=ink()
         report["all_ink_exact"]=exact(len(STROKES))
         status=daemon_status(exe,root,env)
-        report["pause_observed"]=(status.get("session") or {}).get("state")=="paused"
+        session=status.get("session") or {}
+        report["pause_observed"]=session.get("state")=="paused"
+        report["pause_cause"]=session.get("pause_cause")
+        report["cli_exit_code"]=result.returncode
         if (status.get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
