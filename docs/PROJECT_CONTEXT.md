@@ -145,3 +145,17 @@ not prove live model planning or goal completion. See
 Next: strengthen generic UI grounding and verify an actual live-model
 natural drawing including an independently matched saved file; do not send
 another beta merely because CI is green.
+
+## Experimental rebuild lane: concise stroke path (26 Dec 2026)
+
+Stacked on PR #50. The new opt-in model tool `stroke_path` converts two
+to four direct-coordinate points to the existing bounded ActionBlock; it
+does not maintain a continuous mouse hold or change any review or Stop
+behavior. Scoped actual Windows scripted-wire regression passed: five
+connected strokes independently verified in two paths and three provider
+requests, first unconfirmed stroke stopped the tail, and Stop at review
+dispatched zero input. Three focused schema/opt-in/grid tests passed.
+The earlier positive fixture was blocked before any input; the corrected
+bounded startup probe verified all three cases. No real model call or
+saved creative output has been demonstrated. The public workflow now
+covers both original block fixtures and the new path format.
