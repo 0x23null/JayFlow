@@ -29,6 +29,13 @@ from tools.live_qa.guardrails import (
     write_redacted_report,
 )
 
+from tools.live_qa.runner import (
+    _build_canvas_fixture_script,
+    _build_textbox_fixture_script,
+    _trial,
+    extract_daemon_state,
+)
+
 CANARY_KEY = "AIzaSyCanaryNotARealKeyValue1234567890"
 REAL_SHA = "c92737206f17f7aa1f6fb2439d6b0e80009eaf42"
 RUNNER = Path(__file__).resolve().parent / "runner.py"
@@ -498,6 +505,106 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2)
         self.assertNotIn(CANARY_KEY, proc.stdout + proc.stderr)
+
+
+class RunnerHelperTests(unittest.TestCase):
+    def test_extract_daemon_state_distinguishes_review_from_engine_error(self) -> None:
+        review_pause = extract_daemon_state(
+            {"session": {"state": "paused", "pause_cause": "review", "supervision": {"review": {}}}}
+        )
+        self.assertEqual(review_pause["session_state"], "paused")
+        self.assertEqual(review_pause["pause_cause"], "review")
+        self.assertTrue(review_pause["review_pending"])
+
+        local_resume = extract_daemon_state(
+            {
+                "session": {
+                    "state": "paused",
+                    "pause_cause": "physical_takeover",
+                    "supervision": {"review": {"local_resume_required": True}},
+                }
+            }
+        )
+        self.assertTrue(local_resume["review_pending"])
+        self.assertEqual(local_resume["pause_cause"], "physical_takeover")
+
+        no_progress = extract_daemon_state(
+            {"session": {"state": "paused", "pause_cause": "no_progress", "supervision": {"review": {}}}}
+        )
+        self.assertFalse(no_progress["review_pending"])
+        self.assertEqual(no_progress["pause_cause"], "no_progress")
+
+        unknown = extract_daemon_state(
+            {"session": {"state": "weird", "pause_cause": f"leak-{CANARY_KEY}"}}
+        )
+        self.assertEqual(unknown["session_state"], "unknown")
+        self.assertIsNone(unknown["pause_cause"])
+        self.assertFalse(unknown["review_pending"])
+
+        self.assertFalse(extract_daemon_state({})["review_pending"])
+
+    def test_textbox_fixture_script_supports_side_by_side_dpi_aware_layout(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="jayflow-fx-") as tmp:
+            root = Path(tmp)
+            script_a = _build_textbox_fixture_script(
+                "Window A",
+                root / "a-focus.txt",
+                root / "a-field.txt",
+                root / "a-submit.txt",
+                location=(40, 140),
+                size=(440, 260),
+            )
+            script_b = _build_textbox_fixture_script(
+                "Window B",
+                root / "b-focus.txt",
+                root / "b-field.txt",
+                root / "b-submit.txt",
+                location=(520, 140),
+                size=(440, 260),
+            )
+            for script, expected_loc in ((script_a, "40,140"), (script_b, "520,140")):
+                self.assertIn("SetProcessDpiAwarenessContext", script)
+                self.assertIn("$form.StartPosition = 'Manual'", script)
+                self.assertIn(f"New-Object Drawing.Point({expected_loc})", script)
+                self.assertIn("New-Object Drawing.Size(440,260)", script)
+                self.assertNotIn("CenterScreen", script)
+            # Non-overlapping horizontal span: 40 + 440 = 480 < 520, and 520 + 440 = 960 <= 1024.
+            self.assertLess(40 + 440, 520)
+            self.assertLessEqual(520 + 440, 1024)
+
+    def test_canvas_fixture_script_uses_lockbits_cells_all_edges_and_dpi(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="jayflow-canvas-") as tmp:
+            script = _build_canvas_fixture_script("Canvas", Path(tmp) / "ink.json")
+            self.assertIn("SetProcessDpiAwarenessContext", script)
+            self.assertIn("JayFlowCanvasMetrics", script)
+            self.assertIn("LockBits", script)
+            self.assertIn("UnlockBits", script)
+            self.assertIn("Format32bppArgb", script)
+            self.assertIn("Marshal.Copy", script)
+            self.assertNotIn("unsafe", script)
+            self.assertIn("x < 6 || x >= w - 6 || y < 6 || y >= h - 6", script)
+            self.assertIn("inkCells", script)
+
+    def test_trial_validates_failure_stage_pause_cause_and_scrubs_secrets(self) -> None:
+        rec = _trial(
+            1,
+            "blocked",
+            "engine_failed_without_review",
+            0.0,
+            action_count=2,
+            failure_stage="provider_or_engine_error",
+            pause_cause="error",
+        )
+        self.assertEqual(rec["failure_stage"], "provider_or_engine_error")
+        self.assertEqual(rec["pause_cause"], "error")
+        self.assertEqual(rec["action_count"], 2)
+        with self.assertRaises(GuardrailError):
+            _trial(1, "fail", "bad", 0.0, failure_stage="unknown_stage")
+        with self.assertRaises(GuardrailError):
+            _trial(1, "fail", "bad", 0.0, pause_cause=CANARY_KEY)
+        scrubbed = scrub_secrets({**rec, "detail": f"err {CANARY_KEY}"}, [CANARY_KEY])
+        self.assertNotIn(CANARY_KEY, json.dumps(scrubbed))
+        self.assertEqual(scrubbed["failure_stage"], "provider_or_engine_error")
 
 
 if __name__ == "__main__":
