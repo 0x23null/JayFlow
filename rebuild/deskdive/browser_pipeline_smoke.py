@@ -68,7 +68,7 @@ def browser_window_pid(hwnd):
     return image[0] if image else None
 
 
-def warm_chromium_preflight(url,root):
+def warm_chromium_preflight(url,root,env=None):
     """Only in the disposable CI warm setup, retry the existing registered
     browser if its exact image is a conventional installed Edge/Chrome.
     No profile changes or browser launch after sending the actual prompt."""
@@ -85,7 +85,7 @@ def warm_chromium_preflight(url,root):
     if os.path.normcase(os.path.normpath(str(path))) not in allowed or not path.is_file():return False
     try:
         subprocess.Popen([str(path),"--no-first-run","--no-default-browser-check","--new-window",url],
-                         cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                         cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         return True
     except OSError:return False
 
@@ -573,6 +573,8 @@ def run(exe,root,warm,gui=False,link=False,new_tab=False,reduced_review=False):
         # document focus. Independently correlate the fresh beacon with the
         # same real foreground browser HWND+PID at receipt and observation.
         # A title/UIA marker remains the alternative independent oracle.
+        if not (got_staging if staging else got_page).is_set():
+            return None
         label="staging" if staging else "target"
         with evidence_lock:
             evidence=focus_beacons[label]
@@ -998,8 +1000,12 @@ const intervalPair=setInterval(()=>{{
                 browser_launcher=isolated_browser_preflight(endpoint+staging_route,root)
                 if not browser_launcher:
                     report["blocked_reason"]="known_browser_install_unavailable";return True
-            else:os.startfile(endpoint+staging_route)
-            deadline=time.monotonic()+30;activation_attempted=False;retry_attempted=False;retry_at=time.monotonic()+8
+            else:
+                subprocess.run(
+                    [sys.executable,"-c","import os,sys; os.startfile(sys.argv[1])",endpoint+staging_route],
+                    cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15
+                )
+            deadline=time.monotonic()+(45 if isolated else 30);activation_attempted=False;retry_attempted=False;retry_at=time.monotonic()+8
             while time.monotonic()<deadline:
                 staging_pid=proven_page_pid(staging=True)
                 if not isolated and not staging_pid and got_staging.is_set() and not activation_attempted and visible_marker_windows(nonce,stage=True):
@@ -1008,7 +1014,7 @@ const intervalPair=setInterval(()=>{{
                     report["staging_focus_ack"]=prepare_warm_focus(nonce)
                 if not isolated and not staging_pid and not retry_attempted and time.monotonic()>=retry_at:
                     retry_attempted=True
-                    report["warm_direct_preflight_retried"]=warm_chromium_preflight(endpoint+staging_route,root)
+                    report["warm_direct_preflight_retried"]=warm_chromium_preflight(endpoint+staging_route,root,env=env)
                 if staging_pid and got_staging.is_set() and not got_page.is_set():
                     identity=foreground_browser_identity()
                     if isolated and (browser_launcher.poll() is not None or staging_pid!=browser_launcher.pid or not identity or identity[1]!=staging_pid):
