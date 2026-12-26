@@ -95,6 +95,29 @@ class Surface:
         if not (0<x1-x0<=4096 and 0<y1-y0<=4096):return None
         return hwnd,(x0,y0,x1-x0,y1-y0)
 
+    def park_fixture_pointer(self,pid,nonce,geometry):
+        """Test setup only, before owner/provider startup. Move the cursor
+        to a known blank point inside the exact newly owned Paint canvas.
+        Never click, change app settings or move after sending a prompt."""
+        owned=self.owned(pid,nonce)
+        if not owned:return False
+        hwnd,_=owned
+        x,y=project(geometry,(25,40))
+        vx,vy,vw,vh=self.virtual
+        if not (vx<x<vx+vw-1 and vy<y<vy+vh-1):return False
+        u=self.u
+        self.bind(u,"WindowFromPoint",[w.POINT],w.HWND)
+        self.bind(u,"GetAncestor",[w.HWND,w.UINT],w.HWND)
+        self.bind(u,"SetCursorPos",[c.c_int,c.c_int],w.BOOL)
+        self.bind(u,"GetCursorPos",[c.POINTER(w.POINT)],w.BOOL)
+        self.bind(u,"GetAsyncKeyState",[c.c_int],c.c_short)
+        target=u.WindowFromPoint(w.POINT(x,y))
+        if not target or u.GetAncestor(target,2)!=hwnd or self.owned(pid,nonce)!=owned:return False
+        if any(u.GetAsyncKeyState(button)&0x8000 for button in (1,2,4,5,6)):return False
+        if not u.SetCursorPos(x,y):return False
+        pos=w.POINT()
+        return bool(u.GetCursorPos(c.byref(pos)) and (pos.x,pos.y)==(x,y) and self.owned(pid,nonce)==owned)
+
     def capture(self,pid,nonce):
         owned=self.owned(pid,nonce)
         if not owned:return None
@@ -350,7 +373,16 @@ def run(exe,root,dog=False):
             frame=surface.capture(paint.pid,nonce)
             if frame:
                 geometry=locate(frame)
-                if geometry and observe(0):
+                if geometry and dog and not report.get("preflight_pointer_parked"):
+                    # Successive dog trials otherwise leave the previous
+                    # cursor/preview over the last target in the new blank
+                    # image. Park once before any owner starts, then qualify
+                    # the two unchanged clean foreground frames as before.
+                    report["preflight_pointer_parked"]=surface.park_fixture_pointer(paint.pid,nonce,geometry)
+                    if report["preflight_pointer_parked"]:
+                        time.sleep(.25)
+                        continue
+                if geometry and (not dog or report.get("preflight_pointer_parked")) and observe(0):
                     report["fixture_ready"]=True;break
             time.sleep(.5)
         if not report["fixture_ready"]:
