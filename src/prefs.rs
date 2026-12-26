@@ -219,6 +219,46 @@ fn is_regular_non_symlink(meta: &std::fs::Metadata) -> bool {
     true
 }
 
+const MAX_PREFS_BYTES: u64 = 256 * 1024;
+const MAX_DPAPI_BYTES: u64 = 64 * 1024;
+const MAX_MARKER_BYTES: u64 = 256;
+
+/// Reads a regular, non-symlink/non-reparse file with a strict byte cap.
+/// Returns `Ok(None)` if missing, and clean generic errors without raw contents.
+fn read_regular_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(format!("Không đọc được {label}.")),
+    };
+    if !is_regular_non_symlink(&meta) {
+        return Err(format!("{label} không hợp lệ (không phải tệp thường)."));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("{label} vượt quá giới hạn kích thước an toàn."));
+    }
+    let file = std::fs::File::open(path).map_err(|_| format!("Không đọc được {label}."))?;
+    let opened = file
+        .metadata()
+        .map_err(|_| format!("Không đọc được {label}."))?;
+    if !is_regular_non_symlink(&opened) || opened.len() > max_bytes {
+        return Err(format!("{label} thay đổi bất thường khi đọc."));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| format!("Không đọc được {label}."))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("{label} vượt quá giới hạn kích thước an toàn."));
+    }
+    Ok(Some(buf))
+}
+
 fn backup_corrupt_file(path: &Path, raw: &[u8]) -> Option<PathBuf> {
     let parent = path.parent()?;
     let suffix = owner::random_hex()
@@ -265,50 +305,37 @@ fn load_in(
     let mut backup_path = None;
     let path = dir.join("preferences.json");
 
-    match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(_) => {
-            warning = Some("Không đọc được tệp cài đặt preferences.json; đã dùng mặc định.".into());
+    match read_regular_bounded(&path, MAX_PREFS_BYTES, "preferences.json") {
+        Ok(None) => {}
+        Err(msg) => {
+            warning = Some(format!("{msg} Đã dùng mặc định."));
         }
-        Ok(meta) if !is_regular_non_symlink(&meta) => {
-            warning = Some(
-                "Tệp cài đặt preferences.json không hợp lệ (không phải tệp thường); đã dùng mặc định."
-                    .into(),
-            );
-        }
-        Ok(_) => match std::fs::read(&path) {
-            Err(_) => {
-                warning =
-                    Some("Không đọc được tệp cài đặt preferences.json; đã dùng mặc định.".into());
+        Ok(Some(raw)) => match serde_json::from_slice::<Preferences>(&raw) {
+            Ok(p) => {
+                s.provider = p.provider;
+                s.model = p.model;
+                s.fast_model = p.fast_model;
+                s.base_url = p.base_url;
+                s.mode = p.mode.into_mode();
+                s.target = p.target;
+                top = p.top;
             }
-            Ok(raw) => match serde_json::from_slice::<Preferences>(&raw) {
-                Ok(p) => {
-                    s.provider = p.provider;
-                    s.model = p.model;
-                    s.fast_model = p.fast_model;
-                    s.base_url = p.base_url;
-                    s.mode = p.mode.into_mode();
-                    s.target = p.target;
-                    top = p.top;
+            Err(_) => {
+                if let Some(backup) = backup_corrupt_file(&path, &raw) {
+                    let name = backup
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("preferences.corrupt.json");
+                    warning = Some(format!(
+                        "Cài đặt cũ bị hỏng nên đã sao lưu sang {name} và khôi phục mặc định."
+                    ));
+                    backup_path = Some(backup);
+                } else {
+                    warning = Some(
+                        "Cài đặt cũ bị hỏng và không sao lưu được; đã khôi phục mặc định.".into(),
+                    );
                 }
-                Err(_) => {
-                    if let Some(backup) = backup_corrupt_file(&path, &raw) {
-                        let name = backup
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("preferences.corrupt.json");
-                        warning = Some(format!(
-                            "Cài đặt cũ bị hỏng nên đã sao lưu sang {name} và khôi phục mặc định."
-                        ));
-                        backup_path = Some(backup);
-                    } else {
-                        warning = Some(
-                            "Cài đặt cũ bị hỏng và không sao lưu được; đã khôi phục mặc định."
-                                .into(),
-                        );
-                    }
-                }
-            },
+            }
         },
     }
 
@@ -330,6 +357,11 @@ pub fn save(s: &Settings, top: bool) -> Result<(), String> {
     })
 }
 
+/// Saves API key/marker and `preferences.json` using atomic single-file writes.
+/// These are two separate files (not a cross-file transaction): the key/marker
+/// is updated first so a credential write/clear failure leaves `preferences.json`
+/// unchanged, and a subsequent `preferences.json` failure reports the partial
+/// update explicitly instead of pretending everything rolled back.
 fn save_in(
     dir: &Path,
     s: &Settings,
@@ -346,22 +378,47 @@ fn save_in(
         target: s.target.clone(),
     };
     let raw = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
-    atomic_write(&dir.join("preferences.json"), &raw)?;
     save_key_fn(s.provider, &s.key)
+        .map_err(|e| format!("Không thể lưu API key (cài đặt khác chưa thay đổi): {e}"))?;
+    atomic_write(&dir.join("preferences.json"), &raw).map_err(|e| {
+        format!(
+            "Đã cập nhật API key nhưng không thể lưu preferences.json (cài đặt khác giữ bản cũ): {e}"
+        )
+    })
 }
 
 pub fn load_key(provider: Provider) -> Result<String, String> {
     let d = dir()?;
-    if let Some(key) = load_key_in(&d, provider, decrypt)? {
+    let bootstrap = if provider == Provider::Gemini {
+        #[cfg(windows)]
+        {
+            option_env!("JAYFLOW_PERSONAL_GEMINI_KEY").filter(|s| !s.is_empty())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    } else {
+        None
+    };
+    load_key_with_bootstrap(&d, provider, bootstrap, decrypt, encrypt)
+}
+
+fn load_key_with_bootstrap(
+    dir: &Path,
+    provider: Provider,
+    bootstrap: Option<&str>,
+    decrypt_fn: impl FnOnce(&[u8]) -> Result<String, String>,
+    encrypt_fn: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+) -> Result<String, String> {
+    // Propagate credential/marker read errors fail closed: never fall back to bootstrap.
+    if let Some(key) = load_key_in(dir, provider, decrypt_fn)? {
         return Ok(key);
     }
-    if provider == Provider::Gemini {
-        #[cfg(windows)]
-        if let Some(seed) = option_env!("JAYFLOW_PERSONAL_GEMINI_KEY") {
-            if !seed.is_empty() {
-                let _ = save_key_with(&d, provider, seed, encrypt);
-                return Ok(seed.into());
-            }
+    if let Some(seed) = bootstrap {
+        if !seed.is_empty() {
+            let _ = save_key_with(dir, provider, seed, encrypt_fn);
+            return Ok(seed.into());
         }
     }
     Ok(String::new())
@@ -372,12 +429,14 @@ fn load_key_in(
     provider: Provider,
     decrypt_fn: impl FnOnce(&[u8]) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
-    let path = keyfile_in(dir, provider);
-    if path.is_file() {
-        return decrypt_fn(&std::fs::read(path).map_err(|e| e.to_string())?).map(Some);
+    let key_path = keyfile_in(dir, provider);
+    if let Some(ciphertext) = read_regular_bounded(&key_path, MAX_DPAPI_BYTES, "tệp khóa API")? {
+        return decrypt_fn(&ciphertext).map(Some);
     }
-    // A deliberately cleared key must not come back from the test bootstrap.
-    if marker_in(dir, provider).exists() {
+    // A deliberately cleared key must not come back from any bootstrap seed.
+    let marker_path = marker_in(dir, provider);
+    if read_regular_bounded(&marker_path, MAX_MARKER_BYTES, "tệp trạng thái khóa API")?.is_some()
+    {
         return Ok(Some(String::new()));
     }
     Ok(None)
@@ -394,10 +453,15 @@ fn save_key_with(
     if key.is_empty() {
         // Write marker first so an abrupt exit cannot re-enable any bootstrap key.
         atomic_write(&marker, b"configured")?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
+        match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Ok(meta) if !is_regular_non_symlink(&meta) => Err(
+                "Đã ghi trạng thái xoá key nhưng từ chối xoá tệp khóa cũ (không phải tệp thường)."
+                    .into(),
+            ),
+            Ok(_) => std::fs::remove_file(&path)
+                .map_err(|_| "Đã ghi trạng thái xoá key nhưng không thể xoá tệp khóa cũ.".into()),
+            Err(_) => Err("Đã ghi trạng thái xoá key nhưng không thể xoá tệp khóa cũ.".into()),
         }
     } else {
         let ciphertext = encrypt_fn(key)?;
@@ -795,6 +859,193 @@ mod permissions_tests {
                 .as_deref(),
             Some("")
         );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn save_in_key_write_failure_leaves_preferences_unchanged_on_reopen() {
+        let d = temp_dir("key-write-fail");
+        let mut initial = Settings::default();
+        initial.provider = Provider::Gemini;
+        initial.model = "gemini-initial".into();
+        initial.mode = Mode::Guide;
+        initial.target = "notepad".into();
+        save_in(&d, &initial, true, |_, _| Ok(())).unwrap();
+
+        let mut updated = initial.clone();
+        updated.provider = Provider::OpenAi;
+        updated.model = "gpt-new".into();
+        updated.mode = Mode::Background;
+        updated.target = "calc".into();
+        updated.key = "synthetic-new-key".into();
+        let err = save_in(&d, &updated, false, |_, _| Err("mock dpapi error".into()))
+            .err()
+            .expect("key write failure must fail save");
+        assert!(err.contains("cài đặt khác chưa thay đổi"), "{err}");
+        assert!(!err.contains("synthetic-new-key"));
+
+        let reopened = load_in(&d, |_| Ok(String::new()));
+        assert_eq!(reopened.settings.provider, Provider::Gemini);
+        assert_eq!(reopened.settings.model, "gemini-initial");
+        assert_eq!(reopened.settings.mode, Mode::Guide);
+        assert_eq!(reopened.settings.target, "notepad");
+        assert!(reopened.top);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn save_in_key_clear_failure_preserves_preferences_and_key_on_reopen() {
+        let d = temp_dir("key-clear-fail");
+        let mut initial = Settings::default();
+        initial.provider = Provider::Gemini;
+        initial.model = "gemini-initial".into();
+        initial.key = "old-secret".into();
+        save_in(&d, &initial, true, |p, k| {
+            save_key_with(&d, p, k, |s| Ok(format!("enc:{s}").into_bytes()))
+        })
+        .unwrap();
+
+        let mut updated = initial.clone();
+        updated.model = "gemini-changed".into();
+        updated.key.clear();
+        let err = save_in(&d, &updated, false, |_, _| Err("cannot clear key".into()))
+            .err()
+            .expect("clear failure must fail save");
+        assert!(err.contains("cài đặt khác chưa thay đổi"), "{err}");
+
+        let reopened = load_in(&d, |p| {
+            Ok(load_key_in(&d, p, |b| {
+                Ok(String::from_utf8(b.to_vec())
+                    .unwrap()
+                    .strip_prefix("enc:")
+                    .unwrap()
+                    .into())
+            })?
+            .unwrap_or_default())
+        });
+        assert_eq!(reopened.settings.model, "gemini-initial");
+        assert_eq!(reopened.settings.key, "old-secret");
+        assert!(reopened.top);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn save_in_prefs_write_failure_after_key_save_reports_partial_save_honestly() {
+        let d = temp_dir("prefs-write-fail");
+        let mut initial = Settings::default();
+        initial.provider = Provider::Gemini;
+        initial.model = "gemini-initial".into();
+        save_in(&d, &initial, true, |_, _| Ok(())).unwrap();
+
+        // Replace preferences.json with a directory so atomic rename fails after key save.
+        std::fs::remove_file(d.join("preferences.json")).unwrap();
+        std::fs::create_dir(d.join("preferences.json")).unwrap();
+
+        let mut updated = initial.clone();
+        updated.model = "gemini-new".into();
+        updated.key = "synthetic-saved-key".into();
+        let err = save_in(&d, &updated, false, |p, k| {
+            save_key_with(&d, p, k, |s| Ok(format!("enc:{s}").into_bytes()))
+        })
+        .err()
+        .expect("prefs write failure must fail save");
+        assert!(
+            err.contains("Đã cập nhật API key nhưng không thể lưu preferences.json"),
+            "{err}"
+        );
+        assert!(keyfile_in(&d, Provider::Gemini).is_file());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn cleared_key_reopen_never_resurrects_bootstrap_seed() {
+        let d = temp_dir("no-resurrection");
+        let seed = "synthetic-bootstrap-seed";
+        save_key_with(&d, Provider::Gemini, "", |_| panic!("must not encrypt")).unwrap();
+        let loaded = load_key_with_bootstrap(
+            &d,
+            Provider::Gemini,
+            Some(seed),
+            |_| panic!("must not decrypt"),
+            |_| panic!("must not re-encrypt seed"),
+        )
+        .unwrap();
+        assert_eq!(loaded, "");
+
+        // Non-regular/corrupt marker must fail closed and must not resurrect bootstrap seed.
+        let d2 = temp_dir("marker-fail-closed");
+        std::fs::create_dir(marker_in(&d2, Provider::Gemini)).unwrap();
+        let err = load_key_with_bootstrap(
+            &d2,
+            Provider::Gemini,
+            Some(seed),
+            |_| panic!("must not decrypt"),
+            |_| panic!("must not write seed"),
+        )
+        .err()
+        .expect("directory marker must fail closed");
+        assert!(!err.contains(seed));
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
+    }
+
+    #[test]
+    fn load_key_in_rejects_oversized_and_nonregular_credential_and_marker_files() {
+        let d = temp_dir("cred-hardening");
+        // Oversized ciphertext must fail closed without calling decrypt.
+        std::fs::write(
+            keyfile_in(&d, Provider::OpenAi),
+            vec![b'A'; MAX_DPAPI_BYTES as usize + 1],
+        )
+        .unwrap();
+        let err = load_key_in(&d, Provider::OpenAi, |_| {
+            panic!("decrypt must not run on oversized ciphertext")
+        })
+        .err()
+        .expect("oversized keyfile must fail");
+        assert!(err.contains("kích thước"), "{err}");
+        assert!(!err.contains("AAAA"));
+        std::fs::remove_file(keyfile_in(&d, Provider::OpenAi)).unwrap();
+
+        // Directory masquerading as keyfile or marker must fail closed.
+        std::fs::create_dir(keyfile_in(&d, Provider::OpenAi)).unwrap();
+        assert!(load_key_in(&d, Provider::OpenAi, |_| Ok("bad".into())).is_err());
+        assert!(
+            save_key_with(&d, Provider::OpenAi, "", |_| panic!("must not encrypt")).is_err(),
+            "clear must refuse to delete a non-regular keyfile"
+        );
+        std::fs::remove_dir(keyfile_in(&d, Provider::OpenAi)).unwrap();
+
+        let _ = std::fs::remove_file(marker_in(&d, Provider::OpenAi));
+        std::fs::create_dir(marker_in(&d, Provider::OpenAi)).unwrap();
+        assert!(load_key_in(&d, Provider::OpenAi, |_| Ok("bad".into())).is_err());
+        std::fs::remove_dir(marker_in(&d, Provider::OpenAi)).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret_target = d.join("outside.secret");
+            std::fs::write(&secret_target, b"raw-outside-secret").unwrap();
+            symlink(&secret_target, keyfile_in(&d, Provider::OpenAi)).unwrap();
+            let err = load_key_in(&d, Provider::OpenAi, |_| {
+                panic!("decrypt must not follow symlink")
+            })
+            .err()
+            .expect("symlink keyfile must fail");
+            assert!(!err.contains("raw-outside-secret"));
+            assert!(
+                save_key_with(&d, Provider::OpenAi, "", |_| panic!("must not encrypt")).is_err()
+            );
+            std::fs::remove_file(keyfile_in(&d, Provider::OpenAi)).unwrap();
+
+            let _ = std::fs::remove_file(marker_in(&d, Provider::OpenAi));
+            symlink(&secret_target, marker_in(&d, Provider::OpenAi)).unwrap();
+            let err = load_key_in(&d, Provider::OpenAi, |_| Ok("bad".into()))
+                .err()
+                .expect("symlink marker must fail");
+            assert!(!err.contains("raw-outside-secret"));
+            std::fs::remove_file(marker_in(&d, Provider::OpenAi)).unwrap();
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
