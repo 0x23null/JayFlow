@@ -25,6 +25,7 @@ from paint_pipeline_smoke import Surface
 
 BUTTONS=["num2Button","num5Button","plusButton","num1Button","num7Button","equalButton"]
 EXPECTED=[2,25,25,1,17,42]
+KEYS=["2","5","+","1","7","="]
 
 
 class Calculator:
@@ -90,26 +91,68 @@ class Calculator:
         # consulted; no browsing the rest of the accessibility tree.
         if not self.active() or (button is not None and button not in BUTTONS):return None
         ident=button or ""
+        legacy=getattr(self,"image_category",None)=="win32calc.exe"
+        names={"num2Button":["2","Two"],"num5Button":["5","Five"],"plusButton":["+","Add","Plus"],
+               "num1Button":["1","One"],"num7Button":["7","Seven"],"equalButton":["=","Equals","Equal"]}
+        legacy_names=",".join("'"+x+"'" for x in names.get(ident,[]))
         script=fr"""
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new({int(self.hwnd)}))
-function Item($id){{
- $cond=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,$id)
- $el=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$cond)
- if($null -eq $el -or $el.Current.IsOffscreen){{throw 'missing element'}}
- return $el
+function ByProperty($property,$value){{
+ $cond=[System.Windows.Automation.PropertyCondition]::new($property,$value)
+ return @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond) | Where-Object {{-not $_.Current.IsOffscreen -and $_.Current.ProcessId -eq {self.pid}}})
 }}
+function Item($id){{
+ $items=@(ByProperty ([System.Windows.Automation.AutomationElement]::AutomationIdProperty) $id)
+ if($items.Count -eq 1){{return $items[0]}}
+ return $null
+}}
+function IsButton($element){{
+ return $element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -or ({str(legacy).lower().replace("true","$true").replace("false","$false")} -and $element.Current.ClassName -eq 'Button')
+}}
+function UniqueButton($labels){{
+ $found=@()
+ foreach($label in $labels){{
+  $found+=@(ByProperty ([System.Windows.Automation.AutomationElement]::NameProperty) $label | Where-Object {{(IsButton $_) -and $_.Current.IsEnabled}})
+ }}
+ if($found.Count -ne 1){{return $null}}
+ return $found[0]
+}}
+$legacy=${str(legacy).lower()}
 $display=Item 'CalculatorResults'
+if($null -eq $display -and $legacy){{$display=Item '150'}}
+if($null -eq $display){{
+ [Console]::Write('DISPLAY_NOT_FOUND');exit 2
+}}
+$db=$display.Current.BoundingRectangle
+$rb=$root.Current.BoundingRectangle
+if($db.IsEmpty -or $rb.IsEmpty -or -not $db.IntersectsWith($rb)){{
+ [Console]::Write('DISPLAY_BOUNDS_UNAVAILABLE');exit 2
+}}
+# The verified Win32Calc's unique numeric result id 150 is read-only to the
+# fixture; it can have a legacy UIA role rather than modern Edit/Text.
+$legacyDisplay=$legacy -and $display.Current.AutomationId -eq '150'
+if(!$legacyDisplay -and $display.Current.ControlType -notin @([System.Windows.Automation.ControlType]::Edit,[System.Windows.Automation.ControlType]::Text,[System.Windows.Automation.ControlType]::Document,[System.Windows.Automation.ControlType]::Custom)){{
+ [Console]::Write('DISPLAY_TYPE_UNSUPPORTED');exit 2
+}}
 $text=$display.Current.Name
-if($text -notmatch '^(?:Display is\s*)?(-?\d+)$'){{throw 'unsupported result'}}
+$pattern=$null
+if($display.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern) -and $pattern.Current.Value -match '^(?:Display is\s*)?(-?\d+)$'){{$text=$pattern.Current.Value}}
+# Never click the result element: its independently changing numeric value
+# must match each of the exact expected arithmetic display states.
+if($text -notmatch '^(?:Display is\s*)?(-?\d+)$'){{
+ [Console]::Write('DISPLAY_VALUE_UNSUPPORTED');exit 2
+}}
 $r=@{{value=[int]$Matches[1]}}
 if('{ident}' -ne ''){{
  $el=Item '{ident}'
+ if($null -eq $el -and $legacy){{$el=UniqueButton @({legacy_names})}}
+ if($null -eq $el){{[Console]::Write(($r|ConvertTo-Json -Compress));exit 3}}
  $b=$el.Current.BoundingRectangle
  $rb=$root.Current.BoundingRectangle
- if($el.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button -or
+ if(!(IsButton $el) -or
     -not $el.Current.IsEnabled -or $b.IsEmpty -or $b.Width -le 0 -or $b.Height -le 0 -or
     $rb.IsEmpty -or -not $b.IntersectsWith($rb)){{throw 'unsupported button'}}
  $r.x=[int][Math]::Round($b.X+$b.Width/2)
@@ -122,19 +165,68 @@ if('{ident}' -ne ''){{
             result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
                                   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                   timeout=4,encoding="utf-8",errors="replace")
-            if result.returncode!=0 or not self.active():return None
+            if result.returncode==3 and legacy and button and self.active():
+                value=json.loads(result.stdout)
+                if isinstance(value,dict) and isinstance(value.get("value"),int):
+                    point=self.native_button(names[button])
+                    if point:
+                        self.read_reason="native_legacy_button_ok"
+                        return {**value,"x":point[0],"y":point[1]}
+                self.read_reason="BUTTON_NOT_FOUND"
+                return None
+            if result.returncode!=0 or not self.active():
+                category=result.stdout.strip()
+                self.read_reason=category if category in {"DISPLAY_NOT_FOUND","DISPLAY_TYPE_UNSUPPORTED","DISPLAY_VALUE_UNSUPPORTED","DISPLAY_BOUNDS_UNAVAILABLE","BUTTON_NOT_FOUND"} else "uia_read_unavailable"
+                return None
             value=json.loads(result.stdout)
+            self.read_reason="ok"
             return value if isinstance(value,dict) and isinstance(value.get("value"),int) else None
         except (ValueError,OSError,subprocess.TimeoutExpired):return None
+
+    def native_button(self,labels):
+        # Read only the known owned Win32Calc native Button children;
+        # captions are never logged. Actual clicks still go through JayFlow.
+        if not self.active() or getattr(self,"image_category",None)!="win32calc.exe":return None
+        u=self.native.u
+        callback=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
+        u.EnumChildWindows.argtypes=[w.HWND,callback,w.LPARAM]
+        u.GetClassNameW.argtypes=[w.HWND,w.LPWSTR,c.c_int]
+        u.IsWindowVisible.argtypes=[w.HWND];u.IsWindowEnabled.argtypes=[w.HWND]
+        u.GetWindowRect.argtypes=[w.HWND,c.POINTER(w.RECT)]
+        u.SendMessageTimeoutW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM,w.UINT,w.UINT,c.POINTER(c.c_size_t)]
+        u.SendMessageTimeoutW.restype=c.c_ssize_t
+        u.WindowFromPoint.argtypes=[w.POINT];u.WindowFromPoint.restype=w.HWND
+        found=[];wanted={label.casefold() for label in labels};seen=0
+        @callback
+        def cb(hwnd,_):
+            nonlocal seen
+            if not self.active():return False
+            seen+=1
+            if seen>120:return False
+            pid=w.DWORD()
+            if not u.GetWindowThreadProcessId(hwnd,c.byref(pid)) or pid.value!=self.pid:return True
+            name=c.create_unicode_buffer(64)
+            u.GetClassNameW(hwnd,name,len(name))
+            if name.value.casefold()!="button" or not u.IsWindowVisible(hwnd) or not u.IsWindowEnabled(hwnd):return True
+            buf=c.create_unicode_buffer(64);result=c.c_size_t()
+            if not u.SendMessageTimeoutW(hwnd,0x000D,len(buf),c.addressof(buf),2,100,c.byref(result)):return True
+            if result.value>=len(buf)-1 or buf.value.replace("&","").strip().casefold() not in wanted:return True
+            rect=w.RECT()
+            if u.GetWindowRect(hwnd,c.byref(rect)) and rect.right>rect.left and rect.bottom>rect.top:
+                x=(rect.left+rect.right)//2;y=(rect.top+rect.bottom)//2
+                if u.WindowFromPoint(w.POINT(x,y))==hwnd:found.append((x,y))
+            return True
+        u.EnumChildWindows(self.hwnd,cb,0)
+        return found[0] if len(found)==1 and seen<=120 and self.active() else None
 
     def cleanup(self):
         if self.handle:self.native.cleanup(self.handle);self.handle=None
 
 
-def run(exe,root):
+def run(exe,root,keys=False):
     env=local_env(root);nonce=secrets.token_hex(8)
     report={"scope":"actual_calculator_arithmetic_with_scripted_gemini_wire",
-            "real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
+            "route":"native_keyboard" if keys else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
             "owner_verified":False,"owner_stopped":False,"steps":[],"prompt_completed":False}
     app=owner=server=calc=surface=None;stage=0;lock=threading.Lock()
 
@@ -153,10 +245,10 @@ def run(exe,root):
                     self.send_error(400);return
                 body=json.loads(self.rfile.read(size));messages=body.get("contents",[])
                 tools=[d for t in body.get("tools",[]) for d in t.get("functionDeclarations",[])]
-                if nonce not in json.dumps(messages) or not any(d.get("name")=="click" for d in tools):
+                if nonce not in json.dumps(messages) or not any(d.get("name")==("key" if keys else "click") for d in tools):
                     self.send_error(400);return
                 with lock:
-                    read=calc.read(BUTTONS[stage] if stage<len(BUTTONS) else None)
+                    read=calc.read(BUTTONS[stage] if not keys and stage<len(BUTTONS) else None)
                     expected=EXPECTED[stage-1] if stage else 0
                     if stage:
                         status=None
@@ -175,9 +267,16 @@ def run(exe,root):
                     if stage==len(BUTTONS):
                         stage+=1;part={"text":"25 + 17 = 42."}
                     else:
-                        stage+=1;point=norm((read["x"],read["y"]))
-                        part={"functionCall":{"id":f"calc-{stage}","name":"click","args":{
-                            "target":point,"button":"left","count":1}}}
+                        stage+=1
+                        if keys:
+                            # Fixed harmless arithmetic on exact owned verified
+                            # foreground Calculator; policy still evaluates
+                            # printable keys and can stop. No generic Return.
+                            part={"functionCall":{"id":f"calc-{stage}","name":"key","args":{"chord":[KEYS[stage-1]]}}}
+                        else:
+                            point=norm((read["x"],read["y"]))
+                            part={"functionCall":{"id":f"calc-{stage}","name":"click","args":{
+                                "target":point,"button":"left","count":1}}}
                     data=json.dumps({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]}).encode()
                 self.send_response(200);self.send_header("Content-Type","application/json")
                 self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
@@ -196,11 +295,11 @@ def run(exe,root):
         deadline=time.monotonic()+20
         while time.monotonic()<deadline:
             if calc.hwnd or calc.qualify():
-                initial=calc.read(BUTTONS[0])
+                initial=calc.read(None if keys else BUTTONS[0])
                 if initial and initial["value"]==0:
                     # Make sure all exact expected controls are present before
                     # allowing any input; unsupported localized/legacy UI BLOCKED.
-                    if all(calc.read(button) is not None for button in BUTTONS):
+                    if keys or all(calc.read(button) is not None for button in BUTTONS):
                         report["fixture_ready"]=True;break
             time.sleep(.25)
         if not report["fixture_ready"]:
@@ -217,6 +316,7 @@ def run(exe,root):
             report["qualification_reason"]=calc.qualification_reason
             report["foreground_image_category"]=getattr(calc,"image_category","unknown")
             report["official_image_verified"]=getattr(calc,"official_image",False)
+            report["control_read_reason"]=getattr(calc,"read_reason","not_run")
             return True
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -239,6 +339,10 @@ def run(exe,root):
         final=calc.read();report["result_exact_42"]=bool(final and final.get("value")==42)
         report["prompt_completed"]=result.returncode==0 and stage==len(BUTTONS)+1
         status=daemon_status(exe,root,env)
+        session=status.get("session") or {}
+        report["owner_state_after_prompt"]=session.get("state")
+        report["pause_cause_after_prompt"]=session.get("pause_cause")
+        report["review_pending_after_prompt"]=session.get("review_id") is not None
         if (status.get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
@@ -260,4 +364,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-calculator-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder)):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:]):raise SystemExit(2)

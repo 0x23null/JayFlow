@@ -23,7 +23,14 @@ STROKES = [((80,80),(220,80)), ((110,120),(110,150)),
            ((80,210),(220,210))]
 
 
-def run(exe, root, gemini_grid=False, responses_wire=False, anthropic_wire=False):
+def run(exe, root, gemini_grid=False, responses_wire=False, anthropic_wire=False, held_out=False):
+    if held_out and not anthropic_wire:raise ValueError("held-out fixture requires Messages wire")
+    strokes=([((65,65),(95,65)),((125,95),(137,95)),((180,130),(196,130)),
+              ((230,160),(238,160)),((100,205),(126,205))] if held_out else STROKES)
+    width,height=(480,290) if held_out else (620,340)
+    targets=",".join("@("+",".join(str(v) for pt in (a,b) for v in pt)+")" for a,b in strokes)
+    hover_point=(300,120)
+    variant_ps="$true" if held_out else "$false"
     nonce=secrets.token_hex(6)
     title=f"JayFlow Synthetic Canvas {nonce}"
     env=local_env(root)
@@ -40,21 +47,29 @@ public static class Dpi {{ [DllImport("user32.dll")] public static extern bool S
 [void][Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
 $form=New-Object Windows.Forms.Form
 $form.Text='{title}'
-$form.ClientSize=New-Object Drawing.Size(620,340)
+$form.AutoScaleMode=[Windows.Forms.AutoScaleMode]::None
+$form.ClientSize=New-Object Drawing.Size({width},{height})
+$variant={variant_ps}
 $form.StartPosition='CenterScreen';$form.TopMost=$true
+if($variant){{
+ $area=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+ $form.StartPosition='Manual'
+ $form.Location=[Drawing.Point]::new($area.X+35,$area.Y+70)
+}}
 $canvas=New-Object Windows.Forms.Panel
 $canvas.Dock='Fill';$canvas.BackColor=[Drawing.Color]::White
 $form.Controls.Add($canvas)
-$bmp=New-Object Drawing.Bitmap(620,340)
+$bmp=New-Object Drawing.Bitmap({width},{height})
 $g=[Drawing.Graphics]::FromImage($bmp)
 $g.Clear([Drawing.Color]::White)
-$state=@{{down=0;up=0;moves=0;dragging=$false;x=0;y=0}}
+$state=@{{down=0;up=0;moves=0;dragging=$false;x=0;y=0;hover=$false;endpoints=@();start=@()}}
+$targets=@({targets})
 $midpoints=@(@(150,80),@(110,135),@(160,135),@(210,135),@(150,210))
 $utf8=[System.Text.UTF8Encoding]::new($false)
 $markerPath='{esc(marker)}'
-function InkNear($x,$y) {{
-  for($dx=-3;$dx -le 3;$dx++) {{
-    for($dy=-3;$dy -le 3;$dy++) {{
+function InkNear($x,$y,$radius=3) {{
+  for($dx=-$radius;$dx -le $radius;$dx++) {{
+    for($dy=-$radius;$dy -le $radius;$dy++) {{
       $p=$bmp.GetPixel($x+$dx,$y+$dy)
       if ($p.R -lt 180 -and $p.G -lt 180 -and $p.B -lt 180) {{ return $true }}
     }}
@@ -63,17 +78,32 @@ function InkNear($x,$y) {{
 }}
 function ReportInk {{
   $results=@()
-  foreach($pt in $midpoints) {{ $results += (InkNear $pt[0] $pt[1]) }}
-  $report=@{{down=$state.down;up=$state.up;moves=$state.moves;ink=$results;stray=(InkNear 300 250)}}
-  [IO.File]::WriteAllText($markerPath,($report|ConvertTo-Json -Compress),$utf8)
+  if($variant){{
+   foreach($line in $targets){{
+    $ok=$true
+    foreach($t in @(0.2,0.5,0.8)){{
+     $x=[int][Math]::Round($line[0]+($line[2]-$line[0])*$t)
+     $y=[int][Math]::Round($line[1]+($line[3]-$line[1])*$t)
+     $ok=$ok -and (InkNear $x $y 1)
+    }}
+    $results+=$ok
+   }}
+  }}else{{foreach($pt in $midpoints){{$results+=(InkNear $pt[0] $pt[1])}}}}
+  $report=@{{down=$state.down;up=$state.up;moves=$state.moves;ink=$results;stray=(InkNear 300 250);hover=$state.hover;hover_ink=(InkNear 300 120 1);endpoints=$state.endpoints}}
+  [IO.File]::WriteAllText($markerPath,($report|ConvertTo-Json -Depth 5 -Compress),$utf8)
 }}
 $canvas.Add_Paint({{param($sender,$eventArgs);$eventArgs.Graphics.DrawImageUnscaled($bmp,0,0)}})
 $canvas.Add_MouseDown({{param($sender,$e)
  if($e.Button -ne [Windows.Forms.MouseButtons]::Left){{return}}
- $state.down++;$state.dragging=$true;$state.x=$e.X;$state.y=$e.Y
+ $state.down++;$state.dragging=$true;$state.x=$e.X;$state.y=$e.Y;$state.start=@($e.X,$e.Y)
 }})
 $canvas.Add_MouseMove({{param($sender,$e)
- if(!$state.dragging -or $e.Button -ne [Windows.Forms.MouseButtons]::Left){{return}}
+ if(!$state.dragging -or $e.Button -ne [Windows.Forms.MouseButtons]::Left){{
+  if($variant -and !$state.hover -and !$state.dragging -and [Math]::Abs($e.X-300) -le 2 -and [Math]::Abs($e.Y-120) -le 2){{
+   $state.hover=$true;ReportInk
+  }}
+  return
+ }}
  $state.moves++
  $pen=New-Object Drawing.Pen([Drawing.Color]::Black,1)
  $g.DrawLine($pen,$state.x,$state.y,$e.X,$e.Y);$pen.Dispose()
@@ -83,7 +113,9 @@ $canvas.Add_MouseUp({{param($sender,$e)
  if(!$state.dragging){{return}}
  $pen=New-Object Drawing.Pen([Drawing.Color]::Black,1)
  $g.DrawLine($pen,$state.x,$state.y,$e.X,$e.Y);$pen.Dispose()
- $state.up++;$state.dragging=$false;$canvas.Invalidate();$canvas.Update()
+ $state.up++;$state.dragging=$false
+ $state.endpoints+=,@($state.start[0],$state.start[1],$e.X,$e.Y)
+ $canvas.Invalidate();$canvas.Update()
  ReportInk
 }})
 $form.Add_Shown({{
@@ -100,24 +132,33 @@ $g.Dispose();$bmp.Dispose()
     report={"scope":"scripted_model_native_drawing_canvas","real_model_test":"NOT_RUN",
             "fixture_ready":False,"owner_verified":False,"prompt_reached_provider":False,
             "provider_dialect":"gemini_http_grid" if gemini_grid else "openai_responses" if responses_wire else "anthropic_messages" if anthropic_wire else "openai_compat",
-            "steps":[],"prompt_completed":False,"owner_stopped":False}
+            "steps":[],"prompt_completed":False,"owner_stopped":False,"held_out":held_out}
     owner=form=server=None
     lock=threading.Lock()
-    stage=0;geometry=None
+    stage=0;geometry=None;hover_sent=False;recovery_stage=None;recovery_observation=None
 
     def ink():
         try:
             value=json.loads(read_text(marker) or "")
-            if len(value.get("ink",[]))==len(STROKES): return value
+            if len(value.get("ink",[]))==len(strokes): return value
         except (ValueError,TypeError): pass
         return {}
 
-    def exact(n):
+    def endpoints_exact(n):
+        if not held_out:return True
+        events=ink().get("endpoints",[])
+        return len(events)==n and all(len(event)==4 and all(abs(actual-target)<=2
+            for actual,target in zip(event,(*a,*b))) for event,(a,b) in zip(events,strokes[:n]))
+
+    def ink_exact(n):
         value=ink()
         return (value.get("down")==n and value.get("up")==n
                 and value.get("moves",0)>=n
-                and value.get("ink")==[i<n for i in range(len(STROKES))]
+                and value.get("ink")==[i<n for i in range(len(strokes))]
                 and value.get("stray") is False)
+
+    def exact(n):
+        return ink_exact(n) and endpoints_exact(n)
 
     def norm(point):
         x,y=point
@@ -154,6 +195,7 @@ $g.Dispose();$bmp.Dispose()
             kind=next(iter(verdict),None) if isinstance(verdict,dict) else None
             detail=verdict.get(kind,{}) if kind else {}
             return {"status":status if status in {"verified","executed","applied_unverified","failed","nack","planned"} else "unknown",
+                    "observation_id":data.get("observation_id") if isinstance(data.get("observation_id"),int) else None,
                     "code":str(data.get("code",""))[:100],
                     "reason":str(data.get("reason",""))[:200],
                     "verdict":kind,
@@ -164,7 +206,7 @@ $g.Dispose();$bmp.Dispose()
         def log_message(self,*_):pass
 
         def do_POST(self):
-            nonlocal stage
+            nonlocal stage,hover_sent,recovery_stage,recovery_observation
             try:
                 size=int(self.headers.get("Content-Length","0"))
                 expected_path="/v1beta/models/fixture-model:generateContent" if gemini_grid else "/v1/responses" if responses_wire else "/v1/messages" if anthropic_wire else "/v1/chat/completions"
@@ -190,7 +232,7 @@ $g.Dispose();$bmp.Dispose()
                         replayed=[p for msg in messages for p in msg.get("parts",[])
                                   if p.get("functionCall",{}).get("id")==f"stroke-{stage}"]
                         if (len(replayed)!=1 or replayed[0].get("thoughtSignature")!="fixture-signature"
-                            or replayed[0]["functionCall"]["args"]!={"from":norm(STROKES[stage-1][0]),"to":norm(STROKES[stage-1][1])}):
+                            or replayed[0]["functionCall"]["args"]!={"from":norm(strokes[stage-1][0]),"to":norm(strokes[stage-1][1])}):
                             self.send_error(400);return
                 elif responses_wire:
                     messages=body.get("input",[])
@@ -204,7 +246,7 @@ $g.Dispose();$bmp.Dispose()
                         previous=[x for x in messages if x.get("type")=="function_call" and x.get("call_id")==f"stroke-{stage}"]
                         opaque=[x for x in messages if x.get("type")=="reasoning" and x.get("id")==f"rs-{stage}"]
                         if (len(previous)!=1 or previous[0].get("name")!="drag" or
-                            json.loads(previous[0].get("arguments","{}"))!={"from":norm(STROKES[stage-1][0]),"to":norm(STROKES[stage-1][1])} or
+                            json.loads(previous[0].get("arguments","{}"))!={"from":norm(strokes[stage-1][0]),"to":norm(strokes[stage-1][1])} or
                             len(opaque)!=1 or opaque[0].get("encrypted_content")!=f"fixture-opaque-{stage}"):
                             self.send_error(400);return
                 elif anthropic_wire:
@@ -218,7 +260,7 @@ $g.Dispose();$bmp.Dispose()
                         previous=[x for x in parts if x.get("type")=="tool_use" and x.get("id")==f"stroke-{stage}"]
                         signed=[x for x in parts if x.get("type")=="thinking" and x.get("signature")==f"fixture-signature-{stage}"]
                         call_exact=(len(previous)==1 and previous[0].get("name")=="drag" and
-                            previous[0].get("input")=={"from":norm(STROKES[stage-1][0]),"to":norm(STROKES[stage-1][1])})
+                            previous[0].get("input")=={"from":norm(strokes[stage-1][0]),"to":norm(strokes[stage-1][1])})
                         thinking_exact=len(signed)==1 and signed[0].get("thinking")==f"fixture-reasoning-{stage}"
                         if not call_exact or not thinking_exact:
                             # Never log raw input, thought, signatures or screenshots.
@@ -234,21 +276,64 @@ $g.Dispose();$bmp.Dispose()
                         if anthropic_wire:report["anthropic_rejection"]={"stage":stage,"reason":"prompt_or_tool"}
                         self.send_error(400);return
                     report["prompt_reached_provider"]=True
-                    if stage:
+                    if held_out and not hover_sent:
+                        if not exact(0) or ink().get("hover") is not False or not active_title(title) or "move" not in names:
+                            self.send_error(409);return
+                        hover_sent=True
+                        records=[{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"held-hover","name":"move","input":{}}},
+                                 {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":json.dumps({"target":norm(hover_point)})}},
+                                 {"type":"content_block_stop","index":0},{"type":"message_stop"}]
+                        wire="".join("data: "+json.dumps(x)+"\n\n" for x in records).encode()
+                        self.send_response(200);self.send_header("Content-Type","text/event-stream")
+                        self.send_header("Content-Length",str(len(wire)));self.end_headers();self.wfile.write(wire)
+                        return
+                    if held_out and stage==0:
+                        observed=ink()
+                        info=receipt(messages,"held-hover")
+                        report["hover_negative"]={"no_ink":exact(0) and observed.get("hover_ink") is False,
+                            "native_hover":observed.get("hover") is True,"engine_status":info["status"]}
+                        if not (report["hover_negative"]["no_ink"] and report["hover_negative"]["native_hover"]
+                                and info["status"] in {"verified","executed","applied_unverified"}):
+                            self.send_error(409);return
+                    if held_out and recovery_stage==stage:
+                        info=receipt(messages,f"recover-{stage}")
+                        fresh=info.get("observation_id")
+                        report["steps"][-1]["fresh_inspect_reconciled"]=(
+                            info["status"] in {"executed","verified"} and isinstance(fresh,int) and
+                            fresh>0 and fresh!=recovery_observation and exact(stage) and active_title(title))
+                        if not report["steps"][-1]["fresh_inspect_reconciled"]:
+                            self.send_error(409);return
+                        recovery_stage=None;recovery_observation=None
+                    elif stage:
                         info=receipt(messages,f"stroke-{stage}")
                         token=info["status"]
-                        entry={"step":stage,"engine_status":token,"native_ink_exact":exact(stage),
-                               "fixture_foreground":active_title(title),
+                        entry={"step":stage,"engine_status":token,"native_ink_exact":ink_exact(stage),
+                               "fixture_foreground":active_title(title),"endpoints_exact":endpoints_exact(stage),
+                               "stroke_px":sum(abs(x-y) for x,y in zip(*strokes[stage-1])),
                                "engine_code":info["code"],"engine_reason":info["reason"],"engine_verdict":info["verdict"],"engine_verdict_reason":info.get("verdict_reason","")}
                         report["steps"].append(entry)
-                        if token not in {"verified","executed","applied_unverified"} or not entry["native_ink_exact"] or not entry["fixture_foreground"]:
+                        if token not in {"verified","executed","applied_unverified"} or not entry["native_ink_exact"] or not entry["endpoints_exact"] or not entry["fixture_foreground"]:
                             self.send_error(409);return
-                    if stage==len(STROKES):
+                        if held_out and token=="applied_unverified":
+                            # Landed ink is never replayed. Request one safe
+                            # read-only fresh frame; guard admission remains
+                            # authoritative for subsequent distinct strokes.
+                            if "inspect" not in names or not info.get("observation_id"):
+                                self.send_error(409);return
+                            recovery_stage=stage;recovery_observation=info["observation_id"]
+                            entry["inspect_requested"]=True
+                            records=[{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":f"recover-{stage}","name":"inspect","input":{}}},
+                                     {"type":"content_block_stop","index":0},{"type":"message_stop"}]
+                            wire="".join("data: "+json.dumps(x)+"\n\n" for x in records).encode()
+                            self.send_response(200);self.send_header("Content-Type","text/event-stream")
+                            self.send_header("Content-Length",str(len(wire)));self.end_headers();self.wfile.write(wire)
+                            return
+                    if stage==len(strokes):
                         delta={"content":"Synthetic drawing task complete."};reason="stop";stage+=1
                     else:
                         if not active_title(title) or not exact(stage):
                             self.send_error(409);return
-                        start,end=STROKES[stage];stage+=1
+                        start,end=strokes[stage];stage+=1
                         args={"from":norm(start),"to":norm(end)}
                         delta={"tool_calls":[{"index":0,"id":f"stroke-{stage}","type":"function",
                                "function":{"name":"drag","arguments":json.dumps(args)}}]}
@@ -304,8 +389,11 @@ $g.Dispose();$bmp.Dispose()
             if active_title(title) and exact(0):
                 try:geometry=json.loads(read_text(geom) or "")
                 except ValueError:pass
-                if geometry and geometry.get("monitors")==1 and geometry["w"]>=400 and geometry["h"]>=260:
-                    report["fixture_ready"]=True;break
+                if geometry and geometry.get("monitors")==1 and geometry["w"]>=400 and geometry["h"]>=260 and (not held_out or (geometry["w"],geometry["h"])==(width,height)):
+                    report["fixture_ready"]=True
+                    report["canvas_geometry"]={"width":geometry["w"],"height":geometry["h"],"screen_width":geometry["vw"],"screen_height":geometry["vh"],
+                                               "offset_x":geometry["x"]-geometry["vx"],"offset_y":geometry["y"]-geometry["vy"]}
+                    break
             time.sleep(.5)
         if not report["fixture_ready"]:raise RuntimeError("Canvas fixture not ready")
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
@@ -331,9 +419,12 @@ $g.Dispose();$bmp.Dispose()
         if not report["owner_verified"] or not active_title(title):raise RuntimeError("Owner or canvas unavailable")
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",f"Draw the five simple test strokes on the synthetic canvas. Fixture {nonce}."],
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
-        report["prompt_completed"]=result.returncode==0 and stage==len(STROKES)+1
+        report["prompt_completed"]=result.returncode==0 and stage==len(strokes)+1
         report["ink_final"]=ink()
-        report["all_ink_exact"]=exact(len(STROKES))
+        report["all_ink_exact"]=ink_exact(len(strokes))
+        report["all_endpoints_exact"]=endpoints_exact(len(strokes))
+        observed_up=report["ink_final"].get("up",0)
+        report["observed_endpoints_exact"]=0<=observed_up<=len(strokes) and endpoints_exact(observed_up)
         status=daemon_status(exe,root,env)
         session=status.get("session") or {}
         report["pause_observed"]=session.get("state")=="paused"
@@ -350,8 +441,10 @@ $g.Dispose();$bmp.Dispose()
         terminate(owner);terminate(form)
         if server:server.shutdown();server.server_close()
     ok=(all(report.get(k) for k in ("fixture_ready","owner_verified","prompt_reached_provider","prompt_completed","all_ink_exact","owner_stopped"))
-        and len(report["steps"])==len(STROKES) and all(x["native_ink_exact"] and x["fixture_foreground"] and x["engine_status"] in {"verified","executed","applied_unverified"} for x in report["steps"]))
+        and report.get("all_endpoints_exact") is True and len(report["steps"])==len(strokes) and all(x["native_ink_exact"] and x["endpoints_exact"] and x["fixture_foreground"] and x["engine_status"] in {"verified","executed","applied_unverified"} for x in report["steps"]))
     report["draw_pipeline"]="VERIFIED_WITH_SCRIPTED_STUB" if ok else "BLOCKED_OR_FAIL"
+    if isinstance(report.get("ink_final"),dict):
+        report["ink_final"].pop("endpoints",None)
     print(json.dumps(report,sort_keys=True));return ok
 
 
@@ -359,4 +452,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-draw-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),gemini_grid="--gemini-grid" in sys.argv[2:],responses_wire="--responses" in sys.argv[2:],anthropic_wire="--anthropic" in sys.argv[2:]):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),gemini_grid="--gemini-grid" in sys.argv[2:],responses_wire="--responses" in sys.argv[2:],anthropic_wire="--anthropic" in sys.argv[2:],held_out="--held-out" in sys.argv[2:]):raise SystemExit(2)

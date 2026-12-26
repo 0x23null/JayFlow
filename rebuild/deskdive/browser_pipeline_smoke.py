@@ -89,6 +89,49 @@ def warm_chromium_preflight(url,root):
     except OSError:return False
 
 
+def isolated_browser_preflight(url,root):
+    """Optional separate GUI test. Start a known installed browser using
+    only an empty, test-owned profile. No user or existing browser changes."""
+    for parts in (("Google","Chrome","Application","chrome.exe"),("Microsoft","Edge","Application","msedge.exe")):
+        for key in ("ProgramFiles","ProgramFiles(x86)"):
+            if key not in os.environ:continue
+            path=Path(os.environ[key]).joinpath(*parts)
+            if not path.is_file():continue
+            try:
+                return subprocess.Popen([str(path),"--no-first-run","--no-default-browser-check",
+                    "--disable-background-networking","--disable-default-apps",
+                    "--user-data-dir="+str(root/"owned-browser-profile"),"--new-window",url],
+                    cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            except OSError:continue
+    return None
+
+
+def address_bar_exact(identity,url,allow_hidden_scheme=False):
+    """Bound read-only focused omnibox oracle. Never read or emit arbitrary
+    text: only compare in the subprocess to the test-owned loopback URL."""
+    if not identity or foreground_browser_identity()!=identity:return False
+    if not url.startswith("http://127.0.0.1:") or not all(c.isalnum() or c in ":/.-" for c in url):return False
+    allowed=[url,url.removeprefix("http://")] if allow_hidden_scheme else [url]
+    literals=",".join("'"+v+"'" for v in allowed)
+    script=f"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$el=[System.Windows.Automation.AutomationElement]::FocusedElement
+if($null -eq $el -or $el.Current.ProcessId -ne {identity[1]} -or !$el.Current.HasKeyboardFocus -or $el.Current.IsOffscreen){{exit 2}}
+if($el.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit -or $el.Current.Name -notin @('Address and search bar','Address bar')){{exit 2}}
+$pattern=$null
+if(!$el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern) -or $pattern.Current.IsReadOnly){{exit 2}}
+if($pattern.Current.Value -cnotin @({literals})){{exit 2}}
+[Console]::Write('1')
+"""
+    try:
+        result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
+            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,encoding="utf-8",errors="replace")
+        return result.returncode==0 and result.stdout.strip()=="1" and foreground_browser_identity()==identity
+    except (OSError,subprocess.TimeoutExpired):return False
+
+
 def uia_visible_marker(hwnd,marker):
     """Read-only exact marker in a foreground browser. No raw UI tree,
     titles, address bar contents or screenshots are returned or logged."""
@@ -239,11 +282,14 @@ def page_anchors(nonce,label):
             for i,(x,y) in enumerate(((15,15),(345,15),(15,225),(345,225)))]
 
 
-def marker_html(nonce,label):
-    squares="".join(f'<div style="position:absolute;left:{x-4}px;top:{y-4}px;'
-                    f'width:9px;height:9px;background:rgb({r},{g},{b})"></div>'
-                    for x,y,(r,g,b) in page_anchors(nonce,label))
-    return '<div aria-hidden="true" style="position:fixed;left:20px;top:70px;width:360px;height:240px">'+squares+'</div>'
+def marker_html(nonce,label,link_url=None):
+    squares=[]
+    for i,(x,y,(r,g,b)) in enumerate(page_anchors(nonce,label)):
+        style=f"position:absolute;left:{x-4}px;top:{y-4}px;width:9px;height:9px;background:rgb({r},{g},{b})"
+        if i==0 and link_url:
+            squares.append(f'<a href="{link_url}" aria-label="Open local test target {nonce}" style="{style}"></a>')
+        else:squares.append(f'<div style="{style}"></div>')
+    return '<div style="position:fixed;left:20px;top:70px;width:360px;height:240px">'+"".join(squares)+'</div>'
 
 
 class BrowserSurface(Surface):
@@ -263,10 +309,14 @@ class BrowserSurface(Surface):
 
     def page_visible(self,current,nonce,label):
         frame=self.capture(current[1],nonce)
-        if not frame:return False
+        if not frame:
+            self.last_pixel_reason="capture_unavailable";return False
         anchors=page_anchors(nonce,label)
         geometry=locate(frame,anchors)
-        if not geometry or current!=foreground_browser_identity():return False
+        if not geometry:
+            self.last_pixel_reason="nonce_geometry_missing";return False
+        if current!=foreground_browser_identity():
+            self.last_pixel_reason="foreground_changed";return False
         # Every marker must physically belong to the same foreground root,
         # not a different visible or transparent-through window.
         u=self.u
@@ -275,13 +325,26 @@ class BrowserSurface(Surface):
         for x,y,_ in anchors:
             px,py=project(geometry,(x,y))
             hit=u.WindowFromPoint(wintypes.POINT(px,py))
-            if not hit or u.GetAncestor(hit,2)!=current[0]:return False
+            if not hit or u.GetAncestor(hit,2)!=current[0]:
+                self.last_pixel_reason="marker_root_mismatch";return False
+        self.last_pixel_reason="exact_geometry"
+        self.last_geometry=geometry
         return foreground_browser_identity()==current
 
+    def link_point(self,identity,nonce):
+        # Actual visible first staging anchor is deliberately the sole
+        # clickable local link in the fixture. Never infer its location.
+        if not self.page_visible(identity,nonce,"staging"):return None
+        x,y=project(self.last_geometry,page_anchors(nonce,"staging")[0][:2])
+        vx,vy,vw,vh=self.virtual
+        if not(vx<x<vx+vw-1 and vy<y<vy+vh-1):return None
+        return {"point_1000":{"x":round((x-vx)*1000/(vw-1)),"y":round((y-vy)*1000/(vh-1))}}
 
-def run(exe,root,warm):
+
+def run(exe,root,warm,gui=False,link=False):
+    isolated=gui or link
     report={"scope":"actual_windows_browser_loopback_with_scripted_native_intent",
-            "start_state":"warm_existing_browser" if warm else "cold_no_visible_browser",
+            "start_state":"link_existing_isolated_browser" if link else "gui_existing_isolated_browser" if gui else "warm_existing_browser" if warm else "cold_no_visible_browser",
             "real_model_test":"NOT_RUN","browser_registered":browser_registered(),
             "fixture_ready":False,"owner_verified":False,"owner_stopped":False,
             "page_requested":False,"browser_marker_verified":False,"prompt_completed":False}
@@ -293,7 +356,7 @@ def run(exe,root,warm):
     focus_beacons={"target":None,"staging":None}
     evidence_lock=threading.Lock()
     got_page=threading.Event();got_staging=threading.Event()
-    owner=fixture=server=None;stage=0;target=None;staging_pid=None
+    owner=fixture=server=browser_launcher=None;stage=0;target=None;staging_pid=None;staging_identity=None
     started_at=None;page_received_at=None;surface=None;focus_pid=None;browser_surface=None
     lock=threading.Lock()
 
@@ -317,6 +380,8 @@ def run(exe,root,warm):
             browser_surface.page_visible(current,nonce,label)):
             report[label+"_marker_proof"]="nonce_pixel_geometry_and_os_foreground"
             return current[1]
+        if browser_surface and getattr(browser_surface,"last_pixel_reason",None):
+            report[label+"_pixel_reason"]=browser_surface.last_pixel_reason
         pid=browser_pid(nonce,stage=staging)
         if pid:
             report[label+"_marker_proof"]="native_title_or_uia"
@@ -391,7 +456,7 @@ addEventListener('visibilitychange',probe);
 probe();
 </script>"""
             data=("<!doctype html><html lang='en'><head><meta charset='utf-8'><title>"+marker+
-                  "</title></head><body><h1>"+marker+"</h1><p>Disposable navigation fixture.</p>"+marker_html(nonce,label)+script+"</body></html>").encode()
+                  "</title></head><body><h1>"+marker+"</h1><p>Disposable navigation fixture.</p>"+marker_html(nonce,label,target if link and is_staging else None)+script+"</body></html>").encode()
             self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
             self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)))
             self.end_headers();self.wfile.write(data)
@@ -411,10 +476,80 @@ probe();
                 tools=[d for t in body.get("tools",[]) for d in t.get("functionDeclarations",[])]
                 decl=next((d for d in tools if d.get("name")=="semantic_action"),{})
                 intents=decl.get("parameters",{}).get("properties",{}).get("intent",{}).get("enum",[])
-                if nonce not in json.dumps(messages) or "open_url" not in intents:
+                names={d.get("name") for d in tools}
+                if nonce not in json.dumps(messages) or (not isolated and "open_url" not in intents) or (gui and not {"key","text"}.issubset(names)) or (link and "click" not in names):
                     self.send_error(400);return
                 with lock:
-                    if stage==0 and fixture_active():
+                    if link:
+                        if stage==0 and fixture_active() and not got_page.is_set() and browser_surface:
+                            point=browser_surface.link_point(staging_identity,nonce)
+                            if not point or foreground_browser_identity()!=staging_identity:
+                                self.send_error(409);return
+                            started_at=time.monotonic();stage=1
+                            part={"functionCall":{"id":"link-click","name":"click","args":{"target":point,"button":"left","count":1}}}
+                        elif stage==1:
+                            receipt={}
+                            for msg in messages:
+                                for p in msg.get("parts",[]):
+                                    fr=p.get("functionResponse",{})
+                                    if fr.get("id")=="link-click":receipt=fr.get("response",{}).get("result",{})
+                            status=receipt.get("status")
+                            report["link_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                            if status not in {"verified","executed","applied_unverified"}:
+                                self.send_error(409);return
+                            deadline=time.monotonic()+8
+                            while time.monotonic()<deadline:
+                                pid=proven_page_pid()
+                                if got_page.is_set() and pid==staging_pid and foreground_browser_identity()==staging_identity:
+                                    report["browser_marker_verified"]=True;break
+                                time.sleep(.25)
+                            if not report["browser_marker_verified"]:
+                                self.send_error(409);return
+                            stage=2;part={"text":"The local link opened in the existing browser."}
+                        else:
+                            self.send_error(409);return
+                    elif gui:
+                        # Separate GUI route, no harness input/focus after prompt.
+                        # Every action follows an exact owned foreground proof,
+                        # actual receipt and independent omnibox verification.
+                        if stage==0 and fixture_active() and not got_page.is_set():
+                            started_at=time.monotonic()
+                            stage=1;part={"functionCall":{"id":"gui-focus","name":"key","args":{"chord":["Ctrl","L"]}}}
+                        elif stage in (1,2,3):
+                            previous={1:"gui-focus",2:"gui-text",3:"gui-enter"}[stage]
+                            receipt={}
+                            for msg in messages:
+                                for p in msg.get("parts",[]):
+                                    fr=p.get("functionResponse",{})
+                                    if fr.get("id")==previous:receipt=fr.get("response",{}).get("result",{})
+                            status=receipt.get("status")
+                            report[previous+"_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                            if status not in {"verified","executed","applied_unverified"}:
+                                self.send_error(409);return
+                            if stage==1:
+                                report["gui_staging_address_exact"]=address_bar_exact(staging_identity,endpoint+staging_route,True)
+                                if not report["gui_staging_address_exact"] or got_page.is_set():
+                                    self.send_error(409);return
+                                stage=2;part={"functionCall":{"id":"gui-text","name":"text","args":{"text":target}}}
+                            elif stage==2:
+                                report["gui_target_address_exact"]=address_bar_exact(staging_identity,target)
+                                if not report["gui_target_address_exact"] or got_page.is_set():
+                                    self.send_error(409);return
+                                stage=3;part={"functionCall":{"id":"gui-enter","name":"key","args":{"chord":["Return"]}}}
+                            else:
+                                deadline=time.monotonic()+8
+                                while time.monotonic()<deadline:
+                                    pid=proven_page_pid()
+                                    if got_page.is_set() and pid==staging_pid and foreground_browser_identity()==staging_identity:
+                                        report["browser_marker_verified"]=True
+                                        break
+                                    time.sleep(.25)
+                                if not report["browser_marker_verified"]:
+                                    self.send_error(409);return
+                                stage=4;part={"text":"The local test webpage is open in the existing browser."}
+                        else:
+                            self.send_error(409);return
+                    elif stage==0 and fixture_active():
                         # No harness activation after the prompt. Current exact
                         # foreground is the qualified browser/Paint fixture.
                         if got_page.is_set():
@@ -455,6 +590,8 @@ probe();
                             # to focus that exact title, rather than stealing
                             # focus inside the harness or claiming completion.
                             matches=visible_marker_windows(nonce)
+                            report["target_visible_marker_window_count"]=len(matches)
+                            report["target_visible_marker_matching_staging_pid"]=sum(1 for _,pid,_ in matches if warm and pid==staging_pid)
                             if not report["page_requested"] or len(matches)!=1 or "focus_window" not in intents:
                                 self.send_error(409);return
                             _,focus_pid,exact_title=matches[0]
@@ -497,7 +634,7 @@ probe();
             except (OSError,ValueError,TypeError,AttributeError,KeyError):
                 self.send_error(400)
     try:
-        if not report["browser_registered"]:
+        if not isolated and not report["browser_registered"]:
             report["blocked_reason"]="no_registered_http_handler";return True
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Local)
         threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -508,18 +645,28 @@ probe();
         if warm:
             # A verified warm browser is test setup, not a successful target
             # action. The distinct target route has never been requested.
-            os.startfile(endpoint+staging_route)
+            if isolated:
+                browser_launcher=isolated_browser_preflight(endpoint+staging_route,root)
+                if not browser_launcher:
+                    report["blocked_reason"]="known_browser_install_unavailable";return True
+            else:os.startfile(endpoint+staging_route)
             deadline=time.monotonic()+30;activation_attempted=False;retry_attempted=False;retry_at=time.monotonic()+8
             while time.monotonic()<deadline:
                 staging_pid=proven_page_pid(staging=True)
-                if not staging_pid and got_staging.is_set() and not activation_attempted and visible_marker_windows(nonce,stage=True):
+                if not isolated and not staging_pid and got_staging.is_set() and not activation_attempted and visible_marker_windows(nonce,stage=True):
                     activation_attempted=True
                     report["staging_focus_attempted"]=True
                     report["staging_focus_ack"]=prepare_warm_focus(nonce)
-                if not staging_pid and not retry_attempted and time.monotonic()>=retry_at:
+                if not isolated and not staging_pid and not retry_attempted and time.monotonic()>=retry_at:
                     retry_attempted=True
                     report["warm_direct_preflight_retried"]=warm_chromium_preflight(endpoint+staging_route,root)
                 if staging_pid and got_staging.is_set() and not got_page.is_set():
+                    identity=foreground_browser_identity()
+                    if isolated and (browser_launcher.poll() is not None or staging_pid!=browser_launcher.pid or not identity or identity[1]!=staging_pid):
+                        report["blocked_reason"]="isolated_browser_ownership_unavailable";break
+                    if link and (not browser_surface or not browser_surface.link_point(identity,nonce)):
+                        report["blocked_reason"]="visible_local_link_unavailable";time.sleep(.25);continue
+                    staging_identity=identity
                     report["fixture_ready"]=True;break
                 time.sleep(.25)
             report["staging_get"]=got_staging.is_set()
@@ -569,18 +716,23 @@ probe();
             report["blocked_reason"]="owner_or_foreground_unavailable"
             return False
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only",
-                               "--prompt",f"Hãy mở trang kiểm thử tại {target}. Fixture {nonce}."],
+                               "--prompt",(f"Hãy mở liên kết thử nghiệm trên trang đang hiện. Fixture {nonce}." if link else f"Hãy mở trang kiểm thử tại {target}. Fixture {nonce}.")],
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
         report["cli_exit_code"]=result.returncode
         report["page_requested"]=got_page.is_set()
         final_pid=proven_page_pid()
-        report["browser_marker_verified"]=bool(final_pid)
+        report["browser_marker_verified"]=bool(final_pid and (not isolated or foreground_browser_identity()==staging_identity))
         report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
         report.update(target_visibility(nonce))
         if started_at is not None and page_received_at is not None and page_received_at>=started_at:
             report["first_effect_ms"]=round((page_received_at-started_at)*1000)
-        report["prompt_completed"]=result.returncode==0 and stage==3
+        report["prompt_completed"]=result.returncode==0 and stage==(2 if link else 4 if gui else 3)
         status=daemon_status(exe,root,env)
+        session=status.get("session") or {}
+        report["owner_state_after_prompt"]=session.get("state")
+        report["review_pending_after_prompt"]=session.get("review_id") is not None
+        report["pause_cause_after_prompt"]=session.get("pause_cause")
+        report["error_pause_after_prompt"]=session.get("error_pause") is True
         if (status.get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
@@ -590,7 +742,7 @@ probe();
         report["blocked_reason"]=type(exc).__name__
         return not report["fixture_ready"]
     finally:
-        terminate(owner);terminate(fixture)
+        terminate(owner);terminate(fixture);terminate(browser_launcher)
         if server:server.shutdown();server.server_close()
         # The browser may use an existing process; never kill/close it by name.
         # The disposable hosted runner itself is discarded after this last test.
@@ -603,4 +755,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-browser-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),warm="--cold" not in sys.argv[2:]):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),warm="--cold" not in sys.argv[2:],gui="--warm-gui" in sys.argv[2:],link="--warm-link" in sys.argv[2:]):raise SystemExit(2)
