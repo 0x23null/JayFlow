@@ -23,7 +23,7 @@ STROKES = [((80,80),(220,80)), ((110,120),(110,150)),
            ((80,210),(220,210))]
 
 
-def run(exe, root):
+def run(exe, root, gemini_grid=False):
     nonce=secrets.token_hex(6)
     title=f"JayFlow Synthetic Canvas {nonce}"
     env=local_env(root)
@@ -99,6 +99,7 @@ $g.Dispose();$bmp.Dispose()
 """,encoding="utf-8")
     report={"scope":"scripted_model_native_drawing_canvas","real_model_test":"NOT_RUN",
             "fixture_ready":False,"owner_verified":False,"prompt_reached_provider":False,
+            "provider_dialect":"gemini_http_grid" if gemini_grid else "openai_compat",
             "steps":[],"prompt_completed":False,"owner_stopped":False}
     owner=form=server=None
     lock=threading.Lock()
@@ -122,27 +123,33 @@ $g.Dispose();$bmp.Dispose()
         x,y=point
         g=geometry
         if not 0<x<g["w"]-1 or not 0<y<g["h"]-1:raise ValueError("outside canvas")
-        return {"point":{"x":(g["x"]+x-g["vx"])/(g["vw"]-1),
-                         "y":(g["y"]+y-g["vy"])/(g["vh"]-1)}}
+        px=(g["x"]+x-g["vx"])/(g["vw"]-1)
+        py=(g["y"]+y-g["vy"])/(g["vh"]-1)
+        if gemini_grid:
+            return {"point_1000":{"x":round(px*1000),"y":round(py*1000)}}
+        return {"point":{"x":px,"y":py}}
 
     def receipt(messages,ident):
+        data=None
         for msg in messages:
-            if msg.get("role")=="tool" and msg.get("tool_call_id")==ident:
+            if gemini_grid:
+                for part in msg.get("parts",[]):
+                    fr=part.get("functionResponse",{})
+                    if fr.get("id")==ident and fr.get("name")=="drag":
+                        data=fr.get("response",{}).get("result")
+            elif msg.get("role")=="tool" and msg.get("tool_call_id")==ident:
                 val=msg.get("content","")
                 data=json.loads(val) if isinstance(val,str) else val
-                if isinstance(data,dict):
-                    status=data.get("status")
-                    # No real credentials, model output or personal content
-                    # exists in this disposable fixture. Preserve bounded
-                    # engine reasons to distinguish target/guard/review errors.
-                    verdict=data.get("verdict")
-                    kind=next(iter(verdict),None) if isinstance(verdict,dict) else None
-                    detail=verdict.get(kind,{}) if kind else {}
-                    return {"status":status if status in {"verified","executed","applied_unverified","failed","nack","planned"} else "unknown",
-                            "code":str(data.get("code",""))[:100],
-                            "reason":str(data.get("reason",""))[:200],
-                            "verdict":kind,
-                            "verdict_reason":str(detail.get("reason",""))[:200] if isinstance(detail,dict) else ""}
+        if isinstance(data,dict):
+            status=data.get("status")
+            verdict=data.get("verdict")
+            kind=next(iter(verdict),None) if isinstance(verdict,dict) else None
+            detail=verdict.get(kind,{}) if kind else {}
+            return {"status":status if status in {"verified","executed","applied_unverified","failed","nack","planned"} else "unknown",
+                    "code":str(data.get("code",""))[:100],
+                    "reason":str(data.get("reason",""))[:200],
+                    "verdict":kind,
+                    "verdict_reason":str(detail.get("reason",""))[:200] if isinstance(detail,dict) else ""}
         return {"status":"missing","code":"","reason":"","verdict":None}
 
     class Model(http.server.BaseHTTPRequestHandler):
@@ -152,10 +159,33 @@ $g.Dispose();$bmp.Dispose()
             nonlocal stage
             try:
                 size=int(self.headers.get("Content-Length","0"))
-                if self.path!="/v1/chat/completions" or not 0<size<=12*1024*1024:
+                expected_path="/v1beta/models/fixture-model:generateContent" if gemini_grid else "/v1/chat/completions"
+                if self.path!=expected_path or not 0<size<=12*1024*1024:
                     self.send_error(400);return
-                body=json.loads(self.rfile.read(size));messages=body.get("messages",[])
-                names={x.get("function",{}).get("name") for x in body.get("tools",[])}
+                body=json.loads(self.rfile.read(size))
+                if gemini_grid:
+                    messages=body.get("contents",[])
+                    declarations=[x for group in body.get("tools",[]) for x in group.get("functionDeclarations",[])]
+                    names={x.get("name") for x in declarations}
+                    drag=next((d for d in declarations if d.get("name")=="drag"),{})
+                    fields=drag.get("parameters",{}).get("properties",{})
+                    for key in ("from","to"):
+                        target=fields.get(key,{})
+                        grid=target.get("properties",{}).get("point_1000",{})
+                        if (target.get("required")!=["point_1000"] or
+                            any(grid.get("properties",{}).get(axis,{}).get("maximum")!=1000 for axis in ("x","y"))):
+                            self.send_error(400);return
+                    # Each original signed call must be replayed in its
+                    # original provider coordinate convention before the reply.
+                    if stage:
+                        replayed=[p for msg in messages for p in msg.get("parts",[])
+                                  if p.get("functionCall",{}).get("id")==f"stroke-{stage}"]
+                        if (len(replayed)!=1 or replayed[0].get("thoughtSignature")!="fixture-signature"
+                            or replayed[0]["functionCall"]["args"]!={"from":norm(STROKES[stage-1][0]),"to":norm(STROKES[stage-1][1])}):
+                            self.send_error(400);return
+                else:
+                    messages=body.get("messages",[])
+                    names={x.get("function",{}).get("name") for x in body.get("tools",[])}
                 with lock:
                     if nonce not in json.dumps(messages) or "drag" not in names:
                         self.send_error(400);return
@@ -175,14 +205,23 @@ $g.Dispose();$bmp.Dispose()
                         if not active_title(title) or not exact(stage):
                             self.send_error(409);return
                         start,end=STROKES[stage];stage+=1
+                        args={"from":norm(start),"to":norm(end)}
                         delta={"tool_calls":[{"index":0,"id":f"stroke-{stage}","type":"function",
-                               "function":{"name":"drag","arguments":json.dumps({"from":norm(start),"to":norm(end)})}}]}
+                               "function":{"name":"drag","arguments":json.dumps(args)}}]}
                         reason="tool_calls"
-                    chunks=[{"choices":[{"index":0,"delta":delta,"finish_reason":None}]},
-                            {"choices":[{"index":0,"delta":{},"finish_reason":reason}]}]
-                    wire=("".join("data: "+json.dumps(c)+"\n\n" for c in chunks)+"data: [DONE]\n\n").encode()
-                self.send_response(200);self.send_header("Content-Type","text/event-stream");self.send_header("Content-Length",str(len(wire)));self.end_headers();self.wfile.write(wire)
-            except (ValueError,OSError,TypeError,KeyError,IndexError):
+                    if gemini_grid:
+                        part={"text":delta["content"]} if reason=="stop" else {
+                            "thoughtSignature":"fixture-signature",
+                            "functionCall":{"id":f"stroke-{stage}","name":"drag","args":args}}
+                        wire=json.dumps({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]}).encode()
+                        content_type="application/json"
+                    else:
+                        chunks=[{"choices":[{"index":0,"delta":delta,"finish_reason":None}]},
+                                {"choices":[{"index":0,"delta":{},"finish_reason":reason}]}]
+                        wire=("".join("data: "+json.dumps(c)+"\n\n" for c in chunks)+"data: [DONE]\n\n").encode()
+                        content_type="text/event-stream"
+                self.send_response(200);self.send_header("Content-Type",content_type);self.send_header("Content-Length",str(len(wire)));self.end_headers();self.wfile.write(wire)
+            except (ValueError,OSError,TypeError,KeyError,IndexError,AttributeError):
                 self.send_error(400)
 
     try:
@@ -199,7 +238,9 @@ $g.Dispose();$bmp.Dispose()
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         cfg=root/"stub.toml"
-        cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "openai-compat"\nendpoint = "http://127.0.0.1:{server.server_address[1]}/v1"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
+        dialect="gemini-http" if gemini_grid else "openai-compat"
+        version="v1beta" if gemini_grid else "v1"
+        cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "{dialect}"\nendpoint = "http://127.0.0.1:{server.server_address[1]}/{version}"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
         owner=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,
                                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(40):
@@ -242,4 +283,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-draw-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder)):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),gemini_grid="--gemini-grid" in sys.argv[2:]):raise SystemExit(2)
