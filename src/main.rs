@@ -60,7 +60,13 @@ struct App {
     save_status: String,
     own_hwnd: Option<isize>,
     capture_protection: windows_ui::CaptureProtectionState,
+    job_requires_protection: bool,
     instance_guard: Option<windows_ui::SingleInstanceGuard>,
+}
+fn requires_capture_protection(settings: &Settings, prompt: &str, smoke: bool) -> bool {
+    !smoke
+        && !settings.demo
+        && !(settings.mode == Mode::Drive && engine::quick_action(prompt).is_some())
 }
 impl App {
     fn new(ctx: &egui::Context, smoke: bool) -> Self {
@@ -121,6 +127,7 @@ impl App {
             save_status: String::new(),
             own_hwnd: None,
             capture_protection: windows_ui::CaptureProtectionState::new(),
+            job_requires_protection: false,
             instance_guard: None,
         };
         if smoke {
@@ -137,10 +144,47 @@ impl App {
             }
         }
     }
+    fn sync_capture_protection_at(
+        &mut self,
+        now: Instant,
+        apply_protection: impl FnOnce(bool) -> Result<(), String>,
+    ) {
+        let protect = self.job.is_some() && self.job_requires_protection;
+        if let windows_ui::CaptureProtectionUpdate::Failed {
+            error,
+            attempt,
+            exhausted,
+        } = self.capture_protection.sync(protect, now, apply_protection)
+        {
+            eprintln!("jayflow: capture protection failed (attempt {attempt}): {error}");
+            if attempt == 1 || exhausted {
+                self.log.push(format!(
+                    "Cảnh báo bảo vệ chụp màn hình: {error}{}",
+                    if exhausted {
+                        " (đã dừng thử lại)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            if protect && exhausted {
+                self.stop();
+                self.error = true;
+                self.status = "Đã dừng: mất bảo vệ chụp màn hình".into();
+                self.answer = format!(
+                    "Đã dừng phiên chụp màn hình vì bảo vệ ẩn cửa sổ thất bại sau nhiều lần thử. Chi tiết: {error}"
+                );
+            }
+        }
+    }
     fn busy(&self) -> bool {
         self.job.is_some() || self.voice.is_some()
     }
     fn start(&mut self) {
+        let hwnd = self.own_hwnd;
+        self.start_with_protector(|enabled| windows_ui::set_capture_protection_hwnd(hwnd, enabled));
+    }
+    fn start_with_protector(&mut self, apply_protection: impl FnOnce(bool) -> Result<(), String>) {
         if self.busy() {
             return;
         }
@@ -156,6 +200,26 @@ impl App {
         // followed by the actual-recipient + desktop-control consent screen.
         let mut settings = self.settings.clone();
         settings.drive_approved = settings.mode == Mode::Drive;
+        let protect = requires_capture_protection(&settings, &self.prompt, self.smoke);
+        if protect {
+            if let Err(e) = self
+                .capture_protection
+                .preflight_enable(Instant::now(), apply_protection)
+            {
+                let msg = format!(
+                    "Đã chặn phiên chụp màn hình vì không thể ẩn cửa sổ JayFlow khỏi ảnh chụp (tránh lộ cài đặt/API key). Chi tiết: {e}"
+                );
+                self.job_requires_protection = false;
+                self.status = "Không thể bảo vệ cửa sổ khỏi ảnh chụp".into();
+                self.log.push(format!("Cảnh báo bảo vệ chụp màn hình: {e}"));
+                self.answer = msg;
+                self.error = true;
+                if !self.smoke {
+                    self.collapsed = true;
+                }
+                return;
+            }
+        }
         if settings.drive_approved && !settings.demo && !self.smoke {
             if let Some(previous) = self.last_foreground {
                 windows_ui::restore_foreground(previous);
@@ -164,6 +228,7 @@ impl App {
         match engine::launch(settings, self.prompt.clone()) {
             Ok(job) => {
                 self.job = Some(job);
+                self.job_requires_protection = protect;
                 self.since = Some(Instant::now());
                 self.status = "Đang chuẩn bị…".into();
                 if !self.smoke {
@@ -171,6 +236,7 @@ impl App {
                 }
             }
             Err(e) => {
+                self.job_requires_protection = false;
                 self.status = "Không thể bắt đầu".into();
                 self.answer = e;
                 self.error = true;
@@ -319,6 +385,7 @@ impl App {
                     self.duration = self.since.take().map(|t| t.elapsed());
                     self.consent = None;
                     self.job = None;
+                    self.job_requires_protection = false;
                     match r {
                         Ok(()) => {
                             self.status = if self.settings.demo {
@@ -824,29 +891,10 @@ impl App {
         }
         // Exclude only while an actual desktop session is active. Restore
         // ordinary screenshot behavior when idle, including after errors.
-        let protect = self.job.is_some() && !self.settings.demo && !self.smoke;
-        if let windows_ui::CaptureProtectionUpdate::Failed {
-            error,
-            attempt,
-            exhausted,
-        } = self
-            .capture_protection
-            .sync(protect, Instant::now(), |enabled| {
-                windows_ui::set_capture_protection_hwnd(self.own_hwnd, enabled)
-            })
-        {
-            eprintln!("jayflow: capture protection failed (attempt {attempt}): {error}");
-            if attempt == 1 || exhausted {
-                self.log.push(format!(
-                    "Cảnh báo bảo vệ chụp màn hình: {error}{}",
-                    if exhausted {
-                        " (đã dừng thử lại)"
-                    } else {
-                        ""
-                    }
-                ));
-            }
-        }
+        let own_hwnd = self.own_hwnd;
+        self.sync_capture_protection_at(Instant::now(), |enabled| {
+            windows_ui::set_capture_protection_hwnd(own_hwnd, enabled)
+        });
         let busy = self.busy();
         if ctx.input(|i| i.viewport().close_requested()) && busy {
             self.closing = true;
@@ -1189,9 +1237,12 @@ fn main() -> eframe::Result<()> {
     let instance_guard = if smoke {
         None
     } else {
-        match windows_ui::SingleInstanceGuard::acquire(runtime::app_dir().ok().as_deref()) {
-            Ok(windows_ui::InstanceAcquire::Primary(guard)) => Some(guard),
-            Ok(windows_ui::InstanceAcquire::AlreadyRunning { focused }) => {
+        match windows_ui::evaluate_single_instance(
+            windows_ui::SingleInstanceGuard::acquire(runtime::app_dir().ok().as_deref()),
+            cfg!(windows),
+        ) {
+            windows_ui::StartupGuardAction::Launch(guard) => Some(guard),
+            windows_ui::StartupGuardAction::ExitAlreadyRunning { focused } => {
                 eprintln!(
                     "JayFlow is already running ({}).",
                     if focused {
@@ -1202,9 +1253,14 @@ fn main() -> eframe::Result<()> {
                 );
                 return Ok(());
             }
-            Err(e) => {
-                eprintln!("jayflow: single-instance guard unavailable: {e}");
-                None
+            windows_ui::StartupGuardAction::FailClosed(e) => {
+                windows_ui::show_startup_error(
+                    windows_ui::TITLE,
+                    &format!(
+                        "Không thể khởi chạy JayFlow an toàn vì bộ khóa chống mở trùng gặp lỗi:\n{e}"
+                    ),
+                );
+                return Err(eframe::Error::AppCreation(e.into()));
             }
         }
     };
@@ -1254,5 +1310,72 @@ mod overlay_tests {
         assert!(!app.bubble_visible());
         assert_eq!(app.answer, "Đã hoàn thành");
         assert_eq!(translate_status("Thinking"), "Đang suy nghĩ…");
+    }
+
+    #[test]
+    fn real_capture_start_fails_closed_when_capture_protection_preflight_fails() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, true);
+        app.stop();
+        app.job = None;
+        app.job_requires_protection = false;
+        app.smoke = false;
+        app.settings.demo = false;
+        app.settings.mode = Mode::Drive;
+        app.prompt = "Ghi chú thử nghiệm".into();
+        assert!(requires_capture_protection(
+            &app.settings,
+            &app.prompt,
+            app.smoke
+        ));
+        app.start_with_protector(|enabled| {
+            assert!(enabled);
+            Err("mock affinity error".into())
+        });
+        assert!(app.job.is_none(), "real capture job must not start");
+        assert!(!app.job_requires_protection);
+        assert!(app.error);
+        assert_eq!(app.status, "Không thể bảo vệ cửa sổ khỏi ảnh chụp");
+        assert!(app.answer.contains("mock affinity error"));
+        assert!(
+            app.capture_protection
+                .warning()
+                .is_some_and(|w| w.contains("mock affinity error"))
+        );
+        // Prevent Drop for App from invoking global shutdown_warm across parallel tests.
+        app.smoke = true;
+    }
+
+    #[test]
+    fn active_real_capture_stops_when_capture_protection_retries_exhaust() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, true);
+        app.stop();
+        let (_tx, rx) = mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.job = Some(Job {
+            rx,
+            cancel: cancel.clone(),
+        });
+        app.job_requires_protection = true;
+        let start = Instant::now();
+        app.sync_capture_protection_at(start, |_| Err("lost protection 1".into()));
+        assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
+        app.sync_capture_protection_at(
+            start + windows_ui::CAPTURE_PROTECTION_RETRY_INTERVAL,
+            |_| Err("lost protection 2".into()),
+        );
+        assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
+        app.sync_capture_protection_at(
+            start + windows_ui::CAPTURE_PROTECTION_RETRY_INTERVAL * 2,
+            |_| Err("lost protection 3".into()),
+        );
+        assert!(
+            cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "active real capture must stop when bounded retries exhaust"
+        );
+        assert!(app.error);
+        assert_eq!(app.status, "Đã dừng: mất bảo vệ chụp màn hình");
+        assert!(app.answer.contains("lost protection 3"));
     }
 }

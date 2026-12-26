@@ -121,9 +121,40 @@ impl CaptureProtectionState {
     }
 
     pub fn warning(&self) -> Option<&str> {
-        (!self.applied)
-            .then_some(self.last_error.as_deref())
-            .flatten()
+        self.last_error.as_deref()
+    }
+
+    /// Preflights capture protection before a real capture session starts.
+    /// Fails closed on any error without advancing to job launch; caches success
+    /// so subsequent frames do not spam Win32.
+    pub fn preflight_enable(
+        &mut self,
+        _now: Instant,
+        apply: impl FnOnce(bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.desired && self.applied {
+            return Ok(());
+        }
+        match apply(true) {
+            Ok(()) => {
+                self.desired = true;
+                self.applied = true;
+                self.attempts = 0;
+                self.next_retry_at = None;
+                self.last_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                // Keep idle state unprotected (WDA_NONE) so render() does not
+                // clear the preflight warning while no session is running.
+                self.desired = false;
+                self.applied = true;
+                self.attempts = 0;
+                self.next_retry_at = None;
+                self.last_error = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 
     pub fn sync(
@@ -184,6 +215,91 @@ pub enum InstanceAcquire {
     AlreadyRunning {
         focused: bool,
     },
+}
+
+pub enum StartupGuardAction {
+    Launch(SingleInstanceGuard),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ExitAlreadyRunning {
+        focused: bool,
+    },
+    #[cfg_attr(not(windows), allow(dead_code))]
+    FailClosed(String),
+}
+
+/// Evaluates the single-instance check result. On Windows, any guard error
+/// fails closed rather than launching an unguarded duplicate instance.
+pub fn evaluate_single_instance(
+    res: Result<InstanceAcquire, String>,
+    is_windows: bool,
+) -> StartupGuardAction {
+    match res {
+        Ok(InstanceAcquire::Primary(guard)) => StartupGuardAction::Launch(guard),
+        Ok(InstanceAcquire::AlreadyRunning { focused }) => {
+            StartupGuardAction::ExitAlreadyRunning { focused }
+        }
+        Err(err) if is_windows => StartupGuardAction::FailClosed(err),
+        Err(_) => StartupGuardAction::Launch({
+            #[cfg(not(windows))]
+            {
+                SingleInstanceGuard
+            }
+            #[cfg(windows)]
+            {
+                unreachable!("Windows guard errors always fail closed")
+            }
+        }),
+    }
+}
+
+#[cfg(any(windows, test))]
+pub fn is_verified_instance_owner(
+    own_pid: u32,
+    own_exe: Option<&Path>,
+    record: &InstanceRecord,
+    live_started: Option<u64>,
+    live_exe: Option<&Path>,
+    window_pid: u32,
+) -> bool {
+    let normalize = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    let Some(own_exe) = own_exe else {
+        return false;
+    };
+    let Some(live_exe) = live_exe else {
+        return false;
+    };
+    record.pid != own_pid
+        && record.hwnd != 0
+        && window_pid == record.pid
+        && live_started == Some(record.started)
+        && normalize(own_exe) == normalize(live_exe)
+}
+
+#[cfg(windows)]
+pub fn show_startup_error(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    eprintln!("{title}: {message}");
+    let title_w: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let msg_w: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            msg_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn show_startup_error(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
 }
 
 #[cfg(windows)]
@@ -262,98 +378,80 @@ impl SingleInstanceGuard {
 }
 
 #[cfg(windows)]
-fn focus_existing_instance(app_dir: Option<&Path>) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindow, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    };
-    let own_pid = std::process::id();
-    let deadline = Instant::now() + Duration::from_millis(400);
-    if let Some(dir) = app_dir {
-        let path = instance_record_path(dir);
-        loop {
-            if let Some(record) = read_instance_record(&path) {
-                let valid = record.pid != own_pid
-                    && record.hwnd != 0
-                    && process_started(record.pid) == Some(record.started);
-                if valid {
-                    unsafe {
-                        let w = record.hwnd as windows_sys::Win32::Foundation::HWND;
-                        let mut pid = 0u32;
-                        if IsWindow(w) != 0
-                            && GetWindowThreadProcessId(w, &mut pid) != 0
-                            && pid == record.pid
-                        {
-                            let _ = AllowSetForegroundWindow(record.pid);
-                            let cmd = if IsIconic(w) != 0 {
-                                SW_RESTORE
-                            } else {
-                                SW_SHOW
-                            };
-                            ShowWindow(w, cmd);
-                            return SetForegroundWindow(w) != 0;
-                        }
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(40));
-        }
-    }
-    // Fallback only if instance metadata is missing: look for a visible
-    // window with the exact title belonging to a different process.
-    struct Search {
-        own_pid: u32,
-        found: isize,
-        pid: u32,
-    }
-    unsafe extern "system" fn find_other(
-        hwnd: windows_sys::Win32::Foundation::HWND,
-        lparam: windows_sys::Win32::Foundation::LPARAM,
-    ) -> windows_sys::core::BOOL {
-        unsafe {
-            let state = &mut *(lparam as *mut Search);
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            let mut pid = 0u32;
-            if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == state.own_pid {
-                return 1;
-            }
-            let mut buf = [0u16; 64];
-            let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == TITLE {
-                state.found = hwnd as isize;
-                state.pid = pid;
-                return 0;
-            }
-            1
-        }
-    }
-    let mut search = Search {
-        own_pid,
-        found: 0,
-        pid: 0,
+fn process_image_path(pid: u32) -> Option<PathBuf> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        },
     };
     unsafe {
-        EnumWindows(
-            Some(find_other),
-            (&mut search as *mut Search) as windows_sys::Win32::Foundation::LPARAM,
-        );
-        if search.found != 0 {
-            let w = search.found as windows_sys::Win32::Foundation::HWND;
-            let _ = AllowSetForegroundWindow(search.pid);
-            let cmd = if IsIconic(w) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            };
-            ShowWindow(w, cmd);
-            return SetForegroundWindow(w) != 0;
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return None;
         }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(proc);
+        if !ok || len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &buf[..len as usize],
+        )))
     }
+}
+
+#[cfg(windows)]
+fn focus_existing_instance(app_dir: Option<&Path>) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, SW_RESTORE,
+        SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+    let Some(dir) = app_dir else {
+        return false;
+    };
+    let own_pid = std::process::id();
+    let own_exe = process_image_path(own_pid).or_else(|| std::env::current_exe().ok());
+    let path = instance_record_path(dir);
+    let deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        if let Some(record) = read_instance_record(&path) {
+            let live_started = process_started(record.pid);
+            let live_exe = process_image_path(record.pid);
+            unsafe {
+                let w = record.hwnd as windows_sys::Win32::Foundation::HWND;
+                let mut window_pid = 0u32;
+                let window_ok =
+                    IsWindow(w) != 0 && GetWindowThreadProcessId(w, &mut window_pid) != 0;
+                if window_ok
+                    && is_verified_instance_owner(
+                        own_pid,
+                        own_exe.as_deref(),
+                        &record,
+                        live_started,
+                        live_exe.as_deref(),
+                        window_pid,
+                    )
+                {
+                    let _ = AllowSetForegroundWindow(record.pid);
+                    let cmd = if IsIconic(w) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    };
+                    ShowWindow(w, cmd);
+                    return SetForegroundWindow(w) != 0;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    // Never fall back to title-only EnumWindows: unrelated processes can share the title.
     false
 }
 
@@ -828,5 +926,184 @@ mod tests {
             DestroyWindow(target);
             DestroyWindow(decoy);
         }
+    }
+
+    #[test]
+    fn evaluate_single_instance_fails_closed_on_windows_error() {
+        assert!(matches!(
+            evaluate_single_instance(Err("mutex denied".into()), true),
+            StartupGuardAction::FailClosed(msg) if msg == "mutex denied"
+        ));
+        assert!(matches!(
+            evaluate_single_instance(Ok(InstanceAcquire::AlreadyRunning { focused: false }), true),
+            StartupGuardAction::ExitAlreadyRunning { focused: false }
+        ));
+        assert!(matches!(
+            evaluate_single_instance(Err("non-win".into()), false),
+            StartupGuardAction::Launch(_)
+        ));
+    }
+
+    #[test]
+    fn verified_instance_owner_rejects_foreign_exe_same_title_and_stale_start() {
+        let own = Path::new("C:\\Apps\\JayFlow\\JayFlow.exe");
+        let same_case = Path::new("c:/apps/jayflow/jayflow.exe");
+        let foreign = Path::new("C:\\Windows\\notepad.exe");
+        let rec = InstanceRecord {
+            pid: 200,
+            hwnd: 55,
+            started: 9001,
+        };
+        assert!(is_verified_instance_owner(
+            100,
+            Some(own),
+            &rec,
+            Some(9001),
+            Some(same_case),
+            200
+        ));
+        assert!(!is_verified_instance_owner(
+            100,
+            Some(own),
+            &rec,
+            Some(9001),
+            Some(foreign),
+            200
+        ));
+        assert!(!is_verified_instance_owner(
+            100,
+            Some(own),
+            &rec,
+            Some(9999),
+            Some(same_case),
+            200
+        ));
+        assert!(!is_verified_instance_owner(
+            100,
+            Some(own),
+            &rec,
+            Some(9001),
+            Some(same_case),
+            300
+        ));
+        assert!(!is_verified_instance_owner(
+            200,
+            Some(own),
+            &rec,
+            Some(9001),
+            Some(same_case),
+            200
+        ));
+        assert!(!is_verified_instance_owner(
+            100,
+            Some(own),
+            &rec,
+            Some(9001),
+            None,
+            200
+        ));
+    }
+
+    #[test]
+    fn capture_protection_preflight_blocks_on_failure_and_caches_success() {
+        let mut state = CaptureProtectionState::new();
+        let now = Instant::now();
+        let mut calls = 0u32;
+        let err = state.preflight_enable(now, |enabled| {
+            assert!(enabled);
+            calls += 1;
+            Err("affinity denied".into())
+        });
+        assert_eq!(err.as_deref(), Err("affinity denied"));
+        assert_eq!(state.warning(), Some("affinity denied"));
+        assert_eq!(calls, 1);
+        // Idle sync(false) after failed preflight leaves warning visible and does not spam Win32.
+        assert_eq!(
+            state.sync(false, now + Duration::from_secs(1), |_| {
+                calls += 1;
+                Ok(())
+            }),
+            CaptureProtectionUpdate::Unchanged
+        );
+        assert_eq!(state.warning(), Some("affinity denied"));
+        assert_eq!(calls, 1);
+
+        // Next start retries preflight immediately; once enabled, subsequent sync(true) is cached.
+        state
+            .preflight_enable(now + Duration::from_secs(2), |enabled| {
+                assert!(enabled);
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(state.warning(), None);
+        assert_eq!(calls, 2);
+        assert_eq!(
+            state.sync(true, now + Duration::from_secs(3), |_| {
+                calls += 1;
+                Ok(())
+            }),
+            CaptureProtectionUpdate::Unchanged
+        );
+        assert_eq!(calls, 2);
+        // Ending the session restores WDA_NONE.
+        assert_eq!(
+            state.sync(false, now + Duration::from_secs(4), |enabled| {
+                assert!(!enabled);
+                calls += 1;
+                Ok(())
+            }),
+            CaptureProtectionUpdate::Applied(false)
+        );
+        assert_eq!(calls, 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_focus_existing_instance_ignores_foreign_same_title_decoy_and_unverified_record() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "jayflow-focus-decoy-{}",
+            &freefall_client_core::owner::random_hex().unwrap()[..12]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+        unsafe {
+            let decoy = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!decoy.is_null());
+            // Missing instance.json must never fall back to title-only EnumWindows.
+            assert!(!focus_existing_instance(Some(&dir)));
+            // Tampered / stale instance.json (wrong start time and self pid) must be ignored.
+            write_instance_record(
+                &instance_record_path(&dir),
+                &InstanceRecord {
+                    pid: std::process::id(),
+                    hwnd: decoy as isize,
+                    started: 1,
+                },
+            )
+            .unwrap();
+            assert!(!focus_existing_instance(Some(&dir)));
+            // Invalid HWND handle must fail capture protection cleanly.
+            assert!(set_capture_protection_hwnd(Some(-1), true).is_err());
+            DestroyWindow(decoy);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
