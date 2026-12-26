@@ -102,6 +102,10 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --gemini-grid
+      - name: Probe actual Microsoft Paint drawing (scripted wire; BLOCKED if Paint unavailable)
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/paint_pipeline_smoke.py engine/target/debug/deskdive.exe
   optimized-portable-size:
     needs: windows-native-build
     runs-on: windows-latest
