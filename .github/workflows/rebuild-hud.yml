@@ -92,6 +92,9 @@ jobs:
       - name: Ensure Stop and cancellation dominate earlier unverified action outcomes
         working-directory: engine
         run: cargo test --locked --lib --features jayflow-desktop jayflow_terminal_stop_and_cancel -- --test-threads=1
+      - name: Check exact Anthropic coordinate replay through signed streaming blocks
+        working-directory: engine
+        run: cargo test --locked --lib --features jayflow-desktop jayflow_anthropic_replay -- --test-threads=1
       - name: Build actual Windows native executable with desktop setup (not released)
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive
@@ -123,10 +126,6 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --responses
-      - name: Verify actual native ink through Anthropic Messages wire (local stub)
-        env:
-          JAYFLOW_DESKTOP_SMOKE: '1'
-        run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --anthropic
       - name: Probe actual Microsoft Paint drawing (scripted wire; BLOCKED if Paint unavailable)
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
@@ -139,7 +138,13 @@ jobs:
         id: baseline
         shell: pwsh
         run: '"ready=true" >> $env:GITHUB_OUTPUT'
+      - name: Verify actual native ink through Anthropic Messages wire (local stub)
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --anthropic
       - name: Probe actual Calculator result 25 + 17 = 42 (BLOCKED if native controls unavailable)
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/calculator_pipeline_smoke.py engine/target/debug/deskdive.exe
