@@ -413,6 +413,8 @@ def run(exe,root,warm,gui=False,link=False,new_tab=False):
     # HTML; target receives a fresh challenge only on actual document GET.
     original_token=secrets.token_hex(16)
     tab_pair_event=threading.Event()
+    tab_pair_seq=0
+    tab_pair_at=0.0
     tab_challenge=None
     staging_document_count=0
     target_document_count=0
@@ -470,13 +472,35 @@ def run(exe,root,warm,gui=False,link=False,new_tab=False):
         report["tab_pair_proof"]="original_hidden_live_roundtrip_and_native_target_tab"
         return True
 
+    def final_preserved_tab_pair():
+        # Exact native target selection was already required at the prior
+        # post-action checkpoint. Recheck current target/window and require
+        # another *new* hidden-original response after the CLI completes;
+        # a stale one-shot response or closed original cannot satisfy this.
+        if not report.get("new_tab_and_original_preserved"):return False
+        if report.get("tab_pair_proof")=="native_exact_original_and_target":
+            return preserved_tab_pair()
+        since=time.monotonic()
+        with evidence_lock:before_seq=tab_pair_seq
+        deadline=since+5
+        while time.monotonic()<deadline:
+            with evidence_lock:
+                fresh=tab_pair_seq>before_seq and tab_pair_at>=since
+            if fresh and foreground_browser_identity()==staging_identity and proven_page_pid()==staging_pid and staging_document_count==1 and target_document_count==1:
+                report["original_hidden_roundtrip_final_verified"]=True
+                return True
+            time.sleep(.15)
+        report["original_hidden_roundtrip_final_verified"]=False
+        return False
+
     class Local(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_GET(self):
-            nonlocal page_received_at,tab_challenge,staging_document_count,target_document_count
+            nonlocal page_received_at,tab_challenge,staging_document_count,target_document_count,tab_pair_seq,tab_pair_at
             ack_prefix="/tab-pair/"+nonce+"/"
-            ack_path=ack_prefix+str(tab_challenge)+"/"+original_token
-            is_tab_ack=new_tab and tab_challenge is not None and self.path==ack_path
+            ack_path=ack_prefix+str(tab_challenge)+"/"+original_token+"/"
+            tail=self.path.removeprefix(ack_path)
+            is_tab_ack=new_tab and tab_challenge is not None and self.path.startswith(ack_path) and len(tail)<=3 and tail.isascii() and tail.isdecimal() and 1<=int(tail)<=100
             if not is_tab_ack and self.path not in (route,staging_route,target_focus_route,staging_focus_route,target_dom_route,staging_dom_route):
                 self.send_error(404);return
             # Only the generated page can reach its nonce-bearing local
@@ -489,6 +513,12 @@ def run(exe,root,warm,gui=False,link=False,new_tab=False):
                     or foreground_browser_identity()!=staging_identity
                     or staging_document_count!=1 or target_document_count!=1):
                     self.send_error(409);return
+                with evidence_lock:
+                    seq=int(tail)
+                    if seq<=tab_pair_seq:
+                        self.send_error(409);return
+                    tab_pair_seq=seq
+                    tab_pair_at=time.monotonic()
                 tab_pair_event.set()
                 report["original_hidden_roundtrip_verified"]=True
                 self.send_response(204);self.send_header("Cache-Control","no-store")
@@ -560,8 +590,8 @@ pair.onmessage=e=>{{
  if(originalLive && document.visibilityState==='hidden' && !document.hasFocus() &&
     document.title==={json.dumps(marker)} && h && h.textContent==={json.dumps(marker)} &&
     msg && msg.kind==='challenge' && typeof msg.challenge==='string' &&
-    /^[0-9a-f]{{32}}$/.test(msg.challenge)){{
-   pair.postMessage({{kind:'original-hidden',challenge:msg.challenge,instance:{json.dumps(original_token)}}});
+    /^[0-9a-f]{{32}}$/.test(msg.challenge) && Number.isInteger(msg.seq) && msg.seq>=1 && msg.seq<=100){{
+   pair.postMessage({{kind:'original-hidden',challenge:msg.challenge,seq:msg.seq,instance:{json.dumps(original_token)}}});
  }}
 }};
 </script>"""
@@ -569,18 +599,19 @@ pair.onmessage=e=>{{
                 script+=f"""<script>
 const pair=new BroadcastChannel({json.dumps("jayflow-tab-"+nonce)});
 const challenge={json.dumps(tab_challenge)}, untilPair=Date.now()+15000;
-let pairDone=false;
+let seq=0, lastAccepted=0;
 pair.onmessage=e=>{{
  const msg=e.data,h=document.querySelector('h1');
- if(pairDone || Date.now()>untilPair || !msg || msg.kind!=='original-hidden' ||
-    msg.challenge!==challenge || typeof msg.instance!=='string' ||
+ if(Date.now()>untilPair || !msg || msg.kind!=='original-hidden' ||
+    msg.challenge!==challenge || !Number.isInteger(msg.seq) || msg.seq<=lastAccepted || msg.seq>seq || typeof msg.instance!=='string' ||
     !/^[0-9a-f]{{32}}$/.test(msg.instance) || document.visibilityState!=='visible' ||
     !document.hasFocus() || document.title!=={json.dumps(marker)} || !h || h.textContent!=={json.dumps(marker)})return;
- fetch({json.dumps("/tab-pair/"+nonce+"/")}+challenge+'/'+msg.instance,{{cache:'no-store',credentials:'omit'}}).then(r=>{{if(r.ok)pairDone=true;}}).catch(()=>{{}});
+ lastAccepted=msg.seq;
+ fetch({json.dumps("/tab-pair/"+nonce+"/")}+challenge+'/'+msg.instance+'/'+msg.seq,{{cache:'no-store',credentials:'omit'}}).catch(()=>{{}});
 }};
 const intervalPair=setInterval(()=>{{
- if(pairDone || Date.now()>untilPair){{clearInterval(intervalPair);pair.close();return;}}
- if(document.visibilityState==='visible' && document.hasFocus())pair.postMessage({{kind:'challenge',challenge}});
+ if(Date.now()>untilPair || seq>=100){{clearInterval(intervalPair);pair.close();return;}}
+ if(document.visibilityState==='visible' && document.hasFocus())pair.postMessage({{kind:'challenge',challenge,seq:++seq}});
 }},300);
 </script>"""
             data=("<!doctype html><html lang='en'><head><meta charset='utf-8'><title>"+marker+
@@ -876,7 +907,7 @@ const intervalPair=setInterval(()=>{{
         report["browser_marker_verified"]=bool(final_pid and (not isolated or foreground_browser_identity()==staging_identity))
         report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
         if new_tab:
-            report["new_tab_and_original_preserved"]=bool(report.get("new_tab_and_original_preserved") and preserved_tab_pair())
+            report["new_tab_and_original_preserved"]=final_preserved_tab_pair()
         if new_tab:
             report["staging_document_count"]=staging_document_count
             report["target_document_count"]=target_document_count

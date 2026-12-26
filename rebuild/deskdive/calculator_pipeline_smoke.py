@@ -267,13 +267,20 @@ def run(exe,root,keys=False,launch_first=False):
                         self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
                         return
                     if launch_first and not launch_verified:
-                        receipt=None
+                        receipt=None;reason=""
                         for msg in messages:
                             for part in msg.get("parts",[]):
                                 fr=part.get("functionResponse",{})
-                                if fr.get("id")=="calc-launch":receipt=fr.get("response",{}).get("result",{}).get("status")
+                                if fr.get("id")=="calc-launch":
+                                    value=fr.get("response",{}).get("result",{})
+                                    receipt=value.get("status")
+                                    reason=str(value.get("reason","")).casefold()
                         report["launch_receipt"]=receipt if receipt in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
                         if receipt not in {"verified","executed","applied_unverified"}:
+                            # Bounded known categories only, never emit raw
+                            # model/engine strings or local paths.
+                            categories=("cannot resolve application","discovery timed out","windows appsfolder","ambiguous","stale_target","policy_denied","native dispatch","adapter_unavailable","invalid input")
+                            report["launch_failure_category"]=next((c for c in categories if c in reason),"unknown")
                             self.send_error(409);return
                         deadline=time.monotonic()+8
                         while time.monotonic()<deadline:
