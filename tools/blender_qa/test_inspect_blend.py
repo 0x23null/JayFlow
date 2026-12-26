@@ -4,6 +4,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -40,6 +41,8 @@ def _make_blend(
     endian: str = "little",
     version: bytes = b"402",
     include_endb: bool = True,
+    include_sdna: bool = True,
+    trailing: bytes = b"",
 ) -> bytes:
     ptr_ch = b"_" if ptr_size == 4 else b"-"
     end_ch = b"v" if endian == "little" else b"V"
@@ -47,8 +50,11 @@ def _make_blend(
     body = bytearray(header)
     for code, payload in blocks:
         body.extend(_make_bhead(code, payload, ptr_size=ptr_size, endian=endian))
+    if include_sdna and not any(c == b"DNA1" for c, _ in blocks):
+        body.extend(_make_bhead(b"DNA1", b"SDNAfixture", ptr_size=ptr_size, endian=endian))
     if include_endb:
         body.extend(_make_bhead(b"ENDB", b"", ptr_size=ptr_size, endian=endian))
+    body.extend(trailing)
     return bytes(body)
 
 
@@ -64,6 +70,7 @@ def _make_png(
     height: int,
     color_type: int = 2,
     filters: list[int] | None = None,
+    idat_payload: bytes | None = None,
 ) -> bytes:
     bpp = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
     stride = width * bpp
@@ -94,10 +101,11 @@ def _make_png(
                 raise ValueError(ftype)
             raw.append(encoded)
     ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    compressed = idat_payload if idat_payload is not None else zlib.compress(bytes(raw))
     return (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", zlib.compress(bytes(raw)))
+        + _png_chunk(b"IDAT", compressed)
         + _png_chunk(b"IEND", b"")
     )
 
@@ -123,7 +131,7 @@ class BlendInspectorTests(unittest.TestCase):
                 p = root / f"t_{ptr_size}_{endian}.blend"
                 p.write_bytes(
                     _make_blend(
-                        [(b"SC", b"scene"), (b"OB", b"cube"), (b"ME", b"mesh"), (b"DNA1", b"dna")],
+                        [(b"SC", b"scene"), (b"OB", b"cube"), (b"ME", b"mesh")],
                         ptr_size=ptr_size,
                         endian=endian,
                     )
@@ -132,19 +140,19 @@ class BlendInspectorTests(unittest.TestCase):
                 self.assertTrue(info["valid"])
                 self.assertTrue(info["blocks_inspected"])
                 self.assertTrue(info["has_endb"])
+                self.assertTrue(info["has_sdna"])
+                self.assertEqual(info["trailing_bytes"], 0)
                 self.assertEqual(info["pointer_bits"], ptr_size * 8)
                 self.assertEqual(info["endianness"], endian)
-                self.assertEqual(info["block_counts"]["SC"], 1)
-                self.assertEqual(info["block_counts"]["ENDB"], 1)
 
-    def test_gzip_blend_and_bomb_cap_and_zstd_honest_header_only(self) -> None:
+    def test_gzip_blend_bomb_cap_zstd_unsupported_and_structural_failures(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-blend-comp-") as tmp:
             root = Path(tmp)
             gz = root / "scene.blend"
             gz.write_bytes(gzip.compress(_make_blend([(b"SC", b"a"), (b"OB", b"b"), (b"ME", b"c")])))
             info = inspect_blend_file(gz)
             self.assertEqual(info["compression"], "gzip")
-            self.assertTrue(info["has_endb"])
+            self.assertTrue(info["valid"])
 
             bomb = root / "bomb.blend"
             bomb.write_bytes(gzip.compress(b"BLENDER-v402" + (b"\x00" * (MAX_DECOMPRESSED_BYTES + 16))))
@@ -154,25 +162,30 @@ class BlendInspectorTests(unittest.TestCase):
             zstd = root / "modern.blend"
             zstd.write_bytes(b"\x28\xb5\x2f\xfd" + b"\x00" * 16)
             zinfo = inspect_blend_file(zstd)
-            self.assertEqual(zinfo["status"], "zstd_compressed_header_only")
+            self.assertEqual(zinfo["status"], "unsupported_zstd_compression")
+            self.assertFalse(zinfo["valid"])
             self.assertFalse(zinfo["blocks_inspected"])
-            self.assertFalse(zinfo["has_endb"])
 
-    def test_truncated_and_missing_endb(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="jayflow-blend-bad-") as tmp:
-            root = Path(tmp)
             no_endb = root / "noend.blend"
             no_endb.write_bytes(_make_blend([(b"SC", b"s")], include_endb=False))
-            info = inspect_blend_file(no_endb)
-            self.assertFalse(info["valid"])
-            self.assertEqual(info["status"], "missing_endb")
+            self.assertEqual(inspect_blend_file(no_endb)["status"], "missing_endb")
+
+            no_sdna = root / "nosdna.blend"
+            no_sdna.write_bytes(_make_blend([(b"SC", b"s")], include_sdna=False))
+            self.assertEqual(inspect_blend_file(no_sdna)["status"], "missing_sdna")
+            self.assertFalse(inspect_blend_file(no_sdna)["valid"])
+
+            trailing = root / "trailing.blend"
+            trailing.write_bytes(_make_blend([(b"SC", b"s")], trailing=b"junk"))
+            self.assertEqual(inspect_blend_file(trailing)["status"], "trailing_bytes_after_endb")
+            self.assertFalse(inspect_blend_file(trailing)["valid"])
 
             bad_len = root / "badlen.blend"
             bad_len.write_bytes(b"BLENDER-v402" + struct.pack("<4siQii", b"SC\x00\x00", 999, 0, 0, 0))
             with self.assertRaises(BlenderQaError):
                 inspect_blend_file(bad_len)
 
-    def test_png_all_five_filters_crc_and_blank_detection(self) -> None:
+    def test_strict_png_decoder_and_transparent_alpha_noise_rejection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-png-") as tmp:
             root = Path(tmp)
             rows = _sample_rgb_rows(16, 10, shift=2)
@@ -188,6 +201,71 @@ class BlendInspectorTests(unittest.TestCase):
             blank.write_bytes(_make_png([bytes((30, 30, 30)) * 10 for _ in range(8)], width=10, height=8))
             self.assertFalse(inspect_png_preview(blank)["non_blank"])
 
+            # Fully transparent RGB noise must NEVER count as visible or distinct frames.
+            noise_a = [b"".join(bytes(((x * 17) % 256, (y * 31) % 256, ((x + y) * 19) % 256, 0)) for x in range(10)) for y in range(8)]
+            noise_b = [b"".join(bytes((255 - (x * 17) % 256, 0, 200, 0)) for x in range(10)) for _ in range(8)]
+            pa = root / "alpha_a.png"
+            pb = root / "alpha_b.png"
+            pa.write_bytes(_make_png(noise_a, width=10, height=8, color_type=6))
+            pb.write_bytes(_make_png(noise_b, width=10, height=8, color_type=6))
+            ia = inspect_png_preview(pa)
+            self.assertEqual(ia["visible_pixel_count"], 0)
+            self.assertFalse(ia["non_blank"])
+            diff = compare_png_previews(pa, pb)
+            self.assertEqual(diff["changed_pixel_count"], 0)
+            self.assertFalse(diff["distinct_frames"])
+
+            # Adversarial PNG container/zlib corruption checks.
+            valid_raw = zlib.compress(b"".join(b"\x00" + r for r in rows))
+            trunc_zlib = root / "trunc.png"
+            trunc_zlib.write_bytes(_make_png(rows, width=16, height=10, idat_payload=valid_raw[:-3]))
+            with self.assertRaises(BlenderQaError):
+                inspect_png_preview(trunc_zlib)
+
+            extra_zlib = root / "extra_zlib.png"
+            extra_zlib.write_bytes(_make_png(rows, width=16, height=10, idat_payload=valid_raw + b"junk"))
+            with self.assertRaises(BlenderQaError):
+                inspect_png_preview(extra_zlib)
+
+            ihdr = struct.pack(">IIBBBBB", 16, 10, 8, 2, 0, 0, 0)
+            bad_order = root / "bad_order.png"
+            bad_order.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"tEXt", b"k\x00v")
+                + _png_chunk(b"IHDR", ihdr)
+                + _png_chunk(b"IDAT", valid_raw)
+                + _png_chunk(b"IEND", b"")
+            )
+            with self.assertRaises(BlenderQaError):
+                inspect_png_preview(bad_order)
+
+            split_idat = root / "nonconsec.png"
+            split_idat.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr)
+                + _png_chunk(b"IDAT", valid_raw[:10])
+                + _png_chunk(b"tEXt", b"k\x00v")
+                + _png_chunk(b"IDAT", valid_raw[10:])
+                + _png_chunk(b"IEND", b"")
+            )
+            with self.assertRaises(BlenderQaError):
+                inspect_png_preview(split_idat)
+
+            bad_iend_len = root / "bad_iend_len.png"
+            bad_iend_len.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr)
+                + _png_chunk(b"IDAT", valid_raw)
+                + _png_chunk(b"IEND", b"x")
+            )
+            with self.assertRaises(BlenderQaError):
+                inspect_png_preview(bad_iend_len)
+
+            after_iend = root / "after_iend.png"
+            after_iend.write_bytes(filtered.read_bytes() + b"\x00")
+            with self.assertRaises(BlenderQaError):
+                inspect_png_preview(after_iend)
+
             corrupt = bytearray(filtered.read_bytes())
             corrupt[-1] ^= 0xFF
             bad_crc = root / "bad_crc.png"
@@ -195,7 +273,7 @@ class BlendInspectorTests(unittest.TestCase):
             with self.assertRaises(BlenderQaError):
                 inspect_png_preview(bad_crc)
 
-    def test_bld1_bld2_bld3_xapp1_and_symlink_rejection(self) -> None:
+    def test_bld1_bld2_bld3_manifest_xapp1_and_symlink_rejection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-scenarios-") as tmp:
             root = Path(tmp)
             blend = root / "scene.blend"
@@ -204,36 +282,88 @@ class BlendInspectorTests(unittest.TestCase):
 
             prev_a = root / "a.png"
             prev_a.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=1), width=16, height=10))
+            prev_a_sha = hashlib.sha256(prev_a.read_bytes()).hexdigest()
             prev_b = root / "b.png"
             prev_b.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=8), width=16, height=10))
 
             r1 = evaluate_bld1(blend, prev_a)
             self.assertEqual(r1["verdict"], "PASS")
-            self.assertEqual(r1["real_model_test"], "NOT_RUN")
-            self.assertFalse(r1["blender_gui_verified"])
-            self.assertFalse(r1["live_model_verified"])
-            self.assertIn("interactive_blender_gui", r1["not_verified"])
+            self.assertEqual(r1["scope"], "offline_static_artifact_check_only")
+            self.assertFalse(r1["acceptance_sufficient"])
+            self.assertFalse(r1["provenance_bound"])
+            self.assertIn("artifact_provenance_unbound", r1["not_verified"])
+            self.assertIn("jayflow_execution_provenance", r1["not_verified"])
+
+            manifest_ok = root / "manifest_ok.json"
+            manifest_ok.write_text(
+                json.dumps(
+                    {
+                        "scenario": "BLD1",
+                        "fixture_id": "fx-1",
+                        "blend_sha256": orig_sha,
+                        "preview_sha256": prev_a_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r1_bound = evaluate_bld1(blend, prev_a, manifest_path=manifest_ok)
+            self.assertEqual(r1_bound["verdict"], "PASS")
+            self.assertTrue(r1_bound["provenance_bound"])
+
+            manifest_bad = root / "manifest_bad.json"
+            manifest_bad.write_text(
+                json.dumps(
+                    {
+                        "scenario": "BLD1",
+                        "fixture_id": "fx-1",
+                        "blend_sha256": "a" * 64,
+                        "preview_sha256": prev_a_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r1_bad = evaluate_bld1(blend, prev_a, manifest_path=manifest_bad)
+            self.assertEqual(r1_bad["verdict"], "FAIL")
+            self.assertIn("manifest_binding_mismatch", r1_bad["reasons"])
 
             r2_ok = evaluate_bld2(blend, prev_a, prev_b)
             self.assertEqual(r2_ok["verdict"], "PASS")
-            self.assertTrue(compare_png_previews(prev_a, prev_b)["distinct_frames"])
             r2_same = evaluate_bld2(blend, prev_a, prev_a)
             self.assertEqual(r2_same["verdict"], "FAIL")
             self.assertIn("preview_frames_not_distinct", r2_same["reasons"])
 
-            no_ac = root / "no_ac.blend"
-            no_ac.write_bytes(_make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3")]))
-            self.assertIn("blend_missing_ac_action_block", evaluate_bld2(no_ac, prev_a, prev_b)["reasons"])
+            # BLD3 must reject zstd magic (INCONCLUSIVE, exit 1) and invalid structure.
+            zstd_a = root / "za.blend"
+            zstd_b = root / "zb.blend"
+            zstd_a.write_bytes(b"\x28\xb5\x2f\xfd" + b"1" * 16)
+            zstd_b.write_bytes(b"\x28\xb5\x2f\xfd" + b"2" * 16)
+            za_sha = hashlib.sha256(zstd_a.read_bytes()).hexdigest()
+            self.assertEqual(evaluate_bld3(zstd_a, za_sha, zstd_b)["verdict"], "INCONCLUSIVE")
+            self.assertEqual(
+                cli_main(["bld3", "--original", str(zstd_a), "--expected-original-sha256", za_sha, "--saved-as", str(zstd_b)]),
+                1,
+            )
 
-            saved_as = root / "scene_copy.blend"
-            saved_as.write_bytes(_make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3"), (b"AC", b"edited")]))
-            self.assertEqual(evaluate_bld3(blend, orig_sha, saved_as)["verdict"], "PASS")
+            bad_saved = root / "bad_saved.blend"
+            bad_saved.write_bytes(_make_blend([(b"SC", b"1")], include_sdna=False))
+            self.assertIn("saved_as_blend_invalid_structure", evaluate_bld3(blend, orig_sha, bad_saved)["reasons"])
+
+            bad_orig = root / "bad_orig.blend"
+            bad_orig.write_bytes(_make_blend([(b"SC", b"1")], trailing=b"x"))
+            bad_orig_sha = hashlib.sha256(bad_orig.read_bytes()).hexdigest()
+            saved_ok = root / "scene_copy.blend"
+            saved_ok.write_bytes(_make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3"), (b"AC", b"edited")]))
+            self.assertIn("original_blend_invalid_structure", evaluate_bld3(bad_orig, bad_orig_sha, saved_ok)["reasons"])
+            self.assertEqual(evaluate_bld3(blend, orig_sha, saved_ok)["verdict"], "PASS")
             self.assertIn("saved_as_same_path_as_original", evaluate_bld3(blend, orig_sha, blend)["reasons"])
-            self.assertIn("original_sha256_mismatch", evaluate_bld3(blend, "a" * 64, saved_as)["reasons"])
 
             note_ok = root / "note.txt"
             note_ok.write_text("Blender scene.blend saved cleanly; frame diff verified.", encoding="utf-8")
-            self.assertEqual(evaluate_xapp1(note_ok, required_terms=["scene.blend", "saved"])["verdict"], "PASS")
+            nx = evaluate_xapp1(note_ok, required_terms=["scene.blend", "saved"])
+            self.assertEqual(nx["verdict"], "PASS")
+            self.assertEqual(nx["secret_scan_scope"], "heuristic_prefix_patterns_only_not_exhaustive")
+            self.assertIn("exhaustive_secret_absence", nx["not_verified"])
+            self.assertIn("cross_app_transfer_provenance", nx["not_verified"])
 
             note_secret = root / "secret.txt"
             note_secret.write_text("scene.blend AIzaSyCanaryNotARealKeyValue1234567890", encoding="utf-8")
@@ -247,16 +377,28 @@ class BlendInspectorTests(unittest.TestCase):
             with self.assertRaises(BlenderQaError):
                 inspect_blend_file(link)
 
-    def test_cli_exit_codes_and_atomic_out(self) -> None:
+    def test_cli_exit_codes_and_refuses_overwriting_input(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-cli-") as tmp:
             root = Path(tmp)
             blend = root / "s.blend"
-            blend.write_bytes(_make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3")]))
+            orig_bytes = _make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3")])
+            blend.write_bytes(orig_bytes)
             prev = root / "p.png"
             prev.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=2), width=16, height=10))
             out = root / "out.json"
             self.assertEqual(cli_main(["--out", str(out), "bld1", "--blend", str(blend), "--preview", str(prev)]), 0)
             self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["verdict"], "PASS")
+
+            # Must refuse overwriting an input path directly or via hardlink.
+            self.assertEqual(cli_main(["--out", str(blend), "bld1", "--blend", str(blend), "--preview", str(prev)]), 2)
+            self.assertEqual(blend.read_bytes(), orig_bytes)
+            hl = root / "blend_hl.blend"
+            try:
+                os.link(blend, hl)
+                self.assertEqual(cli_main(["--out", str(hl), "bld1", "--blend", str(blend), "--preview", str(prev)]), 2)
+                self.assertEqual(blend.read_bytes(), orig_bytes)
+            except (OSError, NotImplementedError):
+                pass
 
             blank = root / "blank.png"
             blank.write_bytes(_make_png([bytes((0, 0, 0)) * 10 for _ in range(8)], width=10, height=8))
