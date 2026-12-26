@@ -1476,6 +1476,283 @@ index 1454b04..ceb1952 100644
      let exit = match result {
          Ok(()) => ExitCode::SUCCESS,
          Err(e) => {
+diff --git a/src/models/brain/gemini_http.rs b/src/models/brain/gemini_http.rs
+index 3d4eb2c..9afc2d4 100644
+--- a/src/models/brain/gemini_http.rs
++++ b/src/models/brain/gemini_http.rs
+@@ -17,7 +17,9 @@ pub(crate) const OPERATIONAL: bool = true;
+ 
+ pub(in crate::models) type GeminiHttp = Client<Gemini>;
+ #[derive(Clone)]
+-pub(in crate::models) struct Gemini;
++pub(in crate::models) struct Gemini {
++    motor: MotorMode,
++}
+ 
+ pub(in crate::models) fn endpoint(base: &str, model: &str) -> String {
+     let base = base.trim_end_matches('/');
+@@ -40,20 +42,105 @@ impl GeminiHttp {
+         motor: MotorMode,
+         vision: Vision,
+     ) -> Result<Self, ModelError> {
+-        let (codec, transport) = Self::wire(profile, key)?;
++        let (codec, transport) = Self::wire(profile, key, motor)?;
+         Self::create(codec, transport, profile, motor, vision)
+     }
+ 
+     pub(in crate::models) fn wire(
+         profile: &ProfileConfig,
+         key: Option<&str>,
++        motor: MotorMode,
+     ) -> Result<(Gemini, Transport), ModelError> {
+         let model = profile
+             .model_id()
+             .ok_or_else(|| ModelError::Config("Gemini HTTP requires a model".into()))?;
+         let url = endpoint(profile.endpoint_url()?, &model);
+         let transport = Transport::new(&url, key, "x-goog-api-key")?;
+-        Ok((Gemini, transport))
++        Ok((Gemini { motor }, transport))
++    }
++}
++
++// Gemini visual grounding uses an integer 0..1000 grid. Give this wire
++// format a distinct field name: never infer the scale from returned values.
++// The controller still sees only its canonical fractional NormPoint.
++fn grid_target_schema(schema: &mut Value) {
++    let axis = json!({"type":"integer","minimum":0,"maximum":1000});
++    *schema = json!({
++        "type":"object",
++        "description":"Use point_1000 with integer x (left to right) and y (top to bottom) on a 0..1000 screen grid. Never use pixels or fractions. If a target is absent, obscured or ambiguous, do not guess.",
++        "properties":{"point_1000":{
++            "type":"object",
++            "description":"The top-left is (0,0); bottom-right is (1000,1000).",
++            "properties":{"x":axis,"y":axis},"required":["x","y"]
++        }},
++        "required":["point_1000"]
++    });
++}
++
++fn grid_fields(name: &str) -> &'static [&'static str] {
++    match name {
++        "move" | "click" | "scroll" | "inspect" => &["target"],
++        "drag" => &["from", "to"],
++        _ => &[],
++    }
++}
++
++fn grid_tool_schema(tool: &mut Value) {
++    let name = tool["name"].as_str().unwrap_or_default().to_owned();
++    let props = &mut tool["parameters"]["properties"];
++    for field in grid_fields(&name) {
++        if let Some(target) = props.get_mut(*field) {
++            grid_target_schema(target);
++        }
++    }
++    if name == "action_block" {
++        let actions = &mut props["steps"]["items"]["properties"];
++        for name in ["move", "click", "scroll"] {
++            if let Some(target) = actions[name]["properties"].get_mut("target") {
++                grid_target_schema(target);
++            }
++        }
++    }
++}
++
++fn decode_grid_target(target: &Value) -> Option<Value> {
++    let fields = target.as_object()?;
++    if fields.len() != 1 {
++        return None;
++    }
++    let point = fields.get("point_1000")?.as_object()?;
++    if point.len() != 2 {
++        return None;
++    }
++    let axis = |name| {
++        let n = point.get(name)?.as_f64()?;
++        ((0.0..=1000.0).contains(&n) && n.fract() == 0.0).then_some(n / 1000.0)
++    };
++    Some(json!({"point":{"x":axis("x")?,"y":axis("y")?}}))
++}
++
++fn decode_grid_args(name: &str, args: &mut Value) {
++    for field in grid_fields(name) {
++        if let Some(target) = args.get_mut(*field) {
++            // Leave a deliberately invalid target if not explicitly encoded
++            // in the declared convention; common validation rejects it.
++            *target =
++                decode_grid_target(target).unwrap_or_else(|| json!({"invalid_point_1000":true}));
++        }
++    }
++    if name == "action_block"
++        && let Some(steps) = args.get_mut("steps").and_then(Value::as_array_mut)
++    {
++        for step in steps {
++            if let Some(actions) = step.as_object_mut() {
++                for (action, args) in actions {
++                    // The block schema never declares nested action_block.
++                    if matches!(action.as_str(), "move" | "click" | "scroll") {
++                        decode_grid_args(action, args);
++                    }
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -98,12 +185,23 @@ impl Codec for Gemini {
+         messages: Vec<Value>,
+     ) -> Result<reqwest::RequestBuilder, ModelError> {
+         for tool in &mut tools {
++            if self.motor == MotorMode::Direct {
++                grid_tool_schema(tool);
++            }
+             strip_additional_properties(tool);
+         }
+         let mut body = json!({"tools":[{"functionDeclarations":tools}]});
+         body["contents"] = Value::Array(messages);
+         if !epoch.prefix.is_empty() {
+-            body["systemInstruction"] = json!({"parts":[{"text":epoch.prefix}]});
++            let prefix = if self.motor == MotorMode::Direct {
++                epoch.prefix.replace(
++                    "Use normalized coordinates from 0 to 1 when specifying points.",
++                    "For pointer targets use point_1000 on an integer grid from 0 to 1000, never fractions or pixels. Overlay annotations still use their own declared fractional point schema.",
++                )
++            } else {
++                epoch.prefix.clone()
++            };
++            body["systemInstruction"] = json!({"parts":[{"text":prefix}]});
+         }
+         Ok(cfg.transport.post("").json(&body))
+     }
+@@ -123,17 +221,17 @@ impl Codec for Gemini {
+         for part in parts.drain(..) {
+             if let Some(function) = part.get("functionCall") {
+                 let id = function.get("id").and_then(Value::as_str);
++                let name = function["name"].as_str().ok_or_else(invalid_response)?;
++                let mut args = function.get("args").cloned().unwrap_or_else(|| json!({}));
++                if self.motor == MotorMode::Direct {
++                    decode_grid_args(name, &mut args);
++                }
+                 reply.calls.push(Call {
+                     id: id
+                         .map(str::to_owned)
+                         .unwrap_or_else(|| Uuid::new_v4().to_string()),
+-                    name: function["name"]
+-                        .as_str()
+-                        .ok_or_else(invalid_response)?
+-                        .into(),
+-                    arguments: function
+-                        .get("args")
+-                        .map_or_else(|| "{}".into(), Value::to_string),
++                    name: name.into(),
++                    arguments: args.to_string(),
+                     extra_content: id.map(|s| json!(s)),
+                 });
+             } else if part["thought"] != true
+@@ -174,3 +272,90 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
+     assert_eq!(contents[1]["parts"], parts);
+     assert!(contents[2]["parts"][1]["inlineData"]["data"].is_string());
+ }
++
++#[test]
++fn jayflow_gemini_grid_is_explicit_and_strict() {
++    use super::tools::{checked, declarations};
++    let mut tools = declarations(MotorMode::Direct);
++    for tool in &mut tools {
++        grid_tool_schema(tool);
++    }
++    let click = tools.iter().find(|t| t["name"] == "click").unwrap();
++    let target = &click["parameters"]["properties"]["target"];
++    assert_eq!(target["required"], json!(["point_1000"]));
++    assert_eq!(
++        target["properties"]["point_1000"]["properties"]["x"]["maximum"],
++        1000
++    );
++    let mut args = json!({"target":{"point_1000":{"x":205,"y":162}}});
++    decode_grid_args("click", &mut args);
++    assert_eq!(args, json!({"target":{"point":{"x":0.205,"y":0.162}}}));
++    assert!(checked(MotorMode::Direct, "click", args, false).is_ok());
++    for target in [
++        json!({"point":{"x":0.5,"y":0.5}}),
++        json!({"point_1000":{"x":1001,"y":500}}),
++        json!({"point_1000":{"x":-1,"y":500}}),
++        json!({"point_1000":{"x":500.5,"y":500}}),
++        json!({"point_1000":{"x":"500","y":500}}),
++        json!({"point_1000":{"x":500,"y":500,"z":0}}),
++        json!({"point_1000":{"x":500,"y":500},"query":"button"}),
++    ] {
++        let mut args = json!({"target":target});
++        decode_grid_args("click", &mut args);
++        assert!(checked(MotorMode::Direct, "click", args, false).is_err());
++    }
++    let mut block = json!({"steps":[{"click":{"target":{"point_1000":{"x":0,"y":1000}}}},{"type_text":{"text":"point_1000"}}]});
++    decode_grid_args("action_block", &mut block);
++    assert_eq!(
++        block["steps"][0]["click"]["target"],
++        json!({"point":{"x":0.0,"y":1.0}})
++    );
++    assert_eq!(block["steps"][1]["type_text"]["text"], "point_1000");
++    let mut drag =
++        json!({"from":{"point_1000":{"x":100,"y":200}},"to":{"point_1000":{"x":300,"y":400}}});
++    decode_grid_args("drag", &mut drag);
++    assert!(checked(MotorMode::Direct, "drag", drag, false).is_ok());
++    let mut annotation = json!({"center":{"x":0.5,"y":0.25},"radius_px":20});
++    let original = annotation.clone();
++    decode_grid_args("circle", &mut annotation);
++    assert_eq!(annotation, original);
++}
++
++#[test]
++fn jayflow_gemini_grid_preserves_original_signed_parts() {
++    let parts = json!([{"thoughtSignature":"opaque","functionCall":{"id":"call-a","name":"click","args":{"target":{"point_1000":{"x":205,"y":162}}}}}]);
++    let mut reply = Reply::default();
++    let codec = Gemini {
++        motor: MotorMode::Direct,
++    };
++    assert!(
++        codec
++            .absorb(
++                &mut reply,
++                json!({"candidates":[{"finishReason":"STOP","content":{"parts":parts.clone()}}]})
++            )
++            .is_ok_and(|done| done)
++    );
++    assert_eq!(reply.parts, parts.as_array().unwrap().to_vec());
++    assert_eq!(
++        serde_json::from_str::<Value>(&reply.calls[0].arguments).unwrap(),
++        json!({"target":{"point":{"x":0.205,"y":0.162}}})
++    );
++    let mut grounded = Reply::default();
++    let codec = Gemini {
++        motor: MotorMode::Grounded,
++    };
++    let parts = json!([{"functionCall":{"name":"click","args":{"target":{"query":"Pencil"}}}}]);
++    assert!(
++        codec
++            .absorb(
++                &mut grounded,
++                json!({"candidates":[{"finishReason":"STOP","content":{"parts":parts.clone()}}]})
++            )
++            .is_ok_and(|done| done)
++    );
++    assert_eq!(
++        serde_json::from_str::<Value>(&grounded.calls[0].arguments).unwrap(),
++        json!({"target":{"query":"Pencil"}})
++    );
++}
+diff --git a/src/models/routing.rs b/src/models/routing.rs
+index ee4fad0..7649009 100644
+--- a/src/models/routing.rs
++++ b/src/models/routing.rs
+@@ -787,7 +787,7 @@ fn assemble_bundle(
+                 .routed(billing, blocks),
+         ),
+         Some(WireProtocol::GeminiHttp) => brain_route.http_brain(
+-            brain::gemini_http::GeminiHttp::wire(&brain_profile, key)?,
++            brain::gemini_http::GeminiHttp::wire(&brain_profile, key, motor_mode)?,
+             motor_mode,
+             blocks,
+         )?,
 diff --git a/src/overlay/foreground.rs b/src/overlay/foreground.rs
 index 75dba99..ebcbb6b 100644
 --- a/src/overlay/foreground.rs
