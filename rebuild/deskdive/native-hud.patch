@@ -586,7 +586,7 @@ index de124dc..42aa8e5 100644
          capture_request: Default::default(),
          client_frame: false,
 diff --git a/src/control/work.rs b/src/control/work.rs
-index 34e1a81..9454da6 100644
+index 34e1a81..3233c04 100644
 --- a/src/control/work.rs
 +++ b/src/control/work.rs
 @@ -63,6 +63,8 @@ pub(super) struct Work {
@@ -650,10 +650,64 @@ index 34e1a81..9454da6 100644
              native::verify_focused_window_id(&check.after, expected_id)
          } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
              && native::focused(&check.after, target)
-@@ -1223,6 +1244,21 @@ impl Work {
+@@ -1213,7 +1234,7 @@ impl Work {
+                 deadline: self.deadline(),
+                 ..self.ctx.clone()
+             };
+-            match self.wait(self.verify.assess(ctx, check)).await {
++            match self.wait(self.verify.assess(ctx, check.clone())).await {
+                 Ok(verdict) => verdict,
+                 Err(error) => {
+                     return Ok(ResultMsg::AppliedUnverified {
+@@ -1223,6 +1244,66 @@ impl Work {
                  }
              }
          };
++        // The general pixel verifier cannot see a caret-only focus change.
++        // Only accept an exact, fully dispatched single left click in the
++        // same pinned native multiline editor, using fresh OS focus/hit evidence.
++        // Never infer a save, submit, text value or other semantic goal.
++        #[cfg(windows)]
++        if matches!(verdict, Verdict::Uncertain { .. })
++            && check.expected_effect == "The requested target was clicked."
++            && self.binding.kind == SurfaceKind::Native
++            && self.desktop.binding() == self.binding
++            && check.after.captured_at.elapsed() <= Duration::from_millis(750)
++            && self.desktop.held_inputs().is_some_and(|held| held.clear())
++            && let Some(attempt) = &self.attempt
++            && let Some(bound) = attempt.bound.get()
++        {
++            let request = bound.request();
++            let fresh = {
++                let p = attempt.progress.lock().unwrap();
++                p.dispatch == DispatchDisposition::Dispatched
++                    && p.last_completed_at
++                        .is_some_and(|at| check.after.captured_at >= at)
++                    && p.refusal.is_none()
++            };
++            if fresh
++                && let policy::PolicyAction::Native(ResolvedStep::Click {
++                    target,
++                    button: MouseButton::Left,
++                    count: 1,
++                }) = &request.action
++                && let Some(window) = &request.target.evidence.foreground
++                && request.target.evidence.hit.as_ref() == Some(window)
++                && request.target.anchor == Some(target.point)
++                && check
++                    .after
++                    .active_window
++                    .as_ref()
++                    .is_some_and(|live| live.id == window.id && live.app == window.app)
++                && !self.ctx.cancellation_token.is_cancelled()
++                && Instant::now() < self.deadline()
++                && crate::desktop::win32::verify_multiline_focus_click(window, target.point)
++            {
++                verdict = Verdict::Confirmed {
++                    reason: "Dispatched click verified at focused native multiline editor".into(),
++                };
++            }
++        }
 +        if local_drag_evidence && !matches!(verdict, Verdict::Contradicted { .. }) {
 +            self.drag_trace_verified = true;
 +            if matches!(verdict, Verdict::Uncertain { .. }) {
@@ -672,7 +726,7 @@ index 34e1a81..9454da6 100644
          Ok(ResultMsg::Verified(Evidence {
              observation_id,
              verdict,
-@@ -1235,7 +1271,10 @@ impl execution::Attempt {
+@@ -1235,7 +1316,10 @@ impl execution::Attempt {
      fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
          use DispatchDisposition::*;
          match result {
@@ -869,6 +923,56 @@ index b2d6459..332e7b0 100644
                  result?;
                  Err(stale)
              }
+diff --git a/src/desktop/win32.rs b/src/desktop/win32.rs
+index 1d7247d..40372cc 100644
+--- a/src/desktop/win32.rs
++++ b/src/desktop/win32.rs
+@@ -349,6 +349,45 @@ fn focused_editable(hwnd: HWND, probe_scintilla: bool) -> Option<(Option<usize>,
+     }
+ }
+ 
++/// Post-dispatch proof of the actual edit control at the click point, not
++/// a generic proof that a window or pointer is present. This inspects only
++/// native identity, class/style, physical position and focus; no text reads.
++pub(crate) fn verify_multiline_focus_click(expected: &WindowIdentity, point: (i32, i32)) -> bool {
++    let Ok(pixels) = PhysicalPixels::enter() else {
++        return false;
++    };
++    let Some((hwnd, window)) = foreground_identity() else {
++        return false;
++    };
++    if &window != expected
++        || window.process_id.is_none()
++        || window.lifetime.is_none()
++        || window.app.is_none()
++    {
++        return false;
++    }
++    let Ok(cursor) = pixels.cursor() else {
++        return false;
++    };
++    if (cursor.x, cursor.y) != point {
++        return false;
++    }
++    let hit = unsafe {
++        WindowFromPoint(windows_sys::Win32::Foundation::POINT {
++            x: point.0,
++            y: point.1,
++        })
++    };
++    let Some((focused, target)) = focused_editable(hwnd, false) else {
++        return false;
++    };
++    text::multiline_focus_hit(focused, target, hit as usize)
++        && unsafe { GetAncestor(hit, GA_ROOT) } == hwnd
++        && focus::process_id(hit) == window.process_id
++        && foreground_identity().is_some_and(|(_, live)| live == window)
++        && focused_editable(hwnd, false) == Some((focused, target))
++}
++
+ pub(crate) fn enumerate_monitors() -> Result<Vec<MonitorInfo>, DesktopError> {
+     enumerate_topology().map(|(monitors, _)| monitors)
+ }
 diff --git a/src/desktop/win32/launcher.rs b/src/desktop/win32/launcher.rs
 index 105e2ed..64dad6e 100644
 --- a/src/desktop/win32/launcher.rs
@@ -1030,6 +1134,43 @@ index 105e2ed..64dad6e 100644
      #[test]
      fn shell_reports_failed_activation_for_a_missing_executable() {
          let dir = tempfile::tempdir().unwrap();
+diff --git a/src/desktop/win32/text.rs b/src/desktop/win32/text.rs
+index e353a05..a2b2fe7 100644
+--- a/src/desktop/win32/text.rs
++++ b/src/desktop/win32/text.rs
+@@ -88,6 +88,32 @@ pub(crate) fn edit_target(style: i32) -> TextTarget {
+     }
+ }
+ 
++/// A single click can establish focus in an exact native multiline editor
++/// even when the caret-only pixel delta is below the visual verifier's threshold.
++/// Never use the focused root, unknown, read-only or protected controls.
++pub(crate) fn multiline_focus_hit(focused: Option<usize>, target: TextTarget, hit: usize) -> bool {
++    target == TextTarget::NativeMultiline && hit != 0 && focused == Some(hit)
++}
++
++#[test]
++fn multiline_focus_hit_requires_exact_native_editor() {
++    use TextTarget::*;
++    assert!(multiline_focus_hit(Some(12), NativeMultiline, 12));
++    for target in [
++        Protected,
++        ReadOnly,
++        SingleLine,
++        WebMultiline,
++        Terminal,
++        Unknown,
++    ] {
++        assert!(!multiline_focus_hit(Some(12), target, 12));
++    }
++    assert!(!multiline_focus_hit(Some(12), NativeMultiline, 13));
++    assert!(!multiline_focus_hit(None, NativeMultiline, 12));
++    assert!(!multiline_focus_hit(Some(0), NativeMultiline, 0));
++}
++
+ pub(crate) struct Editor {
+     pub window: WindowIdentity,
+     pub child: Option<usize>,
 diff --git a/src/frame.rs b/src/frame.rs
 index d81c933..4bab939 100644
 --- a/src/frame.rs
