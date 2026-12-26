@@ -5872,7 +5872,7 @@ index 357747d..0547bff 100644
              [ActionBlockStep::TypeText { text }] => command(text),
              [_] => false,
 diff --git a/src/models/exchange/bounded.rs b/src/models/exchange/bounded.rs
-index 9d9b54f..a94c2e7 100644
+index 9d9b54f..05022a0 100644
 --- a/src/models/exchange/bounded.rs
 +++ b/src/models/exchange/bounded.rs
 @@ -159,6 +159,16 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
@@ -6023,7 +6023,7 @@ index 9d9b54f..a94c2e7 100644
      fn context() -> Ctx {
          Ctx {
              session_id: "session".into(),
-@@ -1001,11 +1085,118 @@ pub(in crate::models) mod tests {
+@@ -1001,7 +1085,113 @@ pub(in crate::models) mod tests {
          serde_json::from_slice(&body).unwrap()
      }
  
@@ -6137,12 +6137,21 @@ index 9d9b54f..a94c2e7 100644
          use crate::desktop::{Observation, Rect};
          let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
          let mut profile = profile(adapter, &listener);
-         profile.thinking = Some(true);
-+        profile.vision_detail = detail.map(str::to_owned);
-         profile.cache = Some(ProviderCacheConfig {
-             anthropic_breakpoint: Some(true),
-             cache_prompt: Some(false),
-@@ -1060,7 +1251,15 @@ pub(in crate::models) mod tests {
+@@ -1013,7 +1203,12 @@ pub(in crate::models) mod tests {
+             keep_alive: Some("5m".into()),
+             ..Default::default()
+         });
+-        let model = brain::build(&profile, None).unwrap();
++        let vision = Vision::from(&crate::config::ProviderConfig {
++            vision_detail: detail.map(str::to_owned),
++            ..Default::default()
++        });
++        let model =
++            brain::build_with_vision(&profile, None, MotorMode::Unspecified, vision).unwrap();
+         let frame = |id| BrainInput::Observation {
+             observation: Observation {
+                 observation_id: id,
+@@ -1060,7 +1255,15 @@ pub(in crate::models) mod tests {
              })
              .collect();
          assert_eq!(sent, [1, 3]);
