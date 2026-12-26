@@ -231,6 +231,26 @@ def foreground_browser_identity():
     return (hwnd,pid) if pid else None
 
 
+def window_geometry_sample(hwnd):
+    """Return (outer_rect, dwm_extended_frame_rect) as [l,t,r,b] lists or None."""
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetWindowRect.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.RECT)]
+    u.GetWindowRect.restype=wintypes.BOOL
+    r=wintypes.RECT()
+    outer=[r.left,r.top,r.right,r.bottom] if u.GetWindowRect(hwnd,ctypes.byref(r)) else None
+    dwm_rect=None
+    try:
+        d=ctypes.WinDLL("dwmapi",use_last_error=True)
+        d.DwmGetWindowAttribute.argtypes=[wintypes.HWND,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD]
+        d.DwmGetWindowAttribute.restype=ctypes.c_long
+        dr=wintypes.RECT()
+        if d.DwmGetWindowAttribute(hwnd,9,ctypes.byref(dr),ctypes.sizeof(dr))==0:
+            dwm_rect=[dr.left,dr.top,dr.right,dr.bottom]
+    except OSError:
+        pass
+    return (outer,dwm_rect)
+
+
 def browser_pid(nonce,stage=False):
     u=ctypes.WinDLL("user32",use_last_error=True)
     u.GetForegroundWindow.restype=wintypes.HWND
@@ -938,6 +958,8 @@ const intervalPair=setInterval(()=>{{
                             report["gui_stage0_fg_matches_staging"]=(foreground_browser_identity()==staging_identity)
                             report["gui_stage0_title_has_staging_marker"]=bool(visible_marker_windows(nonce,stage=True))
                             report["gui_stage0_chrome_alive"]=(browser_launcher is not None and browser_launcher.poll() is None)
+                            if staging_identity:
+                                report["gui_stage0_geom"]=list(window_geometry_sample(staging_identity[0]))
                             stage=1;part={"functionCall":{"id":"gui-focus","name":"key","args":{"chord":["Ctrl","L"]}}}
                         elif stage in (1,2,3):
                             previous={1:"gui-focus",2:"gui-text",3:"gui-enter"}[stage]
@@ -957,6 +979,8 @@ const intervalPair=setInterval(()=>{{
                                 report[previous+"_fg_matches_staging"]=(foreground_browser_identity()==staging_identity)
                                 report[previous+"_fg_is_browser"]=(foreground_browser_identity() is not None)
                                 report[previous+"_chrome_alive"]=(browser_launcher is not None and browser_launcher.poll() is None)
+                                if staging_identity:
+                                    report[previous+"_geom"]=list(window_geometry_sample(staging_identity[0]))
                                 self.send_error(409);return
                             if stage==1:
                                 report["gui_staging_address_exact"]=address_bar_exact(staging_identity,endpoint+staging_route,True)
@@ -1103,12 +1127,20 @@ const intervalPair=setInterval(()=>{{
                         report["blocked_reason"]="isolated_browser_ownership_unavailable";break
                     if link and (not browser_surface or not browser_surface.link_point(identity,nonce)):
                         report["blocked_reason"]="visible_local_link_unavailable";time.sleep(.25);continue
+                    if gui and (not browser_surface or not browser_surface.page_visible(identity,nonce,"staging")):
+                        report["blocked_reason"]="visible_gui_staging_unavailable";time.sleep(.25);continue
+                    if gui:
+                        g1=window_geometry_sample(identity[0])
+                        time.sleep(.35)
+                        if foreground_browser_identity()!=identity or window_geometry_sample(identity[0])!=g1 or browser_launcher.poll() is not None:
+                            report["blocked_reason"]="gui_window_geometry_settling";time.sleep(.25);continue
+                        report["gui_preflight_geom"]=[g1[0],g1[1]]
                     staging_identity=identity
                     if new_tab and not exact_tab_state(identity,nonce,False):
                         report["blocked_reason"]="native_tab_selection_oracle_unavailable";time.sleep(.25);continue
                     if new_tab:
                         report["original_tab_preflight_verified"]=True
-                        report.pop("blocked_reason",None)
+                    report.pop("blocked_reason",None)
                     report["fixture_ready"]=True;break
                 time.sleep(.25)
             report["preflight_ms"]=round((time.monotonic()-preflight_t0)*1000)
