@@ -143,6 +143,70 @@ index 321c7f8..f5cd6df 100644
              }),
          }
      }
+diff --git a/src/control/instant.rs b/src/control/instant.rs
+index 3c2a7bd..b1baac5 100644
+--- a/src/control/instant.rs
++++ b/src/control/instant.rs
+@@ -25,8 +25,10 @@ pub(super) fn parse(text: &str) -> Option<Update> {
+     {
+         return None;
+     }
+-    if lower.starts_with("open ") {
+-        return open_url(text["open ".len()..].trim());
++    if let Some((verb, target)) = text.split_once(' ')
++        && (verb.eq_ignore_ascii_case("open") || verb.to_lowercase() == "mở")
++    {
++        return open_url(target.trim());
+     }
+ 
+     let phrase = lower.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+@@ -44,12 +46,13 @@ pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> O
+         return None;
+     }
+     let phrase = text
+-        .to_ascii_lowercase()
++        .to_lowercase()
+         .split_ascii_whitespace()
+         .collect::<Vec<_>>()
+         .join(" ");
+     let (modifier, back, forward) = crate::desktop::BROWSER_SHORTCUTS;
+     let keys: &[&str] = match phrase.trim_end_matches(['.', '!', '。', '！']) {
++        "new tab" | "mở tab mới" | "新建标签页" => &[modifier, "t"],
+         "next tab" | "下一个标签页" => &["Ctrl", "Tab"],
+         "previous tab" | "prev tab" | "上一个标签页" => &["Ctrl", "Shift", "Tab"],
+         "select all" | "全选" => &[modifier, "a"],
+@@ -349,3 +352,31 @@ mod tests {
+         }
+     }
+ }
++
++#[test]
++fn jayflow_vietnamese_explicit_url_and_browser_tab_are_local() {
++    assert!(matches!(
++        parse("MỞ https://example.org/Case"),
++        Some(Update::SemanticAction {intent,target,..}) if intent=="open_url" && target=="https://example.org/Case"
++    ));
++    for input in [
++        "mở YouTube",
++        "mở file:///tmp/example",
++        "mở https://example.org và xóa",
++        "mở https://example.org;",
++    ] {
++        assert_eq!(parse(input), None);
++    }
++    let window = WindowInfo {
++        id: "browser".into(),
++        title: "New Tab".into(),
++        app: Some("Chrome".into()),
++        editable: None,
++        bounds: None,
++    };
++    assert!(matches!(
++        parse_browser("MỞ TAB MỚI", Some(&window)),
++        Some(Update::Ready(Action::Key { .. }))
++    ));
++    assert_eq!(parse_browser("mở tab mới", None), None);
++}
 diff --git a/src/control/owner.rs b/src/control/owner.rs
 index 98a82e6..893c192 100644
 --- a/src/control/owner.rs
@@ -1739,6 +1803,74 @@ index 3d4eb2c..9afc2d4 100644
 +        serde_json::from_str::<Value>(&grounded.calls[0].arguments).unwrap(),
 +        json!({"target":{"query":"Pencil"}})
 +    );
++}
+diff --git a/src/models/brain/tools.rs b/src/models/brain/tools.rs
+index 8a93f5c..10cb628 100644
+--- a/src/models/brain/tools.rs
++++ b/src/models/brain/tools.rs
+@@ -33,6 +33,8 @@ impl FinishOnSuccess {
+     }
+ }
+ 
++const NATIVE_INTENTS: [&str; 4] = ["open_url", "launch_app", "focus_window", "clipboard_paste"];
++
+ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+     let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
+     let point = json!({
+@@ -206,9 +208,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+         function("clear", &drawing("Clear the annotations."), json!({}), &[]),
+         function(
+             "semantic_action",
+-            "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.",
++            "Prefer a native semantic action to navigating menus for a clearly requested app or website. Use exactly one intent: open_url for a known HTTP(S) URL, launch_app for an application name, focus_window for a known existing window title, clipboard_paste for paste content. Use click or key to minimize or close a window. Never guess a destination.",
+             json!({
+-                "intent":string,
++                "intent":{"type":"string","enum":NATIVE_INTENTS},
+                 "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
+                 "expected_effect":{"type":"string","description":"Describe the expected change for verification."}
+             }),
+@@ -759,8 +761,14 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+             });
+         }
+         "semantic_action" => {
++            let intent = string("intent")?.to_ascii_lowercase();
++            if !NATIVE_INTENTS.contains(&intent.as_str()) {
++                return Err(invalid(
++                    "Use one declared semantic intent: open_url, launch_app, focus_window, clipboard_paste. For other UI actions use click or key.",
++                ));
++            }
+             return Ok(Update::SemanticAction {
+-                intent: string("intent")?,
++                intent,
+                 target: string("target")?,
+                 expected_effect: string("expected_effect")?,
+             });
+@@ -1076,3 +1084,26 @@ mod tests {
+         );
+     }
+ }
++
++#[test]
++fn jayflow_semantic_intent_schema_and_decoder_agree() {
++    let tools = declarations(super::MotorMode::Direct);
++    let tool = tools
++        .iter()
++        .find(|t| t["name"] == "semantic_action")
++        .unwrap();
++    assert_eq!(
++        tool["parameters"]["properties"]["intent"]["enum"],
++        json!(NATIVE_INTENTS)
++    );
++    for intent in NATIVE_INTENTS {
++        let args = json!({"intent":intent,"target":"Visible test target","expected_effect":"Target opened"});
++        assert!(checked(super::MotorMode::Direct, "semantic_action", args, false).is_ok());
++    }
++    let args = json!({"intent":"navigate","target":"https://example.com","expected_effect":"Open"});
++    assert!(checked(super::MotorMode::Direct, "semantic_action", args, false).is_err());
++    let args = json!({"intent":"OPEN_URL","target":"https://example.com","expected_effect":"Open"});
++    let (update, _) = checked(super::MotorMode::Direct, "semantic_action", args, false)
++        .unwrap_or_else(|_| panic!("valid intent"));
++    assert!(matches!(update,Update::SemanticAction{intent,..} if intent=="open_url"));
 +}
 diff --git a/src/models/routing.rs b/src/models/routing.rs
 index ee4fad0..7649009 100644
