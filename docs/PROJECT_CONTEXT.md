@@ -65,7 +65,13 @@ Compact egui GUI / global hotkey / optional microphone
   view, isolated settings panel, activity detail and copyable diagnostics.
   0.2.2 adds a floating response bubble under the pill during and after
   requests, showing real model message events and live translated status;
-  the Stop button remains visible.
+  the Stop button remains visible. Single-instance guard uses a per-profile
+  `Local\` mutex that fails closed on Windows errors and activates an
+  existing window only when its PID, start time, and executable path match
+  (no title fallback); capture exclusion targets the owned eframe HWND
+  directly (no `FindWindowW`), preflights before real capture sessions
+  start, retries at most 3 times at 500 ms intervals, and stops active
+  capture if protection retries exhaust.
   Windows WinMM optional recorded WAV; current STT uses Gemini on explicit
   approval; transcript is reviewed before submit. No ambient listening.
 - Performance: UI worker thread avoids blocking redraw. Warm brain,
