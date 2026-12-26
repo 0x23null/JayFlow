@@ -1,75 +1,107 @@
 # JayFlow native rebuild experiment (not a release)
 
-Provisional engine: DeskDive v0.5.1, upstream commit
-`9a5fb9011aed3fc96e622193b4cd1970949c69d7` (MIT OR Apache-2.0, see upstream
-and included MIT notice). This branch preserves current JayFlow/Freefall
-main and tracks a small reviewable patch rather than vendoring another
-engine wholesale. No new JayFlow license is assigned here.
+This is the experimental replacement for the Windows desktop controller,
+not an automatic migration of the current JayFlow/Freefall main branch.
+DeskDive v0.5.1 is pinned at upstream commit
+`9a5fb9011aed3fc96e622193b4cd1970949c69d7` (MIT OR Apache-2.0; included MIT
+notice). The project carries a reviewable patch, not a second running
+desktop-control engine. No new JayFlow license is assigned here.
 
-The patch works on DeskDive's native Rust HUD rather than a second desktop
-controller: retain the existing capture-excluded layered window, Stop,
-local review, typed command editor and settings infrastructure. Add a bounded
-multi-line local answer panel to the existing foreground reply projection,
-not a fake chat transcript. Planned/unverified results have their own amber
-header. The full reply remains available in the existing assistant panel.
-The preview is only eligible when idle, with no active trusted review,
-sharing or recording; no raw response logging or persistent history.
+## Product direction
 
-This prototype also wires the actual LocalBrain's scoped native text-turn
-terminal answer into the foreground projection. It checks the same generation,
-local text origin, native surface, outcome, and protected-entry state; clears
-on new turns, generation retirement, protected handoff and destination changes.
-It does not expose the answer through general status/events or store it on disk.
-The response card and primary text-prompt hit region are display-only/local
-interaction changes; no new action or approval authority.
+- Native Rust desktop HUD: text-first small overlay, local multiline reply
+  view, visible Stop and local action reviews. The native Owner still
+  mediates every action and protected foreground entry. No raw responses
+  or model-executed commands are silently persisted.
+- Provider-independent routing: Gemini HTTP, OpenAI-compatible,
+  OpenAI Responses, and Anthropic Messages have independently exercised
+  native scripted transports. The provisional native Windows settings
+  support editable provider/model selection and a session-only API key.
+  The stacked settings draft [#38](https://github.com/0x23null/JayFlow/pull/38)
+  removes mandatory startup Setup, adds an explicit Settings gear,
+  keeps separate nonsecret model drafts, and clears the masked key and
+  consent on each provider change.
+- The default is text-first with speech, voice output, remote watch and
+  sharing disabled. Voice setup and real speech input/output are **not**
+  a verified feature of this draft. They need explicit consent, a chosen
+  speech route, and real testing. Do not treat a decorative mic as proof.
+- No mandatory Freefall install, no forced external model provider, no
+  raw API keys in config, argv, environment or source. The chosen provider
+  receives the desktop-related data only after explicit local consent.
 
-This remains an experimental branch, not Skydive parity or AIO release.
-Actual provider/model task, native input, full response scroll experience,
-settings simplification, accessibility and real Windows screenshot acceptance
-still need evidence. The CI previews are PNGs from the production renderer
-with synthetic text, not screenshots of a live user/model task. The same UI must work with interchangeable
-providers, not a second active engine. Keep visible Stop and fail-closed review.
+## Evidence and limits
 
-Apply in a separate checkout at the exact upstream commit and run
-`cargo test --locked --lib jayflow_reply` followed by a Windows executable
-build. CI tests the patch in a disposable runner, no model keys or user
-personal desktop. No public binary or automatic release.
+Current base evidence is in [PR #33](https://github.com/0x23null/JayFlow/pull/33);
+the combined consumer settings draft is [PR #38](https://github.com/0x23null/JayFlow/pull/38).
+Both remain drafts. The following are actual disposable Windows applications
+or native test fixtures driven by a **scripted loopback provider**. They
+verify the native transport, execution, independent outcome, and Stop;
+they do **not** verify a live model's planning or Skydive parity.
 
-The Windows CI now also exercises a real native overlay HWND: display idle,
-apply a synthetic terminal answer, assert same visible native window grows
-without stealing foreground focus, verify the existing capture strategy
-(native exclusion or hidden fallback), restore, and remove reply. This is
-actual window presentation evidence, not a claim that a model ran or that
-the captured desktop was shown; screenshots are deliberately not taken.
+| Actual route | Latest independently observed evidence |
+|---|---|
+| Native synthetic drawing | Four provider dialects; 5/5 bitmap strokes, held input release and exact signed/numeric replay. Shifted short-stroke canvas 3/3 trials, 15/15 strokes including 8 px, hover negative. |
+| Native Microsoft Paint | Four-stroke baseline and 21-segment simple dog outline. [9e96272](https://github.com/0x23null/JayFlow/actions/runs/51901982776/job/160467336128) completed all 3 independent outline trials (63/63 segments, no unexpected dark pixels, CLI 0 and owned Stop). This is not a freely planned live-model dog drawing. |
+| Native Notepad and Calculator | Exact Unicode text/append and independent Calculator six displays ending 42 using native keyboard. Legacy Calculator button oracle remains unavailable before input. |
+| Actual cross-app goal | Calculator → exact owned Notepad, six independently read arithmetic states and two verified focus/write actions; exact Vietnamese result **Kết quả: 42**, no file saved. [7768a9e](https://github.com/0x23null/JayFlow/actions/runs/51896759821/job/160450624949). |
+| Existing browser local link | Isolated Chrome test profile: native click opens exact local target in the same foreground browser; repeated proof via DOM nonce and OS window identity. |
+| Default browser | Cold Edge has one verified foreground focus recovery at [80872c0](https://github.com/0x23null/JayFlow/actions/runs/51895852167/job/160447726678), but multiple later failures to prove visible page. Warm Edge remains unreliable. Chrome address-bar Ctrl+L/text succeeds; generic Return requires local confirmation under Standard and is not automatically approved. |
+| Stop | Actual resident Stop during a delayed scripted response: terminal `stopped`, no late input, unchanged independently read field, held inputs clear and owned shutdown. Physical Esc/takeover remains unverified. |
+| HUD / settings | Native HWND and synthetic renderer evidence; exact process lineage, disconnected no-forced-modal setup/Cancel and provider-switch isolation on #38. Actual live-model reply and voice experience remain unverified. |
 
-The experimental `jayflow-desktop` feature adds a text-first Windows setup
-window and GUI-subsystem executable. With no arguments (or explicit
-`--jayflow-setup`) the operator selects a fixed provider (Gemini/OpenAI/
-OpenRouter/Ollama loopback), exact model, masked session-only API key, and
-explicit desktop/provider consent before starting the existing resident
-Owner in the same process. The key is scoped to the canonical chosen
-provider/endpoint/model, not serialized or exported in the environment/argv;
-only non-secret generated config is saved to a separate JayFlow profile.
-Speech is disabled and Standard local review remains on. Regular CLI
-commands and upstream ownership lock remain unchanged. This is not yet a
-remembered-key implementation, live-provider test, installer or release.
+See [#3](https://github.com/0x23null/JayFlow/issues/3) for goal acceptance,
+[#21](https://github.com/0x23null/JayFlow/issues/21) for Stop,
+[#31](https://github.com/0x23null/JayFlow/issues/31) for HUD,
+and [#35](https://github.com/0x23null/JayFlow/issues/35) for Paint evidence.
+Do not close live/model issues based on these scripted checks.
 
-`desktop_smoke.py` checks the built GUI-subsystem executable's actual native
-setup HWND and masked input control, cancels it without consent, then launches
-a wholly credential-free disabled-model Owner on the disposable Windows
-runner and checks exact child IPC PID, visible HUD, Standard review and a
-clean owned shutdown. Never enters a key, approves an action, or calls a model.
+## How the experimental checks run
 
-`model_pipeline_smoke.py` uses an explicit scripted loopback OpenAI-compatible
-model stub and a real native WinForms text field. It submits a high-level text
-prompt through the actual resident Owner, waits for both tool-result receipts,
-checks Unicode text plus append against independent native field readback, and
-verifies owned shutdown. No real provider/model inference or credentials; a pass
-proves the transport/control loop only, not natural-language planning quality.
+Apply the patch to a separate checkout at the pinned upstream commit using
+`apply_pinned_patch.py`. The actual Windows job compiles and tests
+`cargo build --locked --features jayflow-desktop --bin deskdive` and
+uses a disposable hosted runner. All live native fixtures below require
+Windows, `GITHUB_ACTIONS=true`, and `JAYFLOW_DESKTOP_SMOKE=1`; do not test
+against a personal desktop or real provider key.
 
-The setup pre-fills the last saved non-secret provider/model only; the API
-key remains session-only. The dedicated draft PE identifies itself as
-JayFlow 0.2.4-dev (development version, not a tag/release), retaining upstream
-copyright attribution and a single executable. The optimized CI build checks
-an unsigned native EXE's exact version metadata and upstream 21 MiB size
-ceiling; it reports the digest but does **not** upload or publish the binary.
+- `desktop_smoke.py`: native setup and owned disconnected HUD, no key/model call.
+- `model_pipeline_smoke.py`: native Unicode type/append and real session Stop
+  with late scripted response.
+- `cross_window_pipeline_smoke.py`: native isolated cross-window fixture.
+- `draw_pipeline_smoke.py`: exact native pixel and held-input outcomes.
+  `--gemini-grid`, `--responses`, `--anthropic` exercise specific wire dialects;
+  `--anthropic --held-out` checks shifted short strokes and hover-only negative.
+- `paint_pipeline_smoke.py --dog-outline`: exact owned Paint window, original
+  generated blank BMP, 21 intended line segments and no unexpected new ink.
+  A tiny stable pre-input baseline is allowed only outside the planned path;
+  pointer parking is setup-only, never after a model prompt.
+- `notepad_pipeline_smoke.py`, `calculator_pipeline_smoke.py --keys`,
+  `calc_notepad_pipeline_smoke.py`: actual owned apps with independent numeric
+  and native edit readback. No personal documents, saving or clipboard.
+- `browser_pipeline_smoke.py --cold`, `--warm`, `--warm-gui`, `--warm-link`:
+  distinct default handler, existing isolated browser keyboard, and native
+  local hyperlink routes, with exact foreground outcome evidence.
+- `portable_smoke.py`: optimized standalone filename, metadata, size,
+  digest, and credential-free launch smoke, **not published**.
+
+A `BLOCKED` preflight means the necessary test environment or control
+could not be qualified; it is not a pass. A qualified task failure remains
+a CI failure. A model or tool completion message is never sufficient
+without independent outcome evidence, and a landed but unverified action
+must not be blindly replayed.
+
+## Release and next verification
+
+The provisional unsigned PE is `JayFlow 0.2.4-dev`, not a public release.
+Native CI and optimized standalone verification are distinct jobs. Typical
+recent full runs took about 12 minutes; use the actual run state, not an
+ETA guessed from the cache. The exact build, review, user approval and
+publication conditions in [#13](https://github.com/0x23null/JayFlow/issues/13)
+remain required.
+
+Outstanding: genuine private isolated Windows end-to-end provider tests of
+natural tasks (including opening a requested real website and drawing a dog),
+repeatable warm/default browser behavior, physical takeover/Stop, optional
+speech with consent, and complex creative applications. Never put a real
+provider key in public CI or publish a binary without the maintainer's
+specific approval.
