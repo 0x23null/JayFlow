@@ -132,7 +132,7 @@ index ccd1b7c..b9b2bdd 100644
 +    credentials::replace(path, text.as_bytes())
 +}
 diff --git a/src/control/execution.rs b/src/control/execution.rs
-index 321c7f8..f5cd6df 100644
+index 321c7f8..5cb134e 100644
 --- a/src/control/execution.rs
 +++ b/src/control/execution.rs
 @@ -184,6 +184,9 @@ pub(super) struct Progress {
@@ -145,7 +145,23 @@ index 321c7f8..f5cd6df 100644
  }
  
  pub(super) struct Attempt {
-@@ -234,6 +237,7 @@ impl Attempt {
+@@ -196,6 +199,7 @@ pub(super) struct Attempt {
+     drag_drop: OnceLock<BoundDecision>,
+     wheel: Mutex<Option<Result<BoundDecision, RefusalCode>>>,
+     pub resolved: OnceLock<ResolvedAction>,
++    pub named_button: OnceLock<crate::desktop::semantic::NamedButtonProof>,
+     #[cfg(any(windows, target_os = "macos"))]
+     pub launch: OnceLock<native::ResolvedLaunch>,
+     pub semantic: Option<Arc<work::SemanticBinding>>,
+@@ -221,6 +225,7 @@ impl Attempt {
+             drag_drop: OnceLock::new(),
+             wheel: Mutex::default(),
+             resolved: OnceLock::new(),
++            named_button: OnceLock::new(),
+             #[cfg(any(windows, target_os = "macos"))]
+             launch: OnceLock::new(),
+             semantic: None,
+@@ -234,6 +239,7 @@ impl Attempt {
                  received: None,
                  application: None,
                  held: None,
@@ -218,7 +234,7 @@ index 3c2a7bd..b1baac5 100644
 +    assert_eq!(parse_browser("mở tab mới", None), None);
 +}
 diff --git a/src/control/owner.rs b/src/control/owner.rs
-index 98a82e6..893c192 100644
+index 98a82e6..d6cf50e 100644
 --- a/src/control/owner.rs
 +++ b/src/control/owner.rs
 @@ -407,6 +407,8 @@ pub(super) struct Owner {
@@ -271,7 +287,15 @@ index 98a82e6..893c192 100644
              review: Some(self.review_status()),
              handoff_stop_failed: self.handoff_stop_failed,
              annotations: self.annotations.clone(),
-@@ -1902,6 +1918,8 @@ impl Owner {
+@@ -1886,6 +1902,7 @@ impl Owner {
+             attempt: self.attempt.clone(),
+             binding: self.binding,
+             topology: self.topology,
++            excluded_apps: self.config.privacy.excluded_apps.clone(),
+             semantic: match &self.attempt {
+                 Some(attempt) => attempt.semantic.clone(),
+                 None => self.remote.semantic.clone(),
+@@ -1902,6 +1919,8 @@ impl Owner {
              continuous: self.models.capabilities.continuous_motor,
              marker: None,
              location: None,
@@ -280,7 +304,7 @@ index 98a82e6..893c192 100644
              desktop: self.desktop.clone(),
              overlay: self.overlay.clone(),
              capture_request: self.capture_request.clone(),
-@@ -2622,7 +2640,8 @@ impl Owner {
+@@ -2622,7 +2641,8 @@ impl Owner {
                              reply.post_frame = Some(Box::new(after.clone()));
                          }
                          if progress.is_none() {
@@ -290,6 +314,19 @@ index 98a82e6..893c192 100644
                              progress = Some(gate::ActionProgress::Compared(made_progress));
                          }
                      }
+diff --git a/src/control/owner/admission.rs b/src/control/owner/admission.rs
+index d456435..eded54f 100644
+--- a/src/control/owner/admission.rs
++++ b/src/control/owner/admission.rs
+@@ -102,7 +102,7 @@ impl SafetyAdmission {
+         // sending an otherwise admissible proposal to optional risk advice.
+         let resolve_first = work.entry.is_some()
+             || (!streaming_drag && *policy != Default::default())
+-            || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app"));
++            || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app") || intent.eq_ignore_ascii_case("click_named_button"));
+         if !resolve_first && base == AdmissionDecision::Allow {
+             base = self.advice(update, work, None).await?;
+         }
 diff --git a/src/control/owner/feedback.rs b/src/control/owner/feedback.rs
 index 7971788..2de99e1 100644
 --- a/src/control/owner/feedback.rs
@@ -573,10 +610,18 @@ index c43122a..59b9356 100644
                  self.shell.generation += 1;
                  self.shell.resume = None;
 diff --git a/src/control/policy/tests.rs b/src/control/policy/tests.rs
-index de124dc..42aa8e5 100644
+index de124dc..7b03dbc 100644
 --- a/src/control/policy/tests.rs
 +++ b/src/control/policy/tests.rs
-@@ -884,6 +884,8 @@ async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
+@@ -870,6 +870,7 @@ async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
+         attempt: Some(attempt.clone()),
+         binding: desktop.binding(),
+         topology: 1,
++        excluded_apps: Vec::new(),
+         semantic: None,
+         policy: Arc::new(Policy::new(&config, desktop.as_ref())),
+         review_policy: config.review_policy,
+@@ -884,6 +885,8 @@ async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
          continuous: false,
          marker: None,
          location: None,
@@ -585,11 +630,36 @@ index de124dc..42aa8e5 100644
          overlay: Arc::new(FakeOverlay::new()),
          capture_request: Default::default(),
          client_frame: false,
+diff --git a/src/control/validation.rs b/src/control/validation.rs
+index 297ea72..55e33a4 100644
+--- a/src/control/validation.rs
++++ b/src/control/validation.rs
+@@ -74,6 +74,12 @@ impl ControlValidation {
+                         "target must be a nonblank string",
+                     )?;
+                 }
++                if intent.eq_ignore_ascii_case("click_named_button") {
++                    require(
++                        crate::desktop::semantic::valid_button_label(target),
++                        "Expected one exact native button label",
++                    )?;
++                }
+                 require(
+                     !expected_effect.trim().is_empty(),
+                     "expected_effect must describe the expected change",
 diff --git a/src/control/work.rs b/src/control/work.rs
-index 34e1a81..3233c04 100644
+index 34e1a81..c96bbdb 100644
 --- a/src/control/work.rs
 +++ b/src/control/work.rs
-@@ -63,6 +63,8 @@ pub(super) struct Work {
+@@ -48,6 +48,7 @@ pub(super) struct Work {
+     pub attempt: Option<Arc<execution::Attempt>>,
+     pub binding: SurfaceBinding,
+     pub topology: u64,
++    pub excluded_apps: Vec<String>,
+     pub semantic: Option<Arc<SemanticBinding>>,
+     pub policy: Arc<execution::Policy>,
+     #[allow(dead_code)]
+@@ -63,6 +64,8 @@ pub(super) struct Work {
      pub continuous: bool,
      pub marker: Option<OverlayShape>,
      pub location: Option<Location>,
@@ -598,7 +668,69 @@ index 34e1a81..3233c04 100644
      pub overlay: Arc<dyn Overlay>,
      pub capture_request: CaptureRequest,
      /// Client captures return to their own slot and never become Brain feedback.
-@@ -561,11 +563,12 @@ impl Work {
+@@ -109,6 +112,61 @@ impl Work {
+             .map_or(self.ctx.deadline, |a| a.deadline.min(self.ctx.deadline))
+     }
+ 
++    /// Resolve one separately declared, exact native button label. The
++    /// isolated UIA helper returns no tree or other names. Only the same
++    /// observed foreground and full visible bounds are accepted.
++    async fn named_button_proof(
++        &self,
++        frame: &Observation,
++        label: &str,
++    ) -> Result<crate::desktop::semantic::NamedButtonProof, ControlError> {
++        let stale = || DesktopError::Preflight(RefusalCode::StaleTarget);
++        if self.binding.kind != SurfaceKind::Native
++            || self.desktop.binding() != self.binding
++            || !crate::desktop::semantic::valid_button_label(label)
++        {
++            return Err(stale().into());
++        }
++        let window = self.desktop.window_identity(frame).ok_or_else(stale)?;
++        let app = window.app.as_deref().ok_or_else(stale)?;
++        let settings = &self.policy.gate.settings;
++        if (!settings.allowed_apps.is_empty()
++            && !settings
++                .allowed_apps
++                .iter()
++                .any(|id| id.eq_ignore_ascii_case(app)))
++            || settings
++                .denied_apps
++                .iter()
++                .any(|id| id.eq_ignore_ascii_case(app))
++            || crate::desktop::semantic::app_excluded(&self.excluded_apps, || Some(app))
++        {
++            return Err(DesktopError::Preflight(RefusalCode::PolicyDenied).into());
++        }
++        let geometry =
++            execution::window_geometry(self.desktop.as_ref(), frame).ok_or_else(stale)?;
++        let visible = geometry
++            .visible_frame_bounds
++            .unwrap_or(geometry.outer_bounds);
++        let probe = self
++            .wait(
++                self.desktop
++                    .named_button(&window, label, &self.excluded_apps),
++            )
++            .await?;
++        if probe.window != window
++            || crate::models::motor::center(probe.bounds, frame.bounds).is_err()
++            || crate::models::motor::center(probe.bounds, visible).is_err()
++        {
++            return Err(stale().into());
++        }
++        let point = probe.point().ok_or_else(stale)?;
++        if self.hit_window(point, &window).await?.as_ref() != Some(&window) {
++            return Err(stale().into());
++        }
++        Ok(probe)
++    }
++
+     /// Node numbers are local to a traversal. They are never motor queries.
+     pub(super) fn node_location(
+         &self,
+@@ -561,11 +619,12 @@ impl Work {
          from: Option<NormPoint>,
          to: NormPoint,
      ) -> Result<(), DesktopError> {
@@ -616,7 +748,85 @@ index 34e1a81..3233c04 100644
          Ok(())
      }
  
-@@ -1192,6 +1195,24 @@ impl Work {
+@@ -639,6 +698,29 @@ impl Work {
+                         ResolvedStep::LaunchApp(native::resolve_launch(self, target).await?)
+                     }
+                     "focus_window" => ResolvedStep::FocusWindow(target.clone()),
++                    "click_named_button" => {
++                        let proof = self.named_button_proof(frame, target).await?;
++                        let point = proof
++                            .point()
++                            .ok_or(DesktopError::Preflight(RefusalCode::StaleTarget))?;
++                        let bounds = proof.bounds;
++                        let attempt = self
++                            .attempt
++                            .as_ref()
++                            .ok_or(DesktopError::Preflight(RefusalCode::StaleContext))?;
++                        if attempt.named_button.get().is_some_and(|p| p != &proof) {
++                            return Err(attempt.refuse(RefusalCode::StaleTarget));
++                        }
++                        let _ = attempt.named_button.set(proof);
++                        ResolvedStep::Click {
++                            target: HudTarget {
++                                point,
++                                bounds: Some(bounds),
++                            },
++                            button: MouseButton::Left,
++                            count: 1,
++                        }
++                    }
+                     "clipboard_paste" if target.is_empty() => ResolvedStep::Key {
+                         chord: self.desktop.paste_chord(),
+                     },
+@@ -1131,6 +1213,47 @@ impl Work {
+                         }
+                         (receipt, None)
+                     }
++                    "click_named_button" => {
++                        let attempt = self.attempt.as_ref().expect("admitted step");
++                        let expected = attempt
++                            .named_button
++                            .get()
++                            .ok_or_else(|| attempt.refuse(RefusalCode::StaleContext))?;
++                        // Re-sample after policy or review and use precisely
++                        // the native proof that was admitted. No visual fallback.
++                        let proof = self.named_button_proof(&before, &target).await?;
++                        if &proof != expected {
++                            return Err(attempt.refuse(RefusalCode::StaleTarget));
++                        }
++                        let point = proof
++                            .point()
++                            .ok_or_else(|| attempt.refuse(RefusalCode::StaleTarget))?;
++                        let Some(policy::PolicyAction::Native(ResolvedStep::Click {
++                            target: bound,
++                            button: MouseButton::Left,
++                            count: 1,
++                        })) = attempt.bound.get().map(|b| &b.request().action)
++                        else {
++                            return Err(attempt.refuse(RefusalCode::StaleTarget));
++                        };
++                        if bound.point != point || bound.bounds != Some(proof.bounds) {
++                            return Err(attempt.refuse(RefusalCode::StaleTarget));
++                        }
++                        let target = NormPoint::from_pixel(before.bounds, point.0, point.1)?;
++                        let roi = motion::target_roi(before.bounds, *bound, None);
++                        (
++                            self.apply(
++                                &before,
++                                Primitive::Click {
++                                    point: target,
++                                    button: MouseButton::Left,
++                                    count: 1,
++                                },
++                            )
++                            .await?,
++                            roi,
++                        )
++                    }
+                     name if name == "click" || gate::destructive(name) => {
+                         let query = if target.trim().is_empty() {
+                             intent
+@@ -1192,6 +1315,24 @@ impl Work {
              Err(failure) => return Ok(failure),
          };
          let observation_id = after.observation_id;
@@ -641,7 +851,7 @@ index 34e1a81..3233c04 100644
          let check = Check {
              target_roi,
              before,
-@@ -1200,7 +1221,7 @@ impl Work {
+@@ -1200,7 +1341,7 @@ impl Work {
              predicate,
              stop_condition: None,
          };
@@ -650,7 +860,7 @@ index 34e1a81..3233c04 100644
              native::verify_focused_window_id(&check.after, expected_id)
          } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
              && native::focused(&check.after, target)
-@@ -1213,7 +1234,7 @@ impl Work {
+@@ -1213,7 +1354,7 @@ impl Work {
                  deadline: self.deadline(),
                  ..self.ctx.clone()
              };
@@ -659,7 +869,7 @@ index 34e1a81..3233c04 100644
                  Ok(verdict) => verdict,
                  Err(error) => {
                      return Ok(ResultMsg::AppliedUnverified {
-@@ -1223,6 +1244,66 @@ impl Work {
+@@ -1223,6 +1364,66 @@ impl Work {
                  }
              }
          };
@@ -726,7 +936,7 @@ index 34e1a81..3233c04 100644
          Ok(ResultMsg::Verified(Evidence {
              observation_id,
              verdict,
-@@ -1235,7 +1316,10 @@ impl execution::Attempt {
+@@ -1235,7 +1436,10 @@ impl execution::Attempt {
      fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
          use DispatchDisposition::*;
          match result {
@@ -840,10 +1050,29 @@ index 850dd12..e947c9b 100644
 +    }
 +}
 diff --git a/src/desktop/driver.rs b/src/desktop/driver.rs
-index b2d6459..332e7b0 100644
+index b2d6459..3131494 100644
 --- a/src/desktop/driver.rs
 +++ b/src/desktop/driver.rs
-@@ -611,6 +611,47 @@ impl<D: Driver> Drop for Action<'_, D> {
+@@ -303,6 +303,18 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
+     fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
+         None
+     }
++    fn named_button<'a>(
++        &'a self,
++        _expected: &'a WindowIdentity,
++        _label: &'a str,
++        _excluded_apps: &'a [String],
++    ) -> impl Future<Output = Result<semantic::NamedButtonProof, DesktopError>> + Send {
++        async {
++            Err(DesktopError::Unavailable(
++                "Exact native button unavailable".into(),
++            ))
++        }
++    }
+     fn text_entry_evidence(
+         &self,
+     ) -> impl Future<Output = Result<TextEntryEvidence, DesktopError>> + Send {
+@@ -611,6 +623,47 @@ impl<D: Driver> Drop for Action<'_, D> {
      }
  }
  
@@ -891,7 +1120,7 @@ index b2d6459..332e7b0 100644
  impl<D: Driver> Action<'_, D> {
      pub(crate) fn check(&self) -> Result<(), DesktopError> {
          if self.token.is_cancelled()
-@@ -791,6 +832,12 @@ impl<D: Driver> Action<'_, D> {
+@@ -791,6 +844,12 @@ impl<D: Driver> Action<'_, D> {
          let steps = ticks - u32::from(destination.is_some());
          let arrival = started + duration * steps / ticks;
          let release = started + duration;
@@ -904,7 +1133,7 @@ index b2d6459..332e7b0 100644
          let stale = DesktopError::Preflight(crate::control::RefusalCode::StaleTarget);
          // Keep a single monitor alive across ticks, including skipped samples.
          let mut lost = std::pin::pin!(async {
-@@ -845,9 +892,16 @@ impl<D: Driver> Action<'_, D> {
+@@ -845,9 +904,16 @@ impl<D: Driver> Action<'_, D> {
              biased;
              result = self.preflight_for(pin) => {
                  result?;
@@ -923,8 +1152,385 @@ index b2d6459..332e7b0 100644
                  result?;
                  Err(stale)
              }
+@@ -1247,6 +1313,15 @@ impl<D: Driver> DesktopBackend for D {
+         Driver::review_scroll_owner(self, event)
+     }
+ 
++    fn named_button<'a>(
++        &'a self,
++        expected: &'a WindowIdentity,
++        label: &'a str,
++        excluded_apps: &'a [String],
++    ) -> BoxFuture<'a, Result<semantic::NamedButtonProof, DesktopError>> {
++        Box::pin(Driver::named_button(self, expected, label, excluded_apps))
++    }
++
+     fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+         Box::pin(Driver::text_entry_evidence(self))
+     }
+diff --git a/src/desktop/mod.rs b/src/desktop/mod.rs
+index 2942c6f..b2af233 100644
+--- a/src/desktop/mod.rs
++++ b/src/desktop/mod.rs
+@@ -265,6 +265,19 @@ pub trait DesktopBackend: Send + Sync {
+         None
+     }
+ 
++    fn named_button<'a>(
++        &'a self,
++        _expected: &'a WindowIdentity,
++        _label: &'a str,
++        _excluded_apps: &'a [String],
++    ) -> BoxFuture<'a, Result<semantic::NamedButtonProof, DesktopError>> {
++        Box::pin(async {
++            Err(DesktopError::Unavailable(
++                "Exact native button unavailable".into(),
++            ))
++        })
++    }
++
+     fn preflight<'a>(&'a self, _target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+         Box::pin(std::future::ready(CheckResult::Unavailable))
+     }
+diff --git a/src/desktop/semantic.rs b/src/desktop/semantic.rs
+index e020feb..0f45328 100644
+--- a/src/desktop/semantic.rs
++++ b/src/desktop/semantic.rs
+@@ -67,6 +67,47 @@ pub enum EntryReason {
+     Excluded,
+ }
+ 
++/// A read-only native button identity; never includes UI text or editable
++/// values. Kept local to the admitted action, never rendered or logged.
++#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct NamedButtonProof {
++    pub window: WindowIdentity,
++    pub bounds: Rect,
++    pub runtime_id: Vec<i32>,
++}
++
++impl NamedButtonProof {
++    pub(crate) fn point(&self) -> Option<(i32, i32)> {
++        let x = i32::try_from(self.bounds.width.checked_sub(1)? / 2).ok()?;
++        let y = i32::try_from(self.bounds.height.checked_sub(1)? / 2).ok()?;
++        Some((self.bounds.x.checked_add(x)?, self.bounds.y.checked_add(y)?))
++    }
++}
++
++pub(crate) fn valid_button_label(label: &str) -> bool {
++    !label.trim().is_empty()
++        && label.trim() == label
++        && label.chars().count() <= 80
++        && !label.contains(crate::config::policy::prohibited_identity_char)
++}
++
++pub(crate) fn exact_button_label(requested: &str, actual: &str) -> bool {
++    valid_button_label(requested) && actual.trim().eq_ignore_ascii_case(requested)
++}
++
++#[test]
++fn exact_button_labels_reject_ambiguity_and_control_text() {
++    assert!(exact_button_label("Seven", "seven"));
++    assert!(!exact_button_label("Seven", "Seventeen"));
++    assert!(!exact_button_label("Seven", "Seven dollars"));
++    assert!(!valid_button_label(" Send"));
++    assert!(!valid_button_label(
++        "Send
++now"
++    ));
++    assert!(!valid_button_label(&"x".repeat(81)));
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct EntryEvidence {
+     pub window: Option<WindowIdentity>,
+diff --git a/src/desktop/semantic/uia.rs b/src/desktop/semantic/uia.rs
+index 2255528..d204f20 100644
+--- a/src/desktop/semantic/uia.rs
++++ b/src/desktop/semantic/uia.rs
+@@ -22,7 +22,9 @@ use crate::{
+     desktop::{
+         DesktopError, EntryEvidence, EntryReason, EntrySource, EntryState, Rect, SemanticSnapshot,
+         WindowIdentity,
+-        semantic::{SemanticNode, SemanticProvider, SnapshotBuilder, SnapshotLimits},
++        semantic::{
++            NamedButtonProof, SemanticNode, SemanticProvider, SnapshotBuilder, SnapshotLimits,
++        },
+     },
+     subprocess::{
+         HelperConfig, HelperError, HelperKind, OsSupervisor, STATELESS_TIMEOUT, Supervisor,
+@@ -54,6 +56,13 @@ enum Query {
+     Editor {
+         classify: bool,
+     },
++    #[cfg(windows)]
++    NamedButton {
++        expected: WindowIdentity,
++        label: String,
++        excluded_apps: Vec<String>,
++        timeout: Duration,
++    },
+     Snapshot {
+         binding: SurfaceBindingRef,
+         topology_revision: u64,
+@@ -72,6 +81,8 @@ enum Reply {
+         element: Option<Element>,
+     },
+     Snapshot(SemanticSnapshot),
++    #[cfg(windows)]
++    NamedButton(NamedButtonProof),
+     Unavailable(EntryReason),
+ }
+ 
+@@ -134,6 +145,8 @@ impl Client {
+             #[cfg(windows)]
+             Query::Editor { .. } => (HelperKind::SemanticEntry, STATELESS_TIMEOUT),
+             Query::Snapshot { limits, .. } => (HelperKind::SemanticSnapshot, limits.timeout),
++            #[cfg(windows)]
++            Query::NamedButton { timeout, .. } => (HelperKind::SemanticSnapshot, *timeout),
+         };
+         let mut config = HelperConfig::new(kind, self.executable.clone(), MAX_REQUEST, MAX_REPLY);
+         config.args.push(HELPER_ARG.into());
+@@ -147,6 +160,14 @@ impl Client {
+             let remaining = timeout.saturating_sub(started.elapsed());
+             limits.timeout = remaining - remaining / 10;
+         }
++        #[cfg(windows)]
++        if let Query::NamedButton {
++            timeout: budget, ..
++        } = &mut query
++        {
++            let remaining = timeout.saturating_sub(started.elapsed());
++            *budget = remaining - remaining / 10;
++        }
+         let request = serde_json::to_vec(&query).map_err(|_| transport_error(HelperError::Io))?;
+         // A conservative local sampling epoch just before handoff. The child
+         // measures only its own elapsed time. Never compare process Instants.
+@@ -161,6 +182,52 @@ impl Client {
+ 
+ #[cfg(windows)]
+ impl super::SemanticCoordinator {
++    /// Resolve one named button in the isolated helper. Only the selected
++    /// geometry and identity return, never the names of any other controls.
++    pub(crate) async fn named_button(
++        &self,
++        expected: &WindowIdentity,
++        label: &str,
++        excluded_apps: &[String],
++    ) -> Result<NamedButtonProof, DesktopError> {
++        let unavailable = || DesktopError::Unavailable("Exact native button unavailable".into());
++        if !super::valid_button_label(label)
++            || expected.process_id.is_none()
++            || expected.lifetime.is_none()
++            || super::app_excluded(excluded_apps, || expected.app.as_deref())
++        {
++            return Err(unavailable());
++        }
++        let client = Client {
++            executable: HELPER_EXE.get().ok_or_else(unavailable)?,
++            clock_origin: Instant::now(),
++        };
++        let timeout = Duration::from_millis(1500);
++        let (_, reply) = self
++            .traversal
++            .run(timeout, || {
++                Box::pin(client.query(Query::NamedButton {
++                    expected: expected.clone(),
++                    label: label.to_owned(),
++                    excluded_apps: excluded_apps.to_vec(),
++                    timeout,
++                }))
++            })
++            .await?;
++        match reply {
++            Reply::NamedButton(proof)
++                if &proof.window == expected
++                    && !proof.runtime_id.is_empty()
++                    && proof.runtime_id.len() <= 64
++                    && proof.bounds.width > 0
++                    && proof.bounds.height > 0 =>
++            {
++                Ok(proof)
++            }
++            _ => Err(unavailable()),
++        }
++    }
++
+     /// Reuse the supervised entry slot and timeout. The child never returns
+     /// Name, Value, TextPattern data or the raw ARIA property string.
+     pub(crate) async fn focused_editor(
+@@ -312,7 +379,7 @@ mod native {
+     use super::*;
+     use crate::desktop::win32;
+     use windows::Win32::{
+-        Foundation::{E_ACCESSDENIED, HWND},
++        Foundation::{E_ACCESSDENIED, HWND, POINT},
+         System::{
+             Com::{
+                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+@@ -322,8 +389,9 @@ mod native {
+         },
+         UI::Accessibility::{
+             CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+-            UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_E_NOTSUPPORTED,
+-            UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
++            UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
++            UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
++            UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+             UIA_PROPERTY_ID,
+         },
+     };
+@@ -359,6 +427,12 @@ mod native {
+         let reply = match request {
+             Query::FocusedEntry => focused_entry(&uia, None),
+             Query::Editor { classify } => focused_entry(&uia, Some(classify)),
++            Query::NamedButton {
++                expected,
++                label,
++                excluded_apps,
++                timeout,
++            } => named_button(&uia, started, &expected, &label, &excluded_apps, timeout),
+             Query::Snapshot {
+                 binding,
+                 topology_revision,
+@@ -376,6 +450,135 @@ mod native {
+         (sampled, reply.unwrap_or_else(Reply::Unavailable))
+     }
+ 
++    /// A bounded, parent-first raw traversal. Never query Name for a protected
++    /// or non-button control. No hidden/disabled/foreign-process button is
++    /// eligible. Any incomplete traversal refuses, rather than guessing.
++    fn named_button(
++        uia: &IUIAutomation,
++        started: Instant,
++        expected: &WindowIdentity,
++        label: &str,
++        excluded_apps: &[String],
++        timeout: Duration,
++    ) -> Result<Reply, EntryReason> {
++        let (hwnd, window) = win32::foreground_identity().ok_or(EntryReason::NoValue)?;
++        if &window != expected || window.process_id.is_none() || window.lifetime.is_none() {
++            return Err(EntryReason::FocusChanged);
++        }
++        if !super::super::valid_button_label(label)
++            || win32::excluded_class(hwnd, excluded_apps)
++            || super::super::app_excluded(excluded_apps, || window.app.as_deref())
++        {
++            return Err(EntryReason::Excluded);
++        }
++        let budget = || started.elapsed() < timeout;
++        let root = unsafe { uia.ElementFromHandle(HWND(hwnd)) }.map_err(reason)?;
++        let walker = unsafe { uia.RawViewWalker() }.map_err(reason)?;
++        let mut stack = vec![(root, 0usize)];
++        let mut count = 0usize;
++        let mut found: Option<(IUIAutomationElement, NamedButtonProof)> = None;
++        while let Some((element, depth)) = stack.pop() {
++            count += 1;
++            if !budget() || count > 256 || depth > 16 {
++                return Err(EntryReason::Timeout);
++            }
++            // Unknown protection fails the complete-match proof. A known
++            // protected element is an opaque leaf, as in the snapshot path.
++            let protected = boolean(uia, &element, UIA_IsPasswordPropertyId, budget)?;
++            if !protected {
++                if !budget() {
++                    return Err(EntryReason::Timeout);
++                }
++                let kind = unsafe { element.CurrentControlType() }.map_err(reason)?;
++                if kind == UIA_ButtonControlTypeId {
++                    let enabled = boolean(uia, &element, UIA_IsEnabledPropertyId, budget)?;
++                    let offscreen = boolean(uia, &element, UIA_IsOffscreenPropertyId, budget)?;
++                    if enabled
++                        && !offscreen
++                        && Some(unsafe { element.CurrentProcessId() }.map_err(reason)? as u32)
++                            == window.process_id
++                    {
++                        if !budget() {
++                            return Err(EntryReason::Timeout);
++                        }
++                        let name = unsafe { element.CurrentName() }.map_err(reason)?;
++                        if name.len() <= 256
++                            && super::super::exact_button_label(
++                                label,
++                                &String::from_utf16_lossy(&name),
++                            )
++                        {
++                            if found.is_some() {
++                                return Err(EntryReason::NoValue);
++                            }
++                            let r =
++                                unsafe { element.CurrentBoundingRectangle() }.map_err(reason)?;
++                            if r.left >= r.right || r.top >= r.bottom {
++                                return Err(EntryReason::NoValue);
++                            }
++                            let bounds = Rect {
++                                x: r.left,
++                                y: r.top,
++                                width: r.right.abs_diff(r.left),
++                                height: r.bottom.abs_diff(r.top),
++                            };
++                            let id = runtime_id(&element).ok_or(EntryReason::NoValue)?;
++                            if id.is_empty() {
++                                return Err(EntryReason::NoValue);
++                            }
++                            found = Some((
++                                element.clone(),
++                                NamedButtonProof {
++                                    window: window.clone(),
++                                    bounds,
++                                    runtime_id: id,
++                                },
++                            ));
++                        }
++                    }
++                }
++                if !budget() {
++                    return Err(EntryReason::Timeout);
++                }
++                match unsafe { walker.GetFirstChildElement(&element) } {
++                    Ok(child) => {
++                        // Siblings are queued together with the child level.
++                        let mut next = Some(child);
++                        while let Some(child) = next {
++                            if !budget() || count + stack.len() >= 256 {
++                                return Err(EntryReason::Timeout);
++                            }
++                            next = match unsafe { walker.GetNextSiblingElement(&child) } {
++                                Ok(sibling) => Some(sibling),
++                                Err(err) if !err.code().is_err() => None,
++                                Err(err) => return Err(reason(err)),
++                            };
++                            stack.push((child, depth + 1));
++                        }
++                    }
++                    Err(err) if !err.code().is_err() => {}
++                    Err(err) => return Err(reason(err)),
++                }
++            }
++        }
++        let (element, proof) = found.ok_or(EntryReason::NoValue)?;
++        if !budget() || !same_foreground(&window) {
++            return Err(EntryReason::FocusChanged);
++        }
++        let (x, y) = proof.point().ok_or(EntryReason::NoValue)?;
++        let p = POINT { x, y };
++        let hit = unsafe { uia.ElementFromPoint(p) }.map_err(reason)?;
++        if !unsafe { uia.CompareElements(&element, &hit) }
++            .map_err(reason)?
++            .as_bool()
++            || !same_foreground(&window)
++            || !budget()
++        {
++            return Err(EntryReason::FocusChanged);
++        }
++        Ok(Reply::NamedButton(proof))
++    }
++
+     fn snapshot(
+         uia: &IUIAutomation,
+         started: Instant,
 diff --git a/src/desktop/win32.rs b/src/desktop/win32.rs
-index 1d7247d..40372cc 100644
+index 1d7247d..753a56a 100644
 --- a/src/desktop/win32.rs
 +++ b/src/desktop/win32.rs
 @@ -349,6 +349,45 @@ fn focused_editable(hwnd: HWND, probe_scintilla: bool) -> Option<(Option<usize>,
@@ -973,6 +1579,26 @@ index 1d7247d..40372cc 100644
  pub(crate) fn enumerate_monitors() -> Result<Vec<MonitorInfo>, DesktopError> {
      enumerate_topology().map(|(monitors, _)| monitors)
  }
+@@ -626,6 +665,19 @@ impl Driver for Win32Desktop {
+         Box::pin(launcher::dispatch_url(url, cancel))
+     }
+ 
++    async fn named_button(
++        &self,
++        expected: &WindowIdentity,
++        label: &str,
++        excluded_apps: &[String],
++    ) -> Result<semantic::NamedButtonProof, DesktopError> {
++        let provider = self
++            .semantics
++            .as_ref()
++            .ok_or_else(|| DesktopError::Unavailable("Exact native button unavailable".into()))?;
++        provider.named_button(expected, label, excluded_apps).await
++    }
++
+     async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+         use semantic::SemanticProvider;
+         if let Ok((step, multiline)) =
 diff --git a/src/desktop/win32/launcher.rs b/src/desktop/win32/launcher.rs
 index 105e2ed..64dad6e 100644
 --- a/src/desktop/win32/launcher.rs
@@ -2436,7 +3062,7 @@ index 587581c..1de3b30 100644
      }
  
 diff --git a/src/models/brain/tools.rs b/src/models/brain/tools.rs
-index 8a93f5c..c90f6fc 100644
+index 8a93f5c..037ad83 100644
 --- a/src/models/brain/tools.rs
 +++ b/src/models/brain/tools.rs
 @@ -33,6 +33,8 @@ impl FinishOnSuccess {
@@ -2448,7 +3074,7 @@ index 8a93f5c..c90f6fc 100644
  pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
      let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
      let point = json!({
-@@ -102,14 +104,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -102,14 +104,20 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          ),
          function(
              "click",
@@ -2458,6 +3084,12 @@ index 8a93f5c..c90f6fc 100644
              "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
              &["target"],
          ),
++        function(
++            "click_named_button",
++            "On Windows, click one visible native button by its exact accessible label when known (e.g. Seven, OK, or a button's visible text). This is a local read-only UI Automation lookup followed by a normal reviewed pointer click; no coordinate guess or UIA invoke. Use ordinary click only for controls not represented by a named button. If the exact button is unavailable, hidden, ambiguous, or stale, inspect and report rather than blindly guessing.",
++            json!({"name":{"type":"string","description":"Exact visible/accessibility button label, not an instruction, up to 80 characters."}}),
++            &["name"],
++        ),
          function(
              "drag",
 -            "Drag from one target to another. After acting, inspect the updated screenshot before repeating.",
@@ -2465,7 +3097,7 @@ index 8a93f5c..c90f6fc 100644
              json!({"from":target,"to":target}),
              &["from", "to"],
          ),
-@@ -121,14 +123,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -121,14 +129,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          ),
          function(
              "key",
@@ -2482,7 +3114,7 @@ index 8a93f5c..c90f6fc 100644
              json!({"target":target}),
              &[],
          ),
-@@ -206,9 +208,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -206,9 +214,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          function("clear", &drawing("Clear the annotations."), json!({}), &[]),
          function(
              "semantic_action",
@@ -2494,9 +3126,21 @@ index 8a93f5c..c90f6fc 100644
                  "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
                  "expected_effect":{"type":"string","description":"Describe the expected change for verification."}
              }),
-@@ -759,8 +761,14 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+@@ -758,9 +766,26 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+                 changes,
              });
          }
++        "click_named_button" => {
++            let label = string("name")?;
++            if !crate::desktop::semantic::valid_button_label(&label) {
++                return Err(invalid("Expected one exact native button label"));
++            }
++            return Ok(Update::SemanticAction {
++                intent: "click_named_button".into(),
++                target: label,
++                expected_effect: "Click the exact named native button".into(),
++            });
++        }
          "semantic_action" => {
 +            let intent = string("intent")?.to_ascii_lowercase();
 +            if !NATIVE_INTENTS.contains(&intent.as_str()) {
@@ -2510,7 +3154,7 @@ index 8a93f5c..c90f6fc 100644
                  target: string("target")?,
                  expected_effect: string("expected_effect")?,
              });
-@@ -1076,3 +1084,26 @@ mod tests {
+@@ -1076,3 +1101,65 @@ mod tests {
          );
      }
  }
@@ -2536,6 +3180,45 @@ index 8a93f5c..c90f6fc 100644
 +    let (update, _) = checked(super::MotorMode::Direct, "semantic_action", args, false)
 +        .unwrap_or_else(|_| panic!("valid intent"));
 +    assert!(matches!(update,Update::SemanticAction{intent,..} if intent=="open_url"));
++}
++
++#[test]
++fn named_button_tool_maps_to_one_scoped_action() {
++    let (update, _) = checked(
++        super::MotorMode::Direct,
++        "click_named_button",
++        json!({"name":"Seven"}),
++        false,
++    )
++    .unwrap_or_else(|_| panic!("named button"));
++    assert!(
++        matches!(update, Update::SemanticAction{intent,target,..} if intent=="click_named_button" && target=="Seven")
++    );
++    for label in [
++        "",
++        " Seven",
++        "Seven
++Eight",
++    ] {
++        assert!(
++            checked(
++                super::MotorMode::Direct,
++                "click_named_button",
++                json!({"name":label}),
++                false
++            )
++            .is_err()
++        );
++    }
++    assert!(
++        checked(
++            super::MotorMode::Direct,
++            "click_named_button",
++            json!({"name":"Seven","point":{"x":0.1,"y":0.2}}),
++            false
++        )
++        .is_err()
++    );
 +}
 diff --git a/src/models/routing.rs b/src/models/routing.rs
 index ee4fad0..7649009 100644
