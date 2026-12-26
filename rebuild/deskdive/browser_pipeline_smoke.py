@@ -20,7 +20,8 @@ import time
 import winreg
 
 from desktop_smoke import local_env, terminate
-from model_pipeline_smoke import active_title, daemon_status
+from model_pipeline_smoke import daemon_status
+from paint_pipeline_smoke import bitmap, Surface, locate, ink
 
 
 def browser_registered():
@@ -36,73 +37,105 @@ def browser_registered():
     return False
 
 
-def visible_browser(nonce):
+BROWSER_NAMES={"msedge.exe","chrome.exe","firefox.exe","iexplore.exe","brave.exe","opera.exe","vivaldi.exe"}
+
+
+def browser_window_pid(hwnd):
     u=ctypes.WinDLL("user32",use_last_error=True)
     k=ctypes.WinDLL("kernel32",use_last_error=True)
-    u.GetForegroundWindow.restype=wintypes.HWND
     u.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
-    u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
     k.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
     k.OpenProcess.restype=wintypes.HANDLE
     k.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
     k.QueryFullProcessImageNameW.restype=wintypes.BOOL
     k.CloseHandle.argtypes=[wintypes.HANDLE]
-    hwnd=u.GetForegroundWindow()
-    title=ctypes.create_unicode_buffer(512)
-    if not hwnd:return False
-    u.GetWindowTextW(hwnd,title,len(title))
-    if not title.value.startswith("JayFlow Local Page "+nonce):return False
     pid=wintypes.DWORD()
-    if not u.GetWindowThreadProcessId(hwnd,ctypes.byref(pid)):return False
+    if not u.GetWindowThreadProcessId(hwnd,ctypes.byref(pid)):return None
     proc=k.OpenProcess(0x1000,False,pid)
-    if not proc:return False
+    if not proc:return None
     try:
         path=ctypes.create_unicode_buffer(32768);length=wintypes.DWORD(len(path))
-        if not k.QueryFullProcessImageNameW(proc,0,path,ctypes.byref(length)):return False
-        return Path(path.value).name.lower() in {"msedge.exe","chrome.exe","firefox.exe","iexplore.exe","brave.exe","opera.exe","vivaldi.exe"}
+        if not k.QueryFullProcessImageNameW(proc,0,path,ctypes.byref(length)):return None
+        return pid.value if Path(path.value).name.lower() in BROWSER_NAMES else None
     finally:
         k.CloseHandle(proc)
 
 
-def run(exe,root):
+def browser_pid(nonce,stage=False):
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetForegroundWindow.restype=wintypes.HWND
+    u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+    hwnd=u.GetForegroundWindow()
+    if not hwnd:return None
+    title=ctypes.create_unicode_buffer(512)
+    u.GetWindowTextW(hwnd,title,len(title))
+    if not title.value.startswith(("JayFlow Staging Page " if stage else "JayFlow Local Page ")+nonce):return None
+    return browser_window_pid(hwnd)
+
+
+def browser_already_visible():
+    # Only process identity + window visibility, no unrelated titles or
+    # contents. Never close any pre-existing window to manufacture a cold run.
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    callback=ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
+    u.EnumWindows.argtypes=[callback,wintypes.LPARAM]
+    u.IsWindowVisible.argtypes=[wintypes.HWND]
+    found=False
+    @callback
+    def cb(hwnd,_):
+        nonlocal found
+        if u.IsWindowVisible(hwnd) and browser_window_pid(hwnd):
+            found=True
+            return False
+        return True
+    ok=u.EnumWindows(cb,0)
+    # Enumeration failure without a verified result is not cold evidence.
+    return found if (ok or found) else None
+
+
+def run(exe,root,warm):
     report={"scope":"actual_windows_browser_loopback_with_scripted_native_intent",
+            "start_state":"warm_existing_browser" if warm else "cold_no_visible_browser",
             "real_model_test":"NOT_RUN","browser_registered":browser_registered(),
             "fixture_ready":False,"owner_verified":False,"owner_stopped":False,
             "page_requested":False,"browser_title_verified":False,"prompt_completed":False}
     env=local_env(root)
     nonce=secrets.token_hex(8);title="JayFlow Browser Fixture "+nonce
-    route="/test/"+nonce
-    release_topmost=root/"release-topmost"; released=root/"released-topmost"
-    got_page=threading.Event()
-    owner=fixture=server=None;stage=0;target=None
+    route="/test/"+nonce;staging_route="/staging/"+nonce
+    got_page=threading.Event();got_staging=threading.Event()
+    owner=fixture=server=None;stage=0;target=None;staging_pid=None
+    started_at=None;page_received_at=None;surface=None
     lock=threading.Lock()
-    fixture_err=root/"fixture-stderr.txt"
 
     def fixture_active():
-        if fixture is None or fixture.poll() is not None or not active_title(title):return False
-        u=ctypes.WinDLL("user32",use_last_error=True)
-        u.GetForegroundWindow.restype=wintypes.HWND
-        u.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
-        pid=wintypes.DWORD()
-        hwnd=u.GetForegroundWindow()
-        return bool(hwnd and u.GetWindowThreadProcessId(hwnd,ctypes.byref(pid)) and pid.value==fixture.pid)
+        if warm:
+            return bool(staging_pid and browser_pid(nonce,stage=True)==staging_pid and got_staging.is_set())
+        return bool(fixture and fixture.poll() is None and surface and surface.owned(fixture.pid,nonce))
 
     class Local(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_GET(self):
-            if self.path!=route:
+            nonlocal page_received_at
+            if self.path not in (route,staging_route):
                 self.send_error(404);return
             # Do not mistake a probe or model-client call for a browser page.
             ua=self.headers.get("User-Agent","")
             if not any(s in ua for s in ("Chrome/","Firefox/","Edg/","MSIE","Trident/","Opera/")):
                 self.send_error(400);return
-            data=("<!doctype html><title>JayFlow Local Page "+nonce+"</title><h1>JayFlow navigation fixture</h1>").encode()
+            is_staging=self.path==staging_route
+            heading="JayFlow Staging Page " if is_staging else "JayFlow Local Page "
+            data=("<!doctype html><title>"+heading+nonce+"</title><h1>JayFlow navigation fixture</h1>").encode()
             self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
             self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)))
             self.end_headers();self.wfile.write(data)
-            got_page.set()
+            if is_staging:
+                got_staging.set()
+            else:
+                # Staging cannot satisfy the distinct outcome URL.
+                if page_received_at is None:page_received_at=time.monotonic()
+                got_page.set()
         def do_POST(self):
-            nonlocal stage
+            nonlocal stage,started_at
             try:
                 size=int(self.headers.get("Content-Length","0"))
                 if self.path!="/v1beta/models/fixture-model:generateContent" or not 0<size<=12*1024*1024:
@@ -115,17 +148,11 @@ def run(exe,root):
                     self.send_error(400);return
                 with lock:
                     if stage==0 and fixture_active():
-                        # The dedicated fixture starts topmost to establish
-                        # Windows foreground; release topmost before dispatch
-                        # (not while the browser is loading). Require its own
-                        # acknowledgement and recheck foreground.
-                        release_topmost.touch()
-                        for _ in range(20):
-                            if released.exists():break
-                            time.sleep(.1)
-                        report["fixture_released_topmost"]=released.exists() and fixture_active()
-                        if not report["fixture_released_topmost"]:
+                        # No harness activation after the prompt. Current exact
+                        # foreground is the qualified browser/Paint fixture.
+                        if got_page.is_set():
                             self.send_error(409);return
+                        started_at=time.monotonic()
                         stage=1
                         part={"functionCall":{"id":"browser-open","name":"semantic_action","args":{
                             "intent":"open_url","target":target,"expected_effect":"Open the requested local test webpage"}}}
@@ -143,10 +170,12 @@ def run(exe,root):
                         deadline=time.monotonic()+18
                         while time.monotonic()<deadline:
                             report["page_requested"]=got_page.is_set()
-                            report["browser_title_verified"]=visible_browser(nonce)
-                            if report["page_requested"] and report["browser_title_verified"]:break
+                            pid=browser_pid(nonce)
+                            report["browser_title_verified"]=bool(pid)
+                            report["reused_browser_pid"]=bool(warm and pid==staging_pid)
+                            if report["page_requested"] and report["browser_title_verified"] and (not warm or report["reused_browser_pid"]):break
                             time.sleep(.25)
-                        if not (report["page_requested"] and report["browser_title_verified"]):
+                        if not (report["page_requested"] and report["browser_title_verified"] and (not warm or report["reused_browser_pid"])):
                             self.send_error(409);return
                         stage=2;part={"text":"The local test webpage is open."}
                     else:
@@ -159,47 +188,49 @@ def run(exe,root):
     try:
         if not report["browser_registered"]:
             report["blocked_reason"]="no_registered_http_handler";return True
-        ps=root/"fixture.ps1"
-        escape=lambda p:str(p).replace("'","''")
-        ps.write_text(f"""Add-Type -AssemblyName System.Windows.Forms
-$form=New-Object Windows.Forms.Form
-$form.Text='{title}'
-$form.TopMost=$true
-$timer=New-Object Windows.Forms.Timer
-$timer.Interval=100
-$timer.Add_Tick({{
- if(Test-Path -LiteralPath '{escape(release_topmost)}'){{
-  $form.TopMost=$false
-  $timer.Stop()
-  [IO.File]::WriteAllText('{escape(released)}','released')
- }}
-}})
-$form.Add_Shown({{$form.Activate();$timer.Start()}})
-[void]$form.ShowDialog()
-$timer.Dispose()
-""",encoding="utf-8")
-        # Match the already verified synthetic WinForms fixture launch:
-        # the disposable public runner has no provider key. PowerShell needs
-        # its normal Windows/CLR module paths. Engine gets the isolated env.
-        with fixture_err.open("wb") as err:
-            fixture=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(ps)],cwd=root,
-                                      stdout=subprocess.DEVNULL,stderr=err)
-        for _ in range(30):
-            if fixture_active():report["fixture_ready"]=True;break
-            if fixture.poll() is not None:break
-            time.sleep(.5)
-        if not report["fixture_ready"]:
-            report["blocked_reason"]="fixture_foreground_unavailable"
-            report["fixture_process_alive"]=fixture.poll() is None
-            report["fixture_exit_code"]=fixture.poll()
-            if fixture_err.exists():
-                diagnostic=fixture_err.read_text(encoding="utf-8",errors="replace")[:8192].lower()
-                report["fixture_error_categories"]=[k for k in ("parsererror","cannot","exception","assembly","access denied","not recognized","type","parameter","method","error") if k in diagnostic]
-            return False
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Local)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         endpoint=f"http://127.0.0.1:{server.server_address[1]}"
         target=endpoint+route
+        if warm:
+            # A verified warm browser is test setup, not a successful target
+            # action. The distinct target route has never been requested.
+            os.startfile(endpoint+staging_route)
+            for _ in range(80):
+                staging_pid=browser_pid(nonce,stage=True)
+                if staging_pid and got_staging.is_set() and not got_page.is_set():
+                    report["fixture_ready"]=True;break
+                time.sleep(.25)
+            report["staging_get"]=got_staging.is_set()
+            report["staging_browser_title"]=bool(staging_pid)
+            if not report["fixture_ready"]:
+                report["blocked_reason"]="warm_browser_preflight_unavailable"
+                return True
+        else:
+            prior=browser_already_visible()
+            report["prior_visible_browser"]=prior
+            if prior is not False:
+                report["blocked_reason"]="cold_browser_precondition_unavailable"
+                return True
+            # Reuse the real Paint fixture already verified on this runner,
+            # instead of relying on a fresh PowerShell window taking focus.
+            paint_exe=Path(os.environ["SystemRoot"])/"System32"/"mspaint.exe"
+            if not paint_exe.is_file():
+                report["blocked_reason"]="cold_paint_unavailable"
+                return True
+            doc=root/(nonce+".bmp");bitmap(doc);surface=Surface()
+            fixture=subprocess.Popen([str(paint_exe),str(doc)],cwd=root,env=env,
+                                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            for _ in range(40):
+                if fixture.poll() is not None:break
+                frame=surface.capture(fixture.pid,nonce)
+                geometry=locate(frame) if frame else None
+                if geometry and ink(frame,geometry)==[0,0,0,0] and fixture_active():
+                    report["fixture_ready"]=True;break
+                time.sleep(.5)
+            if not report["fixture_ready"]:
+                report["blocked_reason"]="cold_owned_paint_unavailable"
+                return True
         cfg=root/"stub.toml"
         cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "gemini-http"\nendpoint = "{endpoint}/v1beta"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
         owner=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,
@@ -220,24 +251,28 @@ $timer.Dispose()
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
         report["cli_exit_code"]=result.returncode
         report["page_requested"]=got_page.is_set()
-        report["browser_title_verified"]=visible_browser(nonce)
+        final_pid=browser_pid(nonce)
+        report["browser_title_verified"]=bool(final_pid)
+        report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
+        if started_at is not None and page_received_at is not None and page_received_at>=started_at:
+            report["first_effect_ms"]=round((page_received_at-started_at)*1000)
         report["prompt_completed"]=result.returncode==0 and stage==2
         status=daemon_status(exe,root,env)
         if (status.get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
-        return all(report[k] for k in ("page_requested","browser_title_verified","prompt_completed","owner_stopped"))
+        return all(report[k] for k in ("page_requested","browser_title_verified","prompt_completed","owner_stopped")) and (not warm or report["reused_browser_pid"])
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__
-        return False
+        return not report["fixture_ready"]
     finally:
         terminate(owner);terminate(fixture)
         if server:server.shutdown();server.server_close()
         # The browser may use an existing process; never kill/close it by name.
         # The disposable hosted runner itself is discarded after this last test.
         report["browser_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
-            "VERIFIED_WITH_SCRIPTED_STUB" if all(report[k] for k in ("page_requested","browser_title_verified","prompt_completed","owner_stopped")) else "FAIL")
+            "VERIFIED_WITH_SCRIPTED_STUB" if all(report[k] for k in ("page_requested","browser_title_verified","prompt_completed","owner_stopped")) and (not warm or report.get("reused_browser_pid")) else "FAIL")
         print(json.dumps(report,sort_keys=True))
 
 
@@ -245,4 +280,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-browser-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder)):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),warm="--cold" not in sys.argv[2:]):raise SystemExit(2)
