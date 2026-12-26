@@ -29,6 +29,23 @@ desktop-control engine. No new JayFlow license is assigned here.
   raw API keys in config, argv, environment or source. The chosen provider
   receives the desktop-related data only after explicit local consent.
 
+## Experimental opt-in drawing blocks
+
+The native direct-coordinate planner can propose one to three homogeneous
+released drag strokes per action block, only with the existing explicit
+`[control] action_block_enabled = true` setting. Default remains false.
+Each stroke uses the ordinary admission, review and verification path;
+a review, paused state, unconfirmed receipt or Stop cancels the tail.
+No external/legacy workflow drag blocks, mixed key or click blocks,
+grounded drag blocks, or silent change to review settings.
+
+The isolated native technical probe verified five actual synthetic-canvas
+strokes in two completed blocks and three scripted Gemini wire requests, with
+no extra dispatched stroke after an unconfirmed first stroke and an exact
+StepConfirm review cancelled with resident Stop. The provider was scripted:
+this is not evidence that Gemini understands a drawing goal or is faster
+over the live service.
+
 ## Evidence and limits
 
 Current base evidence is in [PR #33](https://github.com/0x23null/JayFlow/pull/33);

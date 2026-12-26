@@ -412,6 +412,175 @@ index f60a808..e4b8112 100644
          assert_eq!(task.dispatch, Some(DispatchDisposition::Partial));
          assert_eq!(
              task.verification,
+diff --git a/src/control/block.rs b/src/control/block.rs
+index 016f085..75a3138 100644
+--- a/src/control/block.rs
++++ b/src/control/block.rs
+@@ -82,6 +82,12 @@ pub enum ActionBlockStep {
+         #[serde(default = "default_click_count")]
+         count: u8,
+     },
++    // Internal, opt-in only: a complete released stroke passes the existing
++    // elementary drag admission/verification path. Never an external workflow.
++    Drag {
++        from: Target,
++        to: Target,
++    },
+     TypeText {
+         text: String,
+     },
+@@ -110,6 +116,7 @@ impl From<ActionBlockStep> for Action {
+                 button,
+                 count,
+             },
++            ActionBlockStep::Drag { from, to } => Self::Drag { from, to },
+             ActionBlockStep::TypeText { text } => Self::Text(text),
+             ActionBlockStep::PressKey { chord } => Self::Key { chord },
+             ActionBlockStep::Scroll { target, delta } => Self::Scroll { target, delta },
+@@ -173,6 +180,7 @@ pub(super) struct BlockRun {
+     pub proposal_id: u64,
+     pub workflow: Option<Arc<WorkflowScope>>,
+     dry_run: bool,
++    strict_strokes: bool,
+     checkpoints: Vec<u8>,
+     ordinal: u8,
+     remaining: std::vec::IntoIter<ActionBlockStep>,
+@@ -213,6 +221,9 @@ impl BlockRun {
+         proposal_id: u64,
+         dry_run: bool,
+     ) -> (Self, super::Update) {
++        let strict_strokes = steps
++            .iter()
++            .any(|step| matches!(step, ActionBlockStep::Drag { .. }));
+         let mut remaining = steps.into_iter();
+         let total = remaining.len();
+         let first = remaining.next().expect("validated nonempty block");
+@@ -221,6 +232,7 @@ impl BlockRun {
+                 proposal_id,
+                 workflow: None,
+                 dry_run,
++                strict_strokes,
+                 checkpoints: Vec::new(),
+                 ordinal: 0,
+                 remaining,
+@@ -326,7 +338,15 @@ impl BlockRun {
+                     planned_steps: self.total,
+                 }));
+             }
+-            Ok(ResultMsg::Executed { .. }) => self.completed += 1,
++            Ok(ResultMsg::Executed { .. }) => {
++                self.completed += 1;
++                if self.strict_strokes {
++                    return ControlFlow::Break(self.abort(
++                        state,
++                        "Stroke dispatched but not confirmed; remaining strokes stopped".into(),
++                    ));
++                }
++            }
+             Ok(ResultMsg::Verified(evidence)) => {
+                 self.completed += 1;
+                 match evidence.verdict {
+@@ -365,3 +385,100 @@ impl BlockRun {
+         }
+     }
+ }
++
++#[cfg(all(test, feature = "jayflow-desktop"))]
++mod jayflow_stroke_block_tests {
++    use super::*;
++    use crate::control::{Evidence, Timings};
++    use crate::desktop::{NormPoint, Receipt};
++    use crate::models::Verdict;
++
++    fn stroke() -> ActionBlockStep {
++        ActionBlockStep::Drag {
++            from: Target::Point(NormPoint { x: 0.2, y: 0.3 }),
++            to: Target::Point(NormPoint { x: 0.4, y: 0.5 }),
++        }
++    }
++
++    #[test]
++    fn jayflow_stroke_block_is_bounded_and_not_an_external_workflow() {
++        let block = ActionBlock::new(vec![stroke(), stroke(), stroke()]).unwrap();
++        assert!(ActionBlock::new(vec![stroke(); 4]).is_err());
++        assert!(ActionBlock::new(vec![stroke(), ActionBlockStep::Wait { ms: 0 }]).is_err());
++        assert!(
++            ControlValidation::workflow(&Workflow {
++                steps: block.steps().to_vec(),
++                checkpoints: Vec::new(),
++            })
++            .is_err()
++        );
++    }
++
++    #[test]
++    fn jayflow_stroke_block_does_not_dispatch_tail_after_unconfirmed_receipt() {
++        let (mut run, first) = BlockRun::start(
++            ActionBlock::new(vec![stroke(), stroke()]).unwrap(),
++            Some(1),
++            1,
++            false,
++        );
++        assert!(matches!(
++            first,
++            super::super::Update::Ready(Action::Drag { .. })
++        ));
++        let now = Instant::now();
++        let result = run.advance(
++            Ok(ResultMsg::Executed {
++                receipt: Receipt {
++                    observation_id: 1,
++                    started_at: now,
++                    completed_at: now,
++                },
++                timings: Timings {
++                    queued: Duration::ZERO,
++                    grounding: None,
++                    execution: Duration::ZERO,
++                },
++            }),
++            SessionState::Running,
++        );
++        assert!(matches!(
++            result,
++            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Aborted {
++                completed_steps: 1,
++                planned_steps: 1,
++                ..
++            }))
++        ));
++    }
++
++    #[test]
++    fn jayflow_stroke_block_progress_requires_confirmation_and_running_state() {
++        let (mut run, _) = BlockRun::start(
++            ActionBlock::new(vec![stroke(), stroke(), stroke()]).unwrap(),
++            Some(1),
++            1,
++            false,
++        );
++        let verified = || {
++            ResultMsg::Verified(Evidence {
++                observation_id: 1,
++                verdict: Verdict::Confirmed {
++                    reason: "Ink changed".into(),
++                },
++                elapsed: Duration::ZERO,
++            })
++        };
++        assert!(matches!(
++            run.advance(Ok(verified()), SessionState::Running),
++            ControlFlow::Continue(super::super::Update::Ready(Action::Drag { .. }))
++        ));
++        assert!(matches!(
++            run.advance(Ok(verified()), SessionState::Paused),
++            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Aborted {
++                completed_steps: 2,
++                ..
++            }))
++        ));
++    }
++}
 diff --git a/src/control/execution.rs b/src/control/execution.rs
 index 321c7f8..5cb134e 100644
 --- a/src/control/execution.rs
@@ -722,7 +891,7 @@ index 3c2a7bd..73536ed 100644
 +    }
 +}
 diff --git a/src/control/owner.rs b/src/control/owner.rs
-index 98a82e6..96966ee 100644
+index 98a82e6..129333f 100644
 --- a/src/control/owner.rs
 +++ b/src/control/owner.rs
 @@ -407,6 +407,8 @@ pub(super) struct Owner {
@@ -811,7 +980,27 @@ index 98a82e6..96966ee 100644
              desktop: self.desktop.clone(),
              overlay: self.overlay.clone(),
              capture_request: self.capture_request.clone(),
-@@ -2622,7 +2649,8 @@ impl Owner {
+@@ -2106,6 +2133,19 @@ impl Owner {
+             self.respond(reply, result);
+             return;
+         }
++        // Experimental stroke blocks are model-origin, native-surface only.
++        // External/local submissions cannot opt in through raw protocol fields.
++        if matches!(&update, Update::Block(block) if block.steps().iter().any(|step| matches!(step, ActionBlockStep::Drag { .. })))
++            && (!from_brain || reply.tool.is_none() || self.binding.kind != SurfaceKind::Native)
++        {
++            self.respond(
++                reply,
++                Ok(ResultMsg::Failed(
++                    "Drag blocks require an active native model tool call".into(),
++                )),
++            );
++            return;
++        }
+         if matches!(update, Update::Block(_))
+             && (!self.config.action_block_enabled
+                 || self.config.execution_mode == ExecutionMode::Guide)
+@@ -2622,7 +2662,8 @@ impl Owner {
                              reply.post_frame = Some(Box::new(after.clone()));
                          }
                          if progress.is_none() {
@@ -1347,7 +1536,7 @@ index de124dc..7b03dbc 100644
          capture_request: Default::default(),
          client_frame: false,
 diff --git a/src/control/validation.rs b/src/control/validation.rs
-index 297ea72..55e33a4 100644
+index 297ea72..45d2c7a 100644
 --- a/src/control/validation.rs
 +++ b/src/control/validation.rs
 @@ -74,6 +74,12 @@ impl ControlValidation {
@@ -1363,6 +1552,44 @@ index 297ea72..55e33a4 100644
                  require(
                      !expected_effect.trim().is_empty(),
                      "expected_effect must describe the expected change",
+@@ -166,6 +172,11 @@ impl ControlValidation {
+         let mut actuating = false;
+         for step in &workflow.steps {
+             match step {
++                WorkflowStep::Drag { .. } => {
++                    return Err(ControlError::InvalidRequest(
++                        "External workflow drag blocks are not supported".into(),
++                    ));
++                }
+                 WorkflowStep::Wait { ms } => {
+                     require(*ms <= MAX_WORKFLOW_WAIT_MS, "Workflow wait exceeds 1000 ms")?;
+                     wait += ms;
+@@ -203,6 +214,25 @@ impl ControlValidation {
+             (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),
+             "Expected 1 to 3 steps",
+         )?;
++        if block
++            .steps()
++            .iter()
++            .any(|step| matches!(step, super::ActionBlockStep::Drag { .. }))
++        {
++            require(
++                cfg!(feature = "jayflow-desktop")
++                    && block.steps().iter().all(|step| {
++                        matches!(
++                            step,
++                            super::ActionBlockStep::Drag {
++                                from: Target::Point(_),
++                                to: Target::Point(_)
++                            }
++                        )
++                    }),
++                "Experimental drag blocks require one to three direct-coordinate drags only",
++            )?;
++        }
+         block
+             .steps()
+             .iter()
 diff --git a/src/control/work.rs b/src/control/work.rs
 index 34e1a81..be32947 100644
 --- a/src/control/work.rs
@@ -2772,6 +2999,49 @@ index d81c933..4bab939 100644
      #[test]
      fn identical_frames_are_unchanged() {
          let before = observation(1, &[]);
+diff --git a/src/host/external/canonical.rs b/src/host/external/canonical.rs
+index 44a1536..8e791cf 100644
+--- a/src/host/external/canonical.rs
++++ b/src/host/external/canonical.rs
+@@ -92,6 +92,11 @@ fn normalize_steps(steps: &mut [ActionBlockStep]) -> Result<(), HostError> {
+             ActionBlockStep::Move { target: t }
+             | ActionBlockStep::Click { target: t, .. }
+             | ActionBlockStep::Scroll { target: t, .. } => target(t)?,
++            ActionBlockStep::Drag { .. } => {
++                return Err(HostError::Invalid(
++                    "External drag blocks are not supported".into(),
++                ));
++            }
+             ActionBlockStep::PressKey { chord } => keys(chord),
+             ActionBlockStep::TypeText { text } if text == "\x08" => {
+                 *step = ActionBlockStep::PressKey {
+@@ -168,6 +173,12 @@ impl CanonicalMutation {
+                 ) {
+                     return Err(HostError::Invalid("unsupported legacy submission".into()));
+                 }
++                if matches!(value, Update::Block(block) if block.steps().iter().any(|step| matches!(step, ActionBlockStep::Drag { .. })))
++                {
++                    return Err(HostError::Invalid(
++                        "External drag blocks are not supported".into(),
++                    ));
++                }
+                 // Legacy ordinals cannot be replayed. Validate the caller's
+                 // original envelope without rewriting its key spelling.
+                 options.validate(Some(crate::control::GrantOwner::Mcp), value)?;
+@@ -178,3 +189,13 @@ impl CanonicalMutation {
+         Ok(self)
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn jayflow_external_drawing_block_steps_stay_rejected() {
++    let mut strokes = vec![ActionBlockStep::Drag {
++        from: Target::Point(NormPoint { x: 0.2, y: 0.3 }),
++        to: Target::Point(NormPoint { x: 0.4, y: 0.5 }),
++    }];
++    assert!(normalize_steps(&mut strokes).is_err());
++}
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
 index 0000000..fcc0068
@@ -4126,7 +4396,7 @@ index ea81598..f32ab06 100644
 +    }
 +}
 diff --git a/src/models/brain/gemini_http.rs b/src/models/brain/gemini_http.rs
-index 3d4eb2c..c70f3ea 100644
+index 3d4eb2c..2566f99 100644
 --- a/src/models/brain/gemini_http.rs
 +++ b/src/models/brain/gemini_http.rs
 @@ -17,7 +17,54 @@ pub(crate) const OPERATIONAL: bool = true;
@@ -4185,7 +4455,7 @@ index 3d4eb2c..c70f3ea 100644
  
  pub(in crate::models) fn endpoint(base: &str, model: &str) -> String {
      let base = base.trim_end_matches('/');
-@@ -40,20 +87,112 @@ impl GeminiHttp {
+@@ -40,20 +87,119 @@ impl GeminiHttp {
          motor: MotorMode,
          vision: Vision,
      ) -> Result<Self, ModelError> {
@@ -4256,6 +4526,13 @@ index 3d4eb2c..c70f3ea 100644
 +                grid_target_schema(target);
 +            }
 +        }
++        if let Some(drag) = actions.get_mut("drag") {
++            for field in ["from", "to"] {
++                if let Some(target) = drag["properties"].get_mut(field) {
++                    grid_target_schema(target);
++                }
++            }
++        }
 +    }
 +}
 +
@@ -4291,7 +4568,7 @@ index 3d4eb2c..c70f3ea 100644
 +            if let Some(actions) = step.as_object_mut() {
 +                for (action, args) in actions {
 +                    // The block schema never declares nested action_block.
-+                    if matches!(action.as_str(), "move" | "click" | "scroll") {
++                    if matches!(action.as_str(), "move" | "click" | "scroll" | "drag") {
 +                        decode_grid_args(action, args);
 +                    }
 +                }
@@ -4300,7 +4577,7 @@ index 3d4eb2c..c70f3ea 100644
      }
  }
  
-@@ -65,6 +204,10 @@ pub(in crate::models) struct Reply {
+@@ -65,6 +211,10 @@ pub(in crate::models) struct Reply {
  }
  
  impl Codec for Gemini {
@@ -4311,7 +4588,7 @@ index 3d4eb2c..c70f3ea 100644
      type Reply = Reply;
  
      fn user(&self, text: &str) -> Value {
-@@ -98,12 +241,24 @@ impl Codec for Gemini {
+@@ -98,12 +248,24 @@ impl Codec for Gemini {
          messages: Vec<Value>,
      ) -> Result<reqwest::RequestBuilder, ModelError> {
          for tool in &mut tools {
@@ -4337,7 +4614,7 @@ index 3d4eb2c..c70f3ea 100644
          }
          Ok(cfg.transport.post("").json(&body))
      }
-@@ -123,17 +278,17 @@ impl Codec for Gemini {
+@@ -123,17 +285,17 @@ impl Codec for Gemini {
          for part in parts.drain(..) {
              if let Some(function) = part.get("functionCall") {
                  let id = function.get("id").and_then(Value::as_str);
@@ -4362,7 +4639,7 @@ index 3d4eb2c..c70f3ea 100644
                      extra_content: id.map(|s| json!(s)),
                  });
              } else if part["thought"] != true
-@@ -174,3 +329,135 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
+@@ -174,3 +336,156 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
      assert_eq!(contents[1]["parts"], parts);
      assert!(contents[2]["parts"][1]["inlineData"]["data"].is_string());
  }
@@ -4498,6 +4775,27 @@ index 3d4eb2c..c70f3ea 100644
 +    );
 +    assert!(explicit_thinking_level(&profile, "gemini-3.8-flash").is_err());
 +}
++
++#[cfg(all(test, feature = "jayflow-desktop"))]
++#[test]
++fn jayflow_gemini_drag_block_grid_endpoints_are_validated() {
++    use super::tools::{checked, declarations};
++    let mut tools = declarations(MotorMode::Direct);
++    for tool in &mut tools {
++        grid_tool_schema(tool);
++    }
++    let block = tools.iter().find(|t| t["name"] == "action_block").unwrap();
++    let drag = &block["parameters"]["properties"]["steps"]["items"]["properties"]["drag"];
++    for field in ["from", "to"] {
++        assert_eq!(drag["properties"][field]["required"], json!(["point_1000"]));
++    }
++    let mut valid = json!({"steps":[{"drag":{"from":{"point_1000":{"x":200,"y":300}},"to":{"point_1000":{"x":400,"y":500}}}}]});
++    decode_grid_args("action_block", &mut valid);
++    assert!(checked(MotorMode::Direct, "action_block", valid, false).is_ok());
++    let mut invalid = json!({"steps":[{"drag":{"from":{"point_1000":{"x":200,"y":300}},"to":{"point_1000":{"x":1001,"y":500}}}}]});
++    decode_grid_args("action_block", &mut invalid);
++    assert!(checked(MotorMode::Direct, "action_block", invalid, false).is_err());
++}
 diff --git a/src/models/brain/history.rs b/src/models/brain/history.rs
 index 4bc2302..76eab54 100644
 --- a/src/models/brain/history.rs
@@ -4552,7 +4850,7 @@ index 587581c..9c9c9f6 100644
      }
  
 diff --git a/src/models/brain/tools.rs b/src/models/brain/tools.rs
-index 8a93f5c..14e7733 100644
+index 8a93f5c..8da834e 100644
 --- a/src/models/brain/tools.rs
 +++ b/src/models/brain/tools.rs
 @@ -33,6 +33,8 @@ impl FinishOnSuccess {
@@ -4564,7 +4862,7 @@ index 8a93f5c..14e7733 100644
  pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
      let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
      let point = json!({
-@@ -88,7 +90,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -88,10 +90,10 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
      };
      let drawing = |description: &str| {
          format!(
@@ -4572,7 +4870,11 @@ index 8a93f5c..14e7733 100644
 +            "Temporary overlay only. This never edits the app or its document. {description} Use at most one annotation call per turn. Use annotate for up to 16 shapes."
          )
      };
-     vec![
+-    vec![
++    let mut declarations = vec![
+         json!({"name":"save_screenshot","description":"Save one local screenshot on the operator's request.",
+             "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
+         function(
 @@ -102,14 +104,20 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          ),
          function(
@@ -4622,7 +4924,7 @@ index 8a93f5c..14e7733 100644
              json!({"shapes":{
                  "type":"array",
                  "description":"1 to 16 overlay shapes; each item supplies one of circle, box, arrow, or label.",
-@@ -206,9 +214,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -206,15 +214,27 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          function("clear", &drawing("Clear the annotations."), json!({}), &[]),
          function(
              "semantic_action",
@@ -4634,7 +4936,52 @@ index 8a93f5c..14e7733 100644
                  "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
                  "expected_effect":{"type":"string","description":"Describe the expected change for verification."}
              }),
-@@ -758,9 +766,26 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+             &["intent", "target", "expected_effect"],
+         ),
+-    ]
++    ];
++    if cfg!(feature = "jayflow-desktop") && motor == super::MotorMode::Direct {
++        if let Some(block) = declarations
++            .iter_mut()
++            .find(|tool| tool["name"] == "action_block")
++        {
++            block["description"] = json!(
++                "When blocks are enabled, propose 1 to 3 sequential steps. For several known strokes on the same visible canvas with the drawing tool already selected, a block may contain only one to three separate direct-coordinate drags; do not mix other actions. Each stroke releases the mouse. Review, uncertainty, changed target or Stop aborts the remaining sequence; inspect the result before proposing more."
++            );
++            block["parameters"]["properties"]["steps"]["items"]["properties"]["drag"] = json!({"type":"object","properties":{"from":target,"to":target},"required":["from","to"]});
++        }
++    }
++    declarations
+ }
+ 
+ pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
+@@ -353,7 +373,15 @@ fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolEr
+         return Ok(());
+     };
+     for step in steps {
+-        for name in ["move", "click", "scroll"] {
++        if step.get("drag").is_some()
++            && (!cfg!(feature = "jayflow-desktop") || motor != super::MotorMode::Direct)
++        {
++            return Err(ToolError {
++                error: invalid("Experimental drag blocks require direct motor mode"),
++                code: TARGET_MODE_MISMATCH,
++            });
++        }
++        for name in ["move", "click", "scroll", "drag"] {
+             if let Some(args) = step.get(name) {
+                 check_mode(motor, name, args)?;
+             }
+@@ -712,7 +740,7 @@ fn normalize_block_targets(steps: &mut Value, allow_strings: bool) -> Result<(),
+         return Ok(());
+     };
+     for step in steps {
+-        for name in ["move", "click", "scroll"] {
++        for name in ["move", "click", "scroll", "drag"] {
+             if let Some(args) = step.get_mut(name) {
+                 normalize_action_targets(name, args, allow_strings)?;
+             }
+@@ -758,9 +786,26 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                  changes,
              });
          }
@@ -4662,7 +5009,57 @@ index 8a93f5c..14e7733 100644
                  target: string("target")?,
                  expected_effect: string("expected_effect")?,
              });
-@@ -1076,3 +1101,65 @@ mod tests {
+@@ -930,6 +975,49 @@ mod tests {
+         );
+     }
+ 
++    #[cfg(feature = "jayflow-desktop")]
++    #[test]
++    fn jayflow_drag_blocks_require_direct_homogeneous_strokes() {
++        use super::super::MotorMode;
++        let step =
++            json!({"drag":{"from":{"point":{"x":0.2,"y":0.3}},"to":{"point":{"x":0.4,"y":0.5}}}});
++        let good = json!({"steps":[step.clone(),step.clone()]});
++        assert!(checked(MotorMode::Direct, "action_block", good.clone(), false).is_ok());
++        assert!(checked(MotorMode::Grounded, "action_block", good, false).is_err());
++        assert!(
++            checked(
++                MotorMode::Direct,
++                "action_block",
++                json!({"steps":[step.clone(),{"wait":{"ms":0}}]}),
++                false
++            )
++            .is_err()
++        );
++        assert!(
++            checked(
++                MotorMode::Direct,
++                "action_block",
++                json!({"steps":[step.clone(),step.clone(),step.clone(),step]}),
++                false
++            )
++            .is_err()
++        );
++        let query =
++            json!({"steps":[{"drag":{"from":{"query":"canvas"},"to":{"query":"toolbar"}}}]});
++        assert!(checked(MotorMode::Direct, "action_block", query, false).is_err());
++        let direct = declarations(MotorMode::Direct);
++        let grounded = declarations(MotorMode::Grounded);
++        let has_drag = |tools: &[Value]| {
++            tools.iter().any(|t| {
++                t["name"] == "action_block"
++                    && t["parameters"]["properties"]["steps"]["items"]["properties"]
++                        .get("drag")
++                        .is_some()
++            })
++        };
++        assert!(has_drag(&direct) && !has_drag(&grounded));
++    }
++
+     #[test]
+     fn annotate_requires_one_to_sixteen_shapes() {
+         let shape = json!({"circle":{"center":{"x":0.5,"y":0.5},"radius_px":0.5}});
+@@ -1076,3 +1164,65 @@ mod tests {
          );
      }
  }
@@ -4728,6 +5125,18 @@ index 8a93f5c..14e7733 100644
 +        .is_err()
 +    );
 +}
+diff --git a/src/models/decider/local.rs b/src/models/decider/local.rs
+index 357747d..0547bff 100644
+--- a/src/models/decider/local.rs
++++ b/src/models/decider/local.rs
+@@ -406,6 +406,7 @@ fn risky(input: &RiskInput) -> bool {
+         Update::Ready(Action::Text(text)) => command(text),
+         Update::Block(block) => match block.steps() {
+             [ActionBlockStep::Click { target, .. }] => target_risk(target) || blank(),
++            [ActionBlockStep::Drag { from, to }] => target_risk(from) || target_risk(to) || blank(),
+             [ActionBlockStep::PressKey { chord }] => chord.iter().any(|key| command(key)),
+             [ActionBlockStep::TypeText { text }] => command(text),
+             [_] => false,
 diff --git a/src/models/exchange/bounded.rs b/src/models/exchange/bounded.rs
 index 9d9b54f..4baa83d 100644
 --- a/src/models/exchange/bounded.rs
