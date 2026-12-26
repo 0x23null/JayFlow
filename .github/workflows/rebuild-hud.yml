@@ -87,6 +87,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Semantic intent test failed' }
           cargo test --locked --lib --features jayflow-desktop jayflow_vietnamese_explicit -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Vietnamese shortcut test failed' }
+      - name: Ensure Stop and cancellation dominate earlier unverified action outcomes
+        working-directory: engine
+        run: cargo test --locked --lib --features jayflow-desktop jayflow_terminal_stop_and_cancel -- --test-threads=1
       - name: Build actual Windows native executable with desktop setup (not released)
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive
