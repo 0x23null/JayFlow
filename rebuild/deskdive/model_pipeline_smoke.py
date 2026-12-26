@@ -47,7 +47,8 @@ def read_events(exe,root,env,after=0):
     return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
 
-def run(exe,root,interrupt=False):
+def run(exe,root,interrupt=False,slow_completion=False):
+    if interrupt and slow_completion:raise ValueError('separate routes')
     env=local_env(root)
     nonce=secrets.token_hex(8)
     title=f"JayFlow Pipeline Fixture {nonce}"
@@ -76,6 +77,7 @@ $form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPa
 """,encoding="utf-8")
     report={"scope":"scripted_loopback_model_to_native_editor","real_model_test":"NOT_RUN","fixture_ready":False,"owner_verified":False,"prompt_reached_provider":False,"first_tool_report_verified":False,"second_tool_report_verified":False,"first_field_exact":False,"final_field_exact":False,"prompt_completed":False,"owner_stopped":False}
     report["interrupt_mode"]=interrupt
+    report["slow_completion_mode"]=slow_completion
     lock=threading.Lock()
     pending=threading.Event();release=threading.Event();late_attempt=threading.Event()
     stage=0
@@ -132,6 +134,13 @@ $form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPa
                     elif stage==2 and accepted(messages,"fixture-text-two"):
                         report["second_tool_report_verified"]=True
                         report["final_field_exact"]=read_text(field)==final
+                        if slow_completion:
+                            # Actual input has landed; the terminal provider
+                            # response intentionally arrives after the old
+                            # 15-second CLI prompt RPC deadline. No further
+                            # native input, no action replay.
+                            time.sleep(18)
+                            report["delayed_terminal_response"]=True
                         delta={"content":"Synthetic fixture complete."};reason="stop";stage=3
                     else:
                         # No retry of failed or unexpected actions, no extra input.
@@ -211,7 +220,10 @@ $form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPa
             report["terminal_outcome"]=closed[0].get("outcome") if len(closed)==1 and closed[0].get("outcome") in {"stopped","cancelled","completed","failed","applied_unverified"} else "missing_or_ambiguous"
             report["no_event_gap"]=not any("gap" in e.get("fact",{}) for e in events)
         else:
+            prompt_started=time.monotonic()
             completion=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",prompt],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=60,encoding="utf-8",errors="replace")
+            report["cli_exit_code"]=completion.returncode
+            if slow_completion:report["prompt_elapsed_ms"]=round((time.monotonic()-prompt_started)*1000)
             report["prompt_completed"]=completion.returncode==0 and stage==3
             report["final_field_exact"]=report["final_field_exact"] and read_text(field)==final
         if (daemon_status(exe,root,env).get("instance") or {}).get("pid")==owner.pid:
@@ -232,6 +244,8 @@ $form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPa
     else:
         required=("fixture_ready","owner_verified","prompt_reached_provider","first_tool_report_verified","second_tool_report_verified","first_field_exact","final_field_exact","prompt_completed","owner_stopped")
         ok=all(report[k] for k in required)
+        if slow_completion:
+            ok=ok and report.get("delayed_terminal_response") is True and report.get("prompt_elapsed_ms",0)>=18000
         report["model_pipeline"]="VERIFIED_WITH_SCRIPTED_STUB" if ok else "BLOCKED_OR_FAIL"
     print(json.dumps(report,sort_keys=True));return ok
 
@@ -239,4 +253,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1": raise SystemExit("Disposable Windows CI only.")
     exe=pathlib.Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="jayflow-model-stub-",ignore_cleanup_errors=True) as d:
-        if not run(exe,pathlib.Path(d),interrupt="--interrupt" in sys.argv[2:]):raise SystemExit(2)
+        if not run(exe,pathlib.Path(d),interrupt="--interrupt" in sys.argv[2:],slow_completion="--slow-completion" in sys.argv[2:]):raise SystemExit(2)

@@ -108,6 +108,9 @@ jobs:
       - name: Verify explicit Gemini grid schema, strict conversion and signed replay
         working-directory: engine
         run: cargo test --locked --lib --features jayflow-desktop jayflow_gemini_grid -- --test-threads=1
+      - name: Verify terminal prompt IPC deadline is distinct from Stop and status
+        working-directory: engine
+        run: cargo test --locked --lib --features jayflow-desktop jayflow_prompt_ipc_timeout -- --test-threads=1
       - name: Verify exact legacy Calculator fallback and registered precedence
         working-directory: engine
         run: cargo test --locked --lib --features jayflow-desktop jayflow_calculator_ -- --test-threads=1
@@ -136,6 +139,10 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/model_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Wait for slow terminal model response after native input
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/model_pipeline_smoke.py engine/target/debug/deskdive.exe --slow-completion
       - name: Verify actual Stop cancels a pending provider response and reports stopped
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
@@ -214,6 +221,16 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/calculator_pipeline_smoke.py engine/target/debug/deskdive.exe --keys --launch-first
+      - name: Verify native note edit, save and independently reopen owned file
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/notepad_pipeline_smoke.py engine/target/debug/deskdive.exe --save-reopen
+      - name: Verify already focused native editor click, Unicode save and terminal outcome
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/notepad_pipeline_smoke.py engine/target/debug/deskdive.exe --save-reopen --focus-click
       - name: Verify native cross-app Calculator result into owned Notepad
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:
