@@ -72,6 +72,7 @@ def run(exe,root):
     env=local_env(root)
     nonce=secrets.token_hex(8);title="JayFlow Browser Fixture "+nonce
     route="/test/"+nonce
+    release_topmost=root/"release-topmost"; released=root/"released-topmost"
     got_page=threading.Event()
     owner=fixture=server=None;stage=0;target=None
     lock=threading.Lock()
@@ -104,6 +105,17 @@ def run(exe,root):
                     self.send_error(400);return
                 with lock:
                     if stage==0 and active_title(title):
+                        # The dedicated fixture starts topmost to establish
+                        # Windows foreground; release topmost before dispatch
+                        # (not while the browser is loading). Require its own
+                        # acknowledgement and recheck foreground.
+                        release_topmost.touch()
+                        for _ in range(20):
+                            if released.exists():break
+                            time.sleep(.1)
+                        report["fixture_released_topmost"]=released.exists() and active_title(title)
+                        if not report["fixture_released_topmost"]:
+                            self.send_error(409);return
                         stage=1
                         part={"functionCall":{"id":"browser-open","name":"semantic_action","args":{
                             "intent":"open_url","target":target,"expected_effect":"Open the requested local test webpage"}}}
@@ -138,11 +150,23 @@ def run(exe,root):
         if not report["browser_registered"]:
             report["blocked_reason"]="no_registered_http_handler";return True
         ps=root/"fixture.ps1"
+        escape=lambda p:str(p).replace("'","''")
         ps.write_text(f"""Add-Type -AssemblyName System.Windows.Forms
 $form=New-Object Windows.Forms.Form
 $form.Text='{title}'
-$form.Add_Shown({{$form.Activate()}})
+$form.TopMost=$true
+$timer=New-Object Windows.Forms.Timer
+$timer.Interval=100
+$timer.Add_Tick({{
+ if(Test-Path -LiteralPath '{escape(release_topmost)}'){{
+  $form.TopMost=$false
+  $timer.Stop()
+  [IO.File]::WriteAllText('{escape(released)}','released')
+ }}
+}})
+$form.Add_Shown({{$form.Activate();$timer.Start()}})
 [void]$form.ShowDialog()
+$timer.Dispose()
 """,encoding="utf-8")
         fixture=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(ps)],cwd=root,env=env,
                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -150,7 +174,9 @@ $form.Add_Shown({{$form.Activate()}})
             if active_title(title):report["fixture_ready"]=True;break
             if fixture.poll() is not None:break
             time.sleep(.5)
-        if not report["fixture_ready"]:raise RuntimeError("fixture_unavailable")
+        if not report["fixture_ready"]:
+            report["blocked_reason"]="fixture_foreground_unavailable"
+            return False
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Local)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         endpoint=f"http://127.0.0.1:{server.server_address[1]}"
@@ -167,7 +193,9 @@ $form.Add_Shown({{$form.Activate()}})
                 if report["owner_verified"]:break
             except (OSError,ValueError,subprocess.TimeoutExpired):pass
             time.sleep(.5)
-        if not report["owner_verified"] or not active_title(title):raise RuntimeError("owner_unavailable")
+        if not report["owner_verified"] or not active_title(title):
+            report["blocked_reason"]="owner_or_foreground_unavailable"
+            return False
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only",
                                "--prompt",f"Hãy mở trang kiểm thử tại {target}. Fixture {nonce}."],
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
