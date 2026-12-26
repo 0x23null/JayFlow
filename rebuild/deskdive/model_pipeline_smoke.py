@@ -40,7 +40,14 @@ def daemon_status(exe,root,env):
     return json.loads(result.stdout).get("status",{}) if result.returncode==0 else {}
 
 
-def run(exe,root):
+def read_events(exe,root,env,after=0):
+    result=subprocess.run([str(exe),"events","--jsonl","--after",str(after)],cwd=root,env=env,
+                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=5,encoding="utf-8",errors="replace")
+    if result.returncode!=0:raise RuntimeError("session_events_unavailable")
+    return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+def run(exe,root,interrupt=False):
     env=local_env(root)
     nonce=secrets.token_hex(8)
     title=f"JayFlow Pipeline Fixture {nonce}"
@@ -68,9 +75,11 @@ $form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPa
 [void]$form.ShowDialog()
 """,encoding="utf-8")
     report={"scope":"scripted_loopback_model_to_native_editor","real_model_test":"NOT_RUN","fixture_ready":False,"owner_verified":False,"prompt_reached_provider":False,"first_tool_report_verified":False,"second_tool_report_verified":False,"first_field_exact":False,"final_field_exact":False,"prompt_completed":False,"owner_stopped":False}
+    report["interrupt_mode"]=interrupt
     lock=threading.Lock()
+    pending=threading.Event();release=threading.Event();late_attempt=threading.Event()
     stage=0
-    form=None; owner=None; server=None
+    form=None; owner=None; server=None; prompt_proc=None
     greeting="Xin chào"; final=greeting+" 42"
 
     def accepted(messages,ident):
@@ -109,6 +118,15 @@ $form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPa
                         report["first_field_exact"]=read_text(field)==greeting
                         if not report["first_field_exact"] or not active_title(title) or read_text(focus)!="focused":
                             self.send_error(409);return
+                        if interrupt:
+                            # The first native write is independently verified.
+                            # Hold the next response until the real session Stop
+                            # has completed, then attempt a deliberately late
+                            # second tool call at the mock transport boundary.
+                            pending.set()
+                            if not release.wait(25):
+                                self.send_error(408);return
+                            late_attempt.set()
                         delta={"tool_calls":[{"index":0,"id":"fixture-text-two","type":"function","function":{"name":"text","arguments":json.dumps({"text":" 42"})}}]}
                         reason="tool_calls";stage=2
                     elif stage==2 and accepted(messages,"fixture-text-two"):
@@ -140,6 +158,9 @@ $form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPa
         port=server.server_address[1]
         cfg=root/"stub.toml"
         cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "openai-compat"\nendpoint = "http://127.0.0.1:{port}/v1"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
+        if interrupt:
+            with cfg.open("a",encoding="utf-8") as stream:
+                stream.write('\n[session_events]\nenabled = true\n')
         owner=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(40):
             if owner.poll() is not None: break
@@ -153,24 +174,69 @@ $form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPa
             time.sleep(.5)
         if not report["owner_verified"] or not active_title(title) or read_text(focus)!="focused":raise RuntimeError("owner or target unavailable")
         prompt=f"Write a short Vietnamese greeting and append the number 42 in the active synthetic editor. Fixture {nonce}."
-        completion=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",prompt],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=60,encoding="utf-8",errors="replace")
-        report["prompt_completed"]=completion.returncode==0 and stage==3
-        report["final_field_exact"]=report["final_field_exact"] and read_text(field)==final
+        if interrupt:
+            before=read_events(exe,root,env)
+            cursor=max((int(e["stamp"]["sequence"]) for e in before),default=0)
+            prompt_proc=subprocess.Popen([str(exe),"--config",str(cfg),"run","--text-only","--prompt",prompt],
+                                         cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            report["pending_model_response"]=pending.wait(40)
+            if not report["pending_model_response"]:raise RuntimeError("pending_response_unavailable")
+            data=daemon_status(exe,root,env)
+            session=data.get("session") or {}
+            report["active_owned_turn"]=(data.get("instance") or {}).get("pid")==owner.pid and session.get("state")=="running"
+            events=read_events(exe,root,env,cursor)
+            opened=[e["fact"]["turn_opened"]["origin"] for e in events if "turn_opened" in e.get("fact",{})]
+            report["unique_turn_opened"]=len(opened)==1
+            if not (report["active_owned_turn"] and report["unique_turn_opened"] and report["first_field_exact"]):
+                raise RuntimeError("active_turn_unavailable")
+            # Use the actual resident session Stop command, NOT a fabricated
+            # physical Esc or daemon Shutdown. Read its correlated outcome
+            # from the resident structural event projection before cleanup.
+            stopped=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt","/stop"],
+                                   cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+            report["stop_command_ack"]=stopped.returncode==0
+            data=daemon_status(exe,root,env)
+            after=data.get("session") or {}
+            report["stop_state_verified"]=(data.get("instance") or {}).get("pid")==owner.pid and after.get("state")=="terminated"
+            report["post_stop_hold_clear"]=(after.get("supervision") or {}).get("hold") in {"free","released"}
+            release.set()
+            report["late_tool_attempted"]=late_attempt.wait(5)
+            report["original_cli_exit"]=prompt_proc.wait(timeout=10)
+            # Give the delayed tool transport an opportunity to settle; it
+            # must not mutate the first field, even if already delivered.
+            time.sleep(.5)
+            report["no_late_native_input"]=read_text(field)==greeting
+            events=read_events(exe,root,env,cursor)
+            closed=[e["fact"]["turn_closed"] for e in events if "turn_closed" in e.get("fact",{}) and e["fact"]["turn_closed"].get("origin")==opened[0]]
+            report["terminal_outcome"]=closed[0].get("outcome") if len(closed)==1 and closed[0].get("outcome") in {"stopped","cancelled","completed","failed","applied_unverified"} else "missing_or_ambiguous"
+            report["no_event_gap"]=not any("gap" in e.get("fact",{}) for e in events)
+        else:
+            completion=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",prompt],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=60,encoding="utf-8",errors="replace")
+            report["prompt_completed"]=completion.returncode==0 and stage==3
+            report["final_field_exact"]=report["final_field_exact"] and read_text(field)==final
         if (daemon_status(exe,root,env).get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0: report["owner_stopped"]=owner.wait(timeout=10)==0
     except (RuntimeError,OSError,ValueError,subprocess.TimeoutExpired) as e:
         report["blocked_reason"]=type(e).__name__
     finally:
-        terminate(owner);terminate(form)
+        release.set()
+        terminate(prompt_proc);terminate(owner);terminate(form)
         if server:server.shutdown();server.server_close()
-    required=("fixture_ready","owner_verified","prompt_reached_provider","first_tool_report_verified","second_tool_report_verified","first_field_exact","final_field_exact","prompt_completed","owner_stopped")
-    ok=all(report[k] for k in required)
-    report["model_pipeline"]="VERIFIED_WITH_SCRIPTED_STUB" if ok else "BLOCKED_OR_FAIL"
+    if interrupt:
+        required=("fixture_ready","owner_verified","prompt_reached_provider","first_tool_report_verified","first_field_exact",
+                  "pending_model_response","active_owned_turn","unique_turn_opened","stop_command_ack",
+                  "stop_state_verified","post_stop_hold_clear","late_tool_attempted","no_late_native_input","no_event_gap","owner_stopped")
+        ok=all(report.get(k) for k in required) and report.get("terminal_outcome")=="stopped" and report.get("original_cli_exit",0)!=0
+        report["stop_pipeline"]="VERIFIED_WITH_SCRIPTED_STUB" if ok else "BLOCKED_OR_FAIL"
+    else:
+        required=("fixture_ready","owner_verified","prompt_reached_provider","first_tool_report_verified","second_tool_report_verified","first_field_exact","final_field_exact","prompt_completed","owner_stopped")
+        ok=all(report[k] for k in required)
+        report["model_pipeline"]="VERIFIED_WITH_SCRIPTED_STUB" if ok else "BLOCKED_OR_FAIL"
     print(json.dumps(report,sort_keys=True));return ok
 
 if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1": raise SystemExit("Disposable Windows CI only.")
     exe=pathlib.Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="jayflow-model-stub-",ignore_cleanup_errors=True) as d:
-        if not run(exe,pathlib.Path(d)):raise SystemExit(2)
+        if not run(exe,pathlib.Path(d),interrupt="--interrupt" in sys.argv[2:]):raise SystemExit(2)

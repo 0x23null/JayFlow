@@ -101,6 +101,10 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/model_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Verify actual Stop cancels a pending provider response and reports stopped
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/model_pipeline_smoke.py engine/target/debug/deskdive.exe --interrupt
       - name: Verify model-stub native cross-window focus and input
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
