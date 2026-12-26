@@ -82,3 +82,7 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/desktop_smoke.py engine/target/debug/deskdive.exe
+      - name: Verify real Windows input through scripted local model transport
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/model_pipeline_smoke.py engine/target/debug/deskdive.exe

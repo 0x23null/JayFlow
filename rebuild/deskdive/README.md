@@ -59,3 +59,10 @@ setup HWND and masked input control, cancels it without consent, then launches
 a wholly credential-free disabled-model Owner on the disposable Windows
 runner and checks exact child IPC PID, visible HUD, Standard review and a
 clean owned shutdown. Never enters a key, approves an action, or calls a model.
+
+`model_pipeline_smoke.py` uses an explicit scripted loopback OpenAI-compatible
+model stub and a real native WinForms text field. It submits a high-level text
+prompt through the actual resident Owner, waits for both tool-result receipts,
+checks Unicode text plus append against independent native field readback, and
+verifies owned shutdown. No real provider/model inference or credentials; a pass
+proves the transport/control loop only, not natural-language planning quality.
