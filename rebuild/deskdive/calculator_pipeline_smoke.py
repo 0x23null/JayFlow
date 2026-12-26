@@ -249,7 +249,7 @@ def run(exe,root,keys=False,launch_first=False):
             "route":"native_launch_then_keyboard" if launch_first else "native_keyboard" if keys else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
             "owner_verified":False,"owner_stopped":False,"steps":[],"prompt_completed":False}
     app=owner=server=calc=surface=paint=None;stage=0;lock=threading.Lock()
-    launch_requested=False;launch_verified=False
+    launch_requested=False;launch_verified=False;launch_recovery=None
 
     def encode_part(part):
         return json.dumps({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]}).encode()
@@ -263,7 +263,7 @@ def run(exe,root,keys=False,launch_first=False):
     class Model(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_POST(self):
-            nonlocal stage,launch_requested,launch_verified
+            nonlocal stage,launch_requested,launch_verified,launch_recovery
             try:
                 size=int(self.headers.get("Content-Length","0"))
                 if self.path!="/v1beta/models/fixture-model:generateContent" or not 0<size<=12*1024*1024:
@@ -286,7 +286,7 @@ def run(exe,root,keys=False,launch_first=False):
                         self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
                         return
                     if launch_first and not launch_verified:
-                        receipt=None;reason=""
+                        receipt=None;reason="";launch_observation=None
                         for msg in messages:
                             for part in msg.get("parts",[]):
                                 fr=part.get("functionResponse",{})
@@ -294,6 +294,7 @@ def run(exe,root,keys=False,launch_first=False):
                                     value=fr.get("response",{}).get("result",{})
                                     receipt=value.get("status")
                                     reason=str(value.get("reason","")).casefold()
+                                    launch_observation=value.get("observation_id")
                         report["launch_receipt"]=receipt if receipt in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
                         if receipt not in {"verified","executed","applied_unverified"}:
                             # Bounded known categories only, never emit raw
@@ -313,18 +314,49 @@ def run(exe,root,keys=False,launch_first=False):
                         report["launch_control_read_reason"]=getattr(calc,"read_reason","not_run")
                         if not launch_verified:
                             self.send_error(409);return
+                        if receipt=="applied_unverified":
+                            if not any(d.get("name")=="inspect" for d in tools) or not isinstance(launch_observation,int) or launch_observation<=0:
+                                report["launch_inspect_unavailable"]=True
+                                self.send_error(409);return
+                            # Launch actually landed. Never launch again:
+                            # one fresh, read-only engine observation before
+                            # any different action or key on the new app.
+                            launch_recovery=launch_observation
+                            report["launch_inspect_requested"]=True
+                            data=encode_part({"functionCall":{"id":"calc-launch-inspect","name":"inspect","args":{}}})
+                            self.send_response(200);self.send_header("Content-Type","application/json")
+                            self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+                            return
+                    elif launch_first and launch_recovery is not None:
+                        result={}
+                        for msg in messages:
+                            for part in msg.get("parts",[]):
+                                fr=part.get("functionResponse",{})
+                                if fr.get("id")=="calc-launch-inspect":result=fr.get("response",{}).get("result",{})
+                        fresh=result.get("observation_id")
+                        initial=calc.read()
+                        report["launch_fresh_inspect_verified"]=bool(result.get("status") in {"verified","executed"} and
+                            isinstance(fresh,int) and fresh>0 and fresh!=launch_recovery and initial and initial.get("value")==0 and calc.active())
+                        if not report["launch_fresh_inspect_verified"]:
+                            self.send_error(409);return
+                        launch_recovery=None
                     read=initial if initial and calc.active() else calc.read(BUTTONS[stage] if not keys and stage<len(BUTTONS) else None)
                     expected=EXPECTED[stage-1] if stage else 0
                     if stage:
-                        status=None
+                        status=None;reason=""
                         for msg in messages:
                             for part in msg.get("parts",[]):
                                 fr=part.get("functionResponse",{})
                                 if fr.get("id")==f"calc-{stage}":
-                                    status=fr.get("response",{}).get("result",{}).get("status")
+                                    result=fr.get("response",{}).get("result",{})
+                                    status=result.get("status")
+                                    reason=str(result.get("reason","")).casefold()
                         exact=bool(read and read.get("value")==expected)
                         report["steps"].append({"step":stage,"display_exact":exact,
                             "engine_receipt":status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"})
+                        if launch_first and not exact:
+                            reasons=("stale_target","input_unavailable","policy_denied","protected_entry","unknown","cancelled","timeout")
+                            report["steps"][-1]["failure_category"]=next((c for c in reasons if c in reason),"other")
                         if not exact or status not in {"verified","executed","applied_unverified"}:
                             self.send_error(409);return
                     if not read or read.get("value")!=expected:

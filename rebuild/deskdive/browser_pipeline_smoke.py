@@ -894,7 +894,16 @@ const intervalPair=setInterval(()=>{{
             report["blocked_reason"]="owner_or_foreground_unavailable"
             return False
         if new_tab:
-            report["original_tab_before_prompt_verified"]=exact_tab_state(staging_identity,nonce,False)
+            # Recheck the identical original-selected/target-absent state
+            # before any prompt. Accessibility may transiently omit its tab;
+            # a bounded second read is safe only while the exact window and
+            # page marker still qualify and no target has been requested.
+            report["original_tab_before_prompt_verified"]=False
+            for _ in range(2):
+                if foreground_browser_identity()!=staging_identity or got_page.is_set() or not fixture_active():break
+                if exact_tab_state(staging_identity,nonce,False,report):
+                    report["original_tab_before_prompt_verified"]=True;break
+                time.sleep(.2)
             if not report["original_tab_before_prompt_verified"] or not fixture_active() or got_page.is_set():
                 report["blocked_reason"]="tab_or_foreground_changed_before_prompt"
                 return False
