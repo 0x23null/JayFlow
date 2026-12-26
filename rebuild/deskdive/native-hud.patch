@@ -796,6 +796,167 @@ index b2d6459..332e7b0 100644
                  result?;
                  Err(stale)
              }
+diff --git a/src/desktop/win32/launcher.rs b/src/desktop/win32/launcher.rs
+index 105e2ed..64dad6e 100644
+--- a/src/desktop/win32/launcher.rs
++++ b/src/desktop/win32/launcher.rs
+@@ -23,7 +23,9 @@ use windows::{
+     },
+     core::{Interface, PWSTR},
+ };
+-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
++use windows_sys::Win32::{
++    System::SystemInformation::GetSystemDirectoryW, UI::WindowsAndMessaging::SW_SHOWNORMAL,
++};
+ 
+ use super::{
+     DesktopError,
+@@ -113,9 +115,29 @@ impl Launcher {
+                 identity: id.to_owned(),
+                 destination: Destination::Start(start_path(id)),
+             }),
+-            (None, None) => Err(DesktopError::Unavailable(format!(
+-                "Cannot resolve application {target:?}"
+-            ))),
++            (None, None) => {
++                // A clean Windows desktop can provide calc.exe without a
++                // registered Calculator Start entry. Only exact friendly
++                // names may use this last-resort system-directory lookup.
++                // Ordinary executable/Start resolution (including ambiguity
++                // and errors) has already run. The resolved identity still
++                // enters the normal admission, review and dispatch path.
++                if let AppTarget::Name(name) = request
++                    && let Some(alias) = legacy_system_alias(name)
++                {
++                    let path = tokio::task::spawn_blocking(move || {
++                        system_directory().and_then(|dir| exact_system_executable(&dir, alias))
++                    })
++                    .await
++                    .map_err(|error| DesktopError::Backend(error.to_string()))?;
++                    if let Some(path) = path {
++                        return ResolvedLaunch::file(path);
++                    }
++                }
++                Err(DesktopError::Unavailable(format!(
++                    "Cannot resolve application {target:?}"
++                )))
++            }
+             (Some(_), Some(_)) => Err(DesktopError::InvalidInput(
+                 "Ambiguous Copilot application. Specify an executable path or AppID.".into(),
+             )),
+@@ -141,6 +163,49 @@ impl Launcher {
+     }
+ }
+ 
++// Do not search PATH for the mapped exe or accept partial matches, arguments,
++// path syntax, or arbitrary names. GetSystemDirectoryW is the OS source,
++// not an environment variable that could redirect this fallback.
++fn legacy_system_alias(name: &str) -> Option<&'static str> {
++    if name.eq_ignore_ascii_case("Calculator") || name.eq_ignore_ascii_case("Microsoft Calculator")
++    {
++        Some("calc.exe")
++    } else {
++        None
++    }
++}
++
++fn system_directory() -> Option<PathBuf> {
++    let mut raw = vec![0u16; 32768];
++    let len = unsafe { GetSystemDirectoryW(raw.as_mut_ptr(), raw.len() as u32) } as usize;
++    if len == 0 || len >= raw.len() {
++        return None;
++    }
++    Some(PathBuf::from(String::from_utf16(&raw[..len]).ok()?))
++}
++
++fn exact_system_executable(directory: &Path, alias: &str) -> Option<PathBuf> {
++    if alias != "calc.exe" || !directory.is_absolute() {
++        return None;
++    }
++    let canonical_directory = directory.canonicalize().ok()?;
++    let file = canonical_directory.join(alias);
++    if !file.is_file() {
++        return None;
++    }
++    let canonical_file = file.canonicalize().ok()?;
++    // An unexpected redirected file is not the exact system destination.
++    if canonical_file.parent()? != canonical_directory
++        || !canonical_file
++            .file_name()?
++            .to_str()?
++            .eq_ignore_ascii_case(alias)
++    {
++        return None;
++    }
++    Some(canonical_file)
++}
++
+ struct Apartment;
+ 
+ impl Apartment {
+@@ -404,6 +469,62 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn jayflow_calculator_alias_is_exact_and_uses_only_system_directory() {
++        for name in ["Calculator", "calculator", "Microsoft Calculator"] {
++            assert_eq!(legacy_system_alias(name), Some("calc.exe"));
++        }
++        for name in [
++            "calc.exe",
++            "Calculator Pro",
++            "Calculator --flag",
++            r"C:\Calculator.exe",
++            "Paint",
++        ] {
++            assert_eq!(legacy_system_alias(name), None);
++        }
++        let dir = tempfile::tempdir().unwrap();
++        assert!(exact_system_executable(dir.path(), "calc.exe").is_none());
++        let file = dir.path().join("calc.exe");
++        std::fs::write(&file, []).unwrap();
++        assert_eq!(
++            exact_system_executable(dir.path(), "calc.exe"),
++            file.canonicalize().ok()
++        );
++        assert!(exact_system_executable(dir.path(), "other.exe").is_none());
++        assert!(exact_system_executable(Path::new("."), "calc.exe").is_none());
++    }
++
++    #[tokio::test]
++    async fn jayflow_calculator_registered_identity_precedes_legacy_fallback() {
++        let launcher = Launcher {
++            search: vec![],
++            apps: OnceCell::new_with(Some(vec![StartApp {
++                name: "Calculator".into(),
++                id: "Fixture.Calculator!App".into(),
++            }])),
++        };
++        let resolved = launcher.resolve("Calculator").await.unwrap();
++        assert_eq!(resolved.registered_id(), Some("Fixture.Calculator!App"));
++        let ambiguous = Launcher {
++            search: vec![],
++            apps: OnceCell::new_with(Some(vec![
++                StartApp {
++                    name: "Calculator".into(),
++                    id: "Fixture.A!App".into(),
++                },
++                StartApp {
++                    name: "Calculator".into(),
++                    id: "Fixture.B!App".into(),
++                },
++            ])),
++        };
++        assert!(matches!(
++            ambiguous.resolve("Calculator").await,
++            Err(DesktopError::InvalidInput(_))
++        ));
++    }
++
+     #[test]
+     fn shell_reports_failed_activation_for_a_missing_executable() {
+         let dir = tempfile::tempdir().unwrap();
 diff --git a/src/frame.rs b/src/frame.rs
 index d81c933..4bab939 100644
 --- a/src/frame.rs

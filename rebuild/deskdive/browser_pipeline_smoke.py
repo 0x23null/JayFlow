@@ -169,6 +169,59 @@ foreach($type in @([System.Windows.Automation.ControlType]::Document,[System.Win
         return False
 
 
+def exact_tab_state(identity,nonce,opened,diagnostics=None):
+    """Read only exact nonce tabs in the same foreground, test-owned HWND.
+    Before: original selected, target absent. After: original unselected,
+    target selected. A same-PID window or a page GET alone cannot pass."""
+    def note(code):
+        if diagnostics is not None:diagnostics["tab_selection_oracle"]=code
+        return False
+    if not identity or foreground_browser_identity()!=identity:return note("foreground_changed")
+    if not nonce or not all(c in "0123456789abcdef" for c in nonce):return note("invalid_nonce")
+    script=f"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new({int(identity[0])}))
+if($null -eq $root -or $root.Current.ProcessId -ne {identity[1]}){{exit 2}}
+$control=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::TabItem)
+function CheckTab([string]$marker,[bool]$present,[bool]$selected){{
+ $name=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$marker)
+ $condition=[System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$control))
+ $tabs=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+ if(!$present){{if($tabs.Count -eq 0){{return 'ok'}};return 'unexpected_present'}}
+ if($tabs.Count -eq 0){{return 'missing'}}
+ if($tabs.Count -ne 1){{return 'duplicate'}}
+ $el=$tabs.Item(0)
+ if($el.Current.ProcessId -ne {identity[1]}){{return 'pid'}}
+ if($el.Current.IsOffscreen){{return 'offscreen'}}
+ $pattern=$null
+ if(-not $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)){{return 'no_selection_pattern'}}
+ if($pattern.Current.IsSelected -ne $selected){{return 'selection'}}
+ return 'ok'
+}}
+for($i=0;$i -lt {5 if opened else 1};$i++){{
+ $old=CheckTab 'JayFlow Staging Page {nonce}' $true ${'false' if opened else 'true'}
+ $new=CheckTab 'JayFlow Local Page {nonce}' ${'true' if opened else 'false'} $true
+ if($old -eq 'ok' -and $new -eq 'ok'){{break}}
+ if($i -lt {4 if opened else 0}){{Start-Sleep -Milliseconds 150}}
+}}
+[Console]::Write($old+':'+$new)
+"""
+    try:
+        result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
+            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,encoding="utf-8",errors="replace")
+        if result.returncode!=0:return note("uia_error")
+        if foreground_browser_identity()!=identity:return note("foreground_changed")
+        code=result.stdout.strip()
+        allowed={"ok","unexpected_present","missing","duplicate","pid","offscreen","no_selection_pattern","selection"}
+        pieces=code.split(":")
+        if len(pieces)!=2 or not all(p in allowed for p in pieces):return note("invalid_oracle_output")
+        if diagnostics is not None:diagnostics["tab_selection_oracle"]=code
+        return code=="ok:ok"
+    except (OSError,subprocess.TimeoutExpired):return note("uia_timeout_or_error")
+
+
 def foreground_browser_identity():
     u=ctypes.WinDLL("user32",use_last_error=True)
     u.GetForegroundWindow.restype=wintypes.HWND
@@ -282,12 +335,13 @@ def page_anchors(nonce,label):
             for i,(x,y) in enumerate(((15,15),(345,15),(15,225),(345,225)))]
 
 
-def marker_html(nonce,label,link_url=None):
+def marker_html(nonce,label,link_url=None,new_tab=False):
     squares=[]
     for i,(x,y,(r,g,b)) in enumerate(page_anchors(nonce,label)):
         style=f"position:absolute;left:{x-4}px;top:{y-4}px;width:9px;height:9px;background:rgb({r},{g},{b})"
         if i==0 and link_url:
-            squares.append(f'<a href="{link_url}" aria-label="Open local test target {nonce}" style="{style}"></a>')
+            attributes=' target="_blank" rel="noopener noreferrer"' if new_tab else ""
+            squares.append(f'<a href="{link_url}"{attributes} aria-label="Open local test target {nonce}" style="{style}"></a>')
         else:squares.append(f'<div style="{style}"></div>')
     return '<div style="position:fixed;left:20px;top:70px;width:360px;height:240px">'+"".join(squares)+'</div>'
 
@@ -341,10 +395,11 @@ class BrowserSurface(Surface):
         return {"point_1000":{"x":round((x-vx)*1000/(vw-1)),"y":round((y-vy)*1000/(vh-1))}}
 
 
-def run(exe,root,warm,gui=False,link=False):
+def run(exe,root,warm,gui=False,link=False,new_tab=False):
+    link=link or new_tab
     isolated=gui or link
     report={"scope":"actual_windows_browser_loopback_with_scripted_native_intent",
-            "start_state":"link_existing_isolated_browser" if link else "gui_existing_isolated_browser" if gui else "warm_existing_browser" if warm else "cold_no_visible_browser",
+            "start_state":"new_tab_link_existing_isolated_browser" if new_tab else "link_existing_isolated_browser" if link else "gui_existing_isolated_browser" if gui else "warm_existing_browser" if warm else "cold_no_visible_browser",
             "real_model_test":"NOT_RUN","browser_registered":browser_registered(),
             "fixture_ready":False,"owner_verified":False,"owner_stopped":False,
             "page_requested":False,"browser_marker_verified":False,"prompt_completed":False}
@@ -354,6 +409,15 @@ def run(exe,root,warm,gui=False,link=False):
     target_focus_route="/focus-target/"+nonce;staging_focus_route="/focus-staging/"+nonce
     target_dom_route="/dom-target/"+nonce;staging_dom_route="/dom-staging/"+nonce
     focus_beacons={"target":None,"staging":None}
+    # The original doc holds a unique instance token not present in target
+    # HTML; target receives a fresh challenge only on actual document GET.
+    original_token=secrets.token_hex(16)
+    tab_pair_event=threading.Event()
+    tab_pair_seq=0
+    tab_pair_at=0.0
+    tab_challenge=None
+    staging_document_count=0
+    target_document_count=0
     evidence_lock=threading.Lock()
     got_page=threading.Event();got_staging=threading.Event()
     owner=fixture=server=browser_launcher=None;stage=0;target=None;staging_pid=None;staging_identity=None
@@ -392,17 +456,73 @@ def run(exe,root,warm,gui=False,link=False):
             return bool(staging_pid and proven_page_pid(staging=True)==staging_pid and got_staging.is_set())
         return bool(fixture and fixture.poll() is None and surface and surface.owned(fixture.pid,nonce))
 
+    def preserved_tab_pair():
+        # The Windows accessibility provider may omit inactive tabs. A
+        # missing original TabItem is not a pass by itself. Require exact
+        # active target TabItem plus a fresh round-trip to the original
+        # hidden, still-live document instance in the isolated profile.
+        exact=exact_tab_state(staging_identity,nonce,True,report)
+        if exact:
+            report["tab_pair_proof"]="native_exact_original_and_target"
+            return True
+        if report.get("tab_selection_oracle")!="missing:ok":return False
+        if not tab_pair_event.wait(5):return False
+        if foreground_browser_identity()!=staging_identity or proven_page_pid()!=staging_pid:return False
+        if staging_document_count!=1 or target_document_count!=1:return False
+        report["tab_pair_proof"]="original_hidden_live_roundtrip_and_native_target_tab"
+        return True
+
+    def final_preserved_tab_pair():
+        # Exact native target selection was already required at the prior
+        # post-action checkpoint. Recheck current target/window and require
+        # another *new* hidden-original response after the CLI completes;
+        # a stale one-shot response or closed original cannot satisfy this.
+        if not report.get("new_tab_and_original_preserved"):return False
+        if report.get("tab_pair_proof")=="native_exact_original_and_target":
+            return preserved_tab_pair()
+        since=time.monotonic()
+        with evidence_lock:before_seq=tab_pair_seq
+        deadline=since+5
+        while time.monotonic()<deadline:
+            with evidence_lock:
+                fresh=tab_pair_seq>before_seq and tab_pair_at>=since
+            if fresh and foreground_browser_identity()==staging_identity and proven_page_pid()==staging_pid and staging_document_count==1 and target_document_count==1:
+                report["original_hidden_roundtrip_final_verified"]=True
+                return True
+            time.sleep(.15)
+        report["original_hidden_roundtrip_final_verified"]=False
+        return False
+
     class Local(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_GET(self):
-            nonlocal page_received_at
-            if self.path not in (route,staging_route,target_focus_route,staging_focus_route,target_dom_route,staging_dom_route):
+            nonlocal page_received_at,tab_challenge,staging_document_count,target_document_count,tab_pair_seq,tab_pair_at
+            ack_prefix="/tab-pair/"+nonce+"/"
+            ack_path=ack_prefix+str(tab_challenge)+"/"+original_token+"/"
+            tail=self.path.removeprefix(ack_path)
+            is_tab_ack=new_tab and tab_challenge is not None and self.path.startswith(ack_path) and len(tail)<=3 and tail.isascii() and tail.isdecimal() and 1<=int(tail)<=100
+            if not is_tab_ack and self.path not in (route,staging_route,target_focus_route,staging_focus_route,target_dom_route,staging_dom_route):
                 self.send_error(404);return
             # Only the generated page can reach its nonce-bearing local
             # focus route; do not treat a model client as a browser.
             ua=self.headers.get("User-Agent","")
             if not any(s in ua for s in ("Chrome/","Firefox/","Edg/","MSIE","Trident/","Opera/")):
                 self.send_error(400);return
+            if is_tab_ack:
+                if (not got_page.is_set() or not got_staging.is_set()
+                    or foreground_browser_identity()!=staging_identity
+                    or staging_document_count!=1 or target_document_count!=1):
+                    self.send_error(409);return
+                with evidence_lock:
+                    seq=int(tail)
+                    if seq<=tab_pair_seq:
+                        self.send_error(409);return
+                    tab_pair_seq=seq
+                    tab_pair_at=time.monotonic()
+                tab_pair_event.set()
+                report["original_hidden_roundtrip_verified"]=True
+                self.send_response(204);self.send_header("Cache-Control","no-store")
+                self.end_headers();return
             if self.path in (target_dom_route,staging_dom_route):
                 label="staging" if self.path==staging_dom_route else "target"
                 report[label+"_dom_loaded"]=True
@@ -429,6 +549,11 @@ def run(exe,root,warm,gui=False,link=False):
             dest=self.headers.get("Sec-Fetch-Dest","")
             report[label+"_document_request"]=dest=="document"
             report[label+"_prefetch_request"]="prefetch" in (self.headers.get("Sec-Purpose","")+" "+self.headers.get("Purpose","")).lower()
+            if new_tab and dest=="document" and not report[label+"_prefetch_request"]:
+                if is_staging:staging_document_count+=1
+                else:
+                    target_document_count+=1
+                    if target_document_count==1:tab_challenge=secrets.token_hex(16)
             # Test-oracle script only; the model and desktop motor never get
             # a scripting capability. No data beyond the nonce, no external
             # accesses. Beacons stop after 50s, or when the page is not focused.
@@ -455,8 +580,42 @@ addEventListener('focus',probe);
 addEventListener('visibilitychange',probe);
 probe();
 </script>"""
+            if new_tab and is_staging:
+                script+=f"""<script>
+const pair=new BroadcastChannel({json.dumps("jayflow-tab-"+nonce)});
+let originalLive=true;
+addEventListener('pagehide',()=>{{originalLive=false;pair.close();}});
+pair.onmessage=e=>{{
+ const msg=e.data,h=document.querySelector('h1');
+ if(originalLive && document.visibilityState==='hidden' && !document.hasFocus() &&
+    document.title==={json.dumps(marker)} && h && h.textContent==={json.dumps(marker)} &&
+    msg && msg.kind==='challenge' && typeof msg.challenge==='string' &&
+    /^[0-9a-f]{{32}}$/.test(msg.challenge) && Number.isInteger(msg.seq) && msg.seq>=1 && msg.seq<=100){{
+   pair.postMessage({{kind:'original-hidden',challenge:msg.challenge,seq:msg.seq,instance:{json.dumps(original_token)}}});
+ }}
+}};
+</script>"""
+            elif new_tab and tab_challenge is not None:
+                script+=f"""<script>
+const pair=new BroadcastChannel({json.dumps("jayflow-tab-"+nonce)});
+const challenge={json.dumps(tab_challenge)}, untilPair=Date.now()+15000;
+let seq=0, lastAccepted=0;
+pair.onmessage=e=>{{
+ const msg=e.data,h=document.querySelector('h1');
+ if(Date.now()>untilPair || !msg || msg.kind!=='original-hidden' ||
+    msg.challenge!==challenge || !Number.isInteger(msg.seq) || msg.seq<=lastAccepted || msg.seq>seq || typeof msg.instance!=='string' ||
+    !/^[0-9a-f]{{32}}$/.test(msg.instance) || document.visibilityState!=='visible' ||
+    !document.hasFocus() || document.title!=={json.dumps(marker)} || !h || h.textContent!=={json.dumps(marker)})return;
+ lastAccepted=msg.seq;
+ fetch({json.dumps("/tab-pair/"+nonce+"/")}+challenge+'/'+msg.instance+'/'+msg.seq,{{cache:'no-store',credentials:'omit'}}).catch(()=>{{}});
+}};
+const intervalPair=setInterval(()=>{{
+ if(Date.now()>untilPair || seq>=100){{clearInterval(intervalPair);pair.close();return;}}
+ if(document.visibilityState==='visible' && document.hasFocus())pair.postMessage({{kind:'challenge',challenge,seq:++seq}});
+}},300);
+</script>"""
             data=("<!doctype html><html lang='en'><head><meta charset='utf-8'><title>"+marker+
-                  "</title></head><body><h1>"+marker+"</h1><p>Disposable navigation fixture.</p>"+marker_html(nonce,label,target if link and is_staging else None)+script+"</body></html>").encode()
+                  "</title></head><body><h1>"+marker+"</h1><p>Disposable navigation fixture.</p>"+marker_html(nonce,label,target if link and is_staging else None,new_tab and is_staging)+script+"</body></html>").encode()
             self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
             self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)))
             self.end_headers();self.wfile.write(data)
@@ -478,14 +637,23 @@ probe();
                 intents=decl.get("parameters",{}).get("properties",{}).get("intent",{}).get("enum",[])
                 names={d.get("name") for d in tools}
                 if nonce not in json.dumps(messages) or (not isolated and "open_url" not in intents) or (gui and not {"key","text"}.issubset(names)) or (link and "click" not in names):
+                    if new_tab:report["new_tab_stub_reject"]="prompt_binding_or_tool_schema"
                     self.send_error(400);return
+                if new_tab:report["new_tab_stub_requests"]=report.get("new_tab_stub_requests",0)+1
                 with lock:
                     if link:
                         if stage==0 and fixture_active() and not got_page.is_set() and browser_surface:
+                            # The slower independent tab UIA check belongs
+                            # immediately before the prompt, not between the
+                            # model's frame capture and its click. At dispatch
+                            # retain exact current foreground, fresh marker,
+                            # actual link coordinates and no target GET.
                             point=browser_surface.link_point(staging_identity,nonce)
                             if not point or foreground_browser_identity()!=staging_identity:
+                                if new_tab:report["new_tab_stub_reject"]="link_geometry_or_foreground"
                                 self.send_error(409);return
                             started_at=time.monotonic();stage=1
+                            if new_tab:report["new_tab_click_requested"]=True
                             part={"functionCall":{"id":"link-click","name":"click","args":{"target":point,"button":"left","count":1}}}
                         elif stage==1:
                             receipt={}
@@ -505,8 +673,13 @@ probe();
                                 time.sleep(.25)
                             if not report["browser_marker_verified"]:
                                 self.send_error(409);return
+                            if new_tab:
+                                report["new_tab_and_original_preserved"]=preserved_tab_pair()
+                                if not report["new_tab_and_original_preserved"]:
+                                    self.send_error(409);return
                             stage=2;part={"text":"The local link opened in the existing browser."}
                         else:
+                            if new_tab:report["new_tab_stub_reject"]="stage_or_staging_marker"
                             self.send_error(409);return
                     elif gui:
                         # Separate GUI route, no harness input/focus after prompt.
@@ -667,12 +840,17 @@ probe();
                     if link and (not browser_surface or not browser_surface.link_point(identity,nonce)):
                         report["blocked_reason"]="visible_local_link_unavailable";time.sleep(.25);continue
                     staging_identity=identity
+                    if new_tab and not exact_tab_state(identity,nonce,False):
+                        report["blocked_reason"]="native_tab_selection_oracle_unavailable";time.sleep(.25);continue
+                    if new_tab:
+                        report["original_tab_preflight_verified"]=True
+                        report.pop("blocked_reason",None)
                     report["fixture_ready"]=True;break
                 time.sleep(.25)
             report["staging_get"]=got_staging.is_set()
             report["staging_browser_marker"]=bool(staging_pid)
             if not report["fixture_ready"]:
-                report["blocked_reason"]="warm_browser_preflight_unavailable"
+                report.setdefault("blocked_reason","warm_browser_preflight_unavailable")
                 report.update(target_visibility(nonce))
                 return True
         else:
@@ -715,14 +893,33 @@ probe();
         if not report["owner_verified"] or not fixture_active():
             report["blocked_reason"]="owner_or_foreground_unavailable"
             return False
+        if new_tab:
+            # Recheck the identical original-selected/target-absent state
+            # before any prompt. Accessibility may transiently omit its tab;
+            # a bounded second read is safe only while the exact window and
+            # page marker still qualify and no target has been requested.
+            report["original_tab_before_prompt_verified"]=False
+            for _ in range(2):
+                if foreground_browser_identity()!=staging_identity or got_page.is_set() or not fixture_active():break
+                if exact_tab_state(staging_identity,nonce,False,report):
+                    report["original_tab_before_prompt_verified"]=True;break
+                time.sleep(.2)
+            if not report["original_tab_before_prompt_verified"] or not fixture_active() or got_page.is_set():
+                report["blocked_reason"]="tab_or_foreground_changed_before_prompt"
+                return False
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only",
-                               "--prompt",(f"Hãy mở liên kết thử nghiệm trên trang đang hiện. Fixture {nonce}." if link else f"Hãy mở trang kiểm thử tại {target}. Fixture {nonce}.")],
+                               "--prompt",(f"Hãy mở liên kết thử nghiệm trong tab mới và giữ tab hiện tại. Fixture {nonce}." if new_tab else f"Hãy mở liên kết thử nghiệm trên trang đang hiện. Fixture {nonce}." if link else f"Hãy mở trang kiểm thử tại {target}. Fixture {nonce}.")],
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
         report["cli_exit_code"]=result.returncode
         report["page_requested"]=got_page.is_set()
         final_pid=proven_page_pid()
         report["browser_marker_verified"]=bool(final_pid and (not isolated or foreground_browser_identity()==staging_identity))
         report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
+        if new_tab:
+            report["new_tab_and_original_preserved"]=final_preserved_tab_pair()
+        if new_tab:
+            report["staging_document_count"]=staging_document_count
+            report["target_document_count"]=target_document_count
         report.update(target_visibility(nonce))
         if started_at is not None and page_received_at is not None and page_received_at>=started_at:
             report["first_effect_ms"]=round((page_received_at-started_at)*1000)
@@ -737,17 +934,27 @@ probe();
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
-        return all(report[k] for k in ("page_requested","browser_marker_verified","prompt_completed","owner_stopped")) and (not warm or report["reused_browser_pid"])
+        return all(report[k] for k in ("page_requested","browser_marker_verified","prompt_completed","owner_stopped")) and (not warm or report["reused_browser_pid"]) and (not new_tab or report.get("new_tab_and_original_preserved",False))
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__
         return not report["fixture_ready"]
     finally:
+        # On early exit after qualified Owner startup, attempt its exact
+        # resident Stop before the owned child fallback. Never stop by name.
+        if owner and owner.poll() is None and report.get("owner_verified") and not report.get("owner_stopped"):
+            try:
+                status=daemon_status(exe,root,env)
+                if (status.get("instance") or {}).get("pid")==owner.pid:
+                    stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                    if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
+            except (OSError,ValueError,subprocess.TimeoutExpired):pass
         terminate(owner);terminate(fixture);terminate(browser_launcher)
         if server:server.shutdown();server.server_close()
         # The browser may use an existing process; never kill/close it by name.
         # The disposable hosted runner itself is discarded after this last test.
         report["browser_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
-            "VERIFIED_WITH_SCRIPTED_STUB" if all(report[k] for k in ("page_requested","browser_marker_verified","prompt_completed","owner_stopped")) and (not warm or report.get("reused_browser_pid")) else "FAIL")
+            "VERIFIED_WITH_SCRIPTED_STUB" if all(report[k] for k in ("page_requested","browser_marker_verified","prompt_completed","owner_stopped")) and (not warm or report.get("reused_browser_pid")) and (not new_tab or report.get("new_tab_and_original_preserved",False)) else "FAIL")
         print(json.dumps(report,sort_keys=True))
 
 
@@ -755,4 +962,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-browser-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),warm="--cold" not in sys.argv[2:],gui="--warm-gui" in sys.argv[2:],link="--warm-link" in sys.argv[2:]):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),warm="--cold" not in sys.argv[2:],gui="--warm-gui" in sys.argv[2:],link="--warm-link" in sys.argv[2:],new_tab="--warm-new-tab-link" in sys.argv[2:]):raise SystemExit(2)
