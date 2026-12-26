@@ -114,6 +114,10 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/paint_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Probe actual Notepad Unicode two-step input
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/notepad_pipeline_smoke.py engine/target/debug/deskdive.exe
       - name: Verify native URL route opens a real browser on a loopback page
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
