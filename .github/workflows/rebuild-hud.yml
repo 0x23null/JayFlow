@@ -143,6 +143,14 @@ jobs:
       - name: Verify stale named-button runtime identity and bounds reject after simulated review
         working-directory: engine
         run: cargo test --locked --test control_suite --features jayflow-desktop jayflow_named_button_rechecks_stale_native_proof_after_review -- --test-threads=1
+      - name: Check bounded direct-only stroke blocks, wire endpoints, and refusal paths
+        working-directory: engine
+        shell: pwsh
+        run: |
+          foreach($filter in @('jayflow_stroke_block','jayflow_drag_blocks_require_direct_homogeneous_strokes','jayflow_gemini_drag_block_grid_endpoints_are_validated','jayflow_external_drawing_block_steps_stay_rejected')) {
+            cargo test --locked --lib --features jayflow-desktop $filter -- --test-threads=1
+            if($LASTEXITCODE -ne 0) { throw 'Stroke block contract failed' }
+          }
       - name: Build actual Windows native executable with desktop setup (not released)
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive
@@ -232,6 +240,17 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed++ }
           }
           if ($failed -ne 0) { throw "$failed of 3 actual Paint dog trials incomplete" }
+      - name: Verify actual native opt-in stroke blocks, uncertainty abort and Stop (scripted wire only)
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE 'jayflow/rebuild/deskdive'
+          $failures=0
+          foreach($case in @('positive','unconfirmed','stop_review')) {
+            python jayflow/rebuild/deskdive/stroke_block_smoke.py engine/target/debug/deskdive.exe $case
+            if($LASTEXITCODE -ne 0) { $failures++ }
+          }
+          if($failures -ne 0) { throw "$failures of 3 stroke block cases incomplete" }
       - name: Probe actual Calculator result 25 + 17 = 42 (BLOCKED if native controls unavailable)
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:
