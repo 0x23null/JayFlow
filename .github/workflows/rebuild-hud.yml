@@ -81,6 +81,10 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/model_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Verify model-stub native cross-window focus and input
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/cross_window_pipeline_smoke.py engine/target/debug/deskdive.exe
   optimized-portable-size:
     needs: windows-native-build
     runs-on: windows-latest
@@ -99,6 +103,10 @@ jobs:
       - name: Verify source and apply exact patch
         run: python jayflow/rebuild/deskdive/apply_pinned_patch.py jayflow engine
       - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: engine -> target
+          key: jayflow-native-rebuild-release
       - name: Build optimized unsigned desktop EXE (not published)
         working-directory: engine
         run: cargo build --release --locked --features jayflow-desktop --bin deskdive
