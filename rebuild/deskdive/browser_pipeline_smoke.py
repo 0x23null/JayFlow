@@ -69,7 +69,7 @@ def browser_pid(nonce,stage=False):
     if not hwnd:return None
     title=ctypes.create_unicode_buffer(512)
     u.GetWindowTextW(hwnd,title,len(title))
-    if not title.value.startswith(("JayFlow Staging Page " if stage else "JayFlow Local Page ")+nonce):return None
+    if ("JayFlow Staging Page " if stage else "JayFlow Local Page ")+nonce not in title.value:return None
     return browser_window_pid(hwnd)
 
 
@@ -91,6 +91,29 @@ def browser_already_visible():
     ok=u.EnumWindows(cb,0)
     # Enumeration failure without a verified result is not cold evidence.
     return found if (ok or found) else None
+
+
+def target_visibility(nonce):
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetForegroundWindow.restype=wintypes.HWND
+    u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+    cb_type=ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
+    u.EnumWindows.argtypes=[cb_type,wintypes.LPARAM]
+    u.IsWindowVisible.argtypes=[wintypes.HWND]
+    found=False
+    marker="JayFlow Local Page "+nonce
+    @cb_type
+    def cb(hwnd,_):
+        nonlocal found
+        if u.IsWindowVisible(hwnd):
+            title=ctypes.create_unicode_buffer(512)
+            u.GetWindowTextW(hwnd,title,len(title))
+            if marker in title.value and browser_window_pid(hwnd):
+                found=True;return False
+        return True
+    ok=u.EnumWindows(cb,0)
+    return {"marker_any_visible_browser":found if (ok or found) else None,
+            "any_browser_foreground":bool(browser_window_pid(u.GetForegroundWindow()))}
 
 
 def run(exe,root,warm):
@@ -157,13 +180,17 @@ def run(exe,root,warm):
                         part={"functionCall":{"id":"browser-open","name":"semantic_action","args":{
                             "intent":"open_url","target":target,"expected_effect":"Open the requested local test webpage"}}}
                     elif stage==1:
-                        status=None
+                        receipt={}
                         for msg in messages:
                             for p in msg.get("parts",[]):
                                 fr=p.get("functionResponse",{})
                                 if fr.get("id")=="browser-open":
-                                    status=fr.get("response",{}).get("result",{}).get("status")
+                                    receipt=fr.get("response",{}).get("result",{})
+                        status=receipt.get("status")
+                        verdict=receipt.get("verdict")
+                        kind=next(iter(verdict),None) if isinstance(verdict,dict) else None
                         report["engine_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                        report["engine_verdict"]=kind if kind in {"confirmed","contradicted","uncertain"} else None
                         if status not in {"verified","executed","applied_unverified"}:
                             self.send_error(409);return
                         # A native dispatch receipt alone is not page success.
@@ -254,6 +281,7 @@ def run(exe,root,warm):
         final_pid=browser_pid(nonce)
         report["browser_title_verified"]=bool(final_pid)
         report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
+        report.update(target_visibility(nonce))
         if started_at is not None and page_received_at is not None and page_received_at>=started_at:
             report["first_effect_ms"]=round((page_received_at-started_at)*1000)
         report["prompt_completed"]=result.returncode==0 and stage==2
