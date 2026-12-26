@@ -23,7 +23,7 @@ STROKES = [((80,80),(220,80)), ((110,120),(110,150)),
            ((80,210),(220,210))]
 
 
-def run(exe, root, gemini_grid=False, responses_wire=False):
+def run(exe, root, gemini_grid=False, responses_wire=False, anthropic_wire=False):
     nonce=secrets.token_hex(6)
     title=f"JayFlow Synthetic Canvas {nonce}"
     env=local_env(root)
@@ -99,7 +99,7 @@ $g.Dispose();$bmp.Dispose()
 """,encoding="utf-8")
     report={"scope":"scripted_model_native_drawing_canvas","real_model_test":"NOT_RUN",
             "fixture_ready":False,"owner_verified":False,"prompt_reached_provider":False,
-            "provider_dialect":"gemini_http_grid" if gemini_grid else "openai_responses" if responses_wire else "openai_compat",
+            "provider_dialect":"gemini_http_grid" if gemini_grid else "openai_responses" if responses_wire else "anthropic_messages" if anthropic_wire else "openai_compat",
             "steps":[],"prompt_completed":False,"owner_stopped":False}
     owner=form=server=None
     lock=threading.Lock()
@@ -137,6 +137,11 @@ $g.Dispose();$bmp.Dispose()
                     fr=part.get("functionResponse",{})
                     if fr.get("id")==ident and fr.get("name")=="drag":
                         data=fr.get("response",{}).get("result")
+            elif anthropic_wire and isinstance(msg.get("content"),list):
+                for part in msg["content"]:
+                    if part.get("type")=="tool_result" and part.get("tool_use_id")==ident:
+                        val=part.get("content","")
+                        data=json.loads(val) if isinstance(val,str) else val
             elif responses_wire and msg.get("type")=="function_call_output" and msg.get("call_id")==ident:
                 val=msg.get("output","")
                 data=json.loads(val) if isinstance(val,str) else val
@@ -162,7 +167,7 @@ $g.Dispose();$bmp.Dispose()
             nonlocal stage
             try:
                 size=int(self.headers.get("Content-Length","0"))
-                expected_path="/v1beta/models/fixture-model:generateContent" if gemini_grid else "/v1/responses" if responses_wire else "/v1/chat/completions"
+                expected_path="/v1beta/models/fixture-model:generateContent" if gemini_grid else "/v1/responses" if responses_wire else "/v1/messages" if anthropic_wire else "/v1/chat/completions"
                 if self.path!=expected_path or not 0<size<=12*1024*1024:
                     self.send_error(400);return
                 body=json.loads(self.rfile.read(size))
@@ -200,6 +205,19 @@ $g.Dispose();$bmp.Dispose()
                         if (len(previous)!=1 or previous[0].get("name")!="drag" or
                             json.loads(previous[0].get("arguments","{}"))!={"from":norm(STROKES[stage-1][0]),"to":norm(STROKES[stage-1][1])} or
                             len(opaque)!=1 or opaque[0].get("encrypted_content")!=f"fixture-opaque-{stage}"):
+                            self.send_error(400);return
+                elif anthropic_wire:
+                    messages=body.get("messages",[])
+                    names={x.get("name") for x in body.get("tools",[])}
+                    if self.headers.get("anthropic-version")!="2023-06-01":
+                        self.send_error(400);return
+                    if stage:
+                        parts=[x for msg in messages if isinstance(msg.get("content"),list) for x in msg["content"]]
+                        previous=[x for x in parts if x.get("type")=="tool_use" and x.get("id")==f"stroke-{stage}"]
+                        signed=[x for x in parts if x.get("type")=="thinking" and x.get("signature")==f"fixture-signature-{stage}"]
+                        if (len(previous)!=1 or previous[0].get("name")!="drag" or
+                            previous[0].get("input")!={"from":norm(STROKES[stage-1][0]),"to":norm(STROKES[stage-1][1])} or
+                            len(signed)!=1 or signed[0].get("thinking")!="fixture-reasoning"):
                             self.send_error(400);return
                 else:
                     messages=body.get("messages",[])
@@ -244,6 +262,20 @@ $g.Dispose();$bmp.Dispose()
                         records.append({"type":"response.completed"})
                         wire="".join("data: "+json.dumps(x)+"\n\n" for x in records).encode()
                         content_type="text/event-stream"
+                    elif anthropic_wire:
+                        if reason=="stop":
+                            records=[{"type":"content_block_start","index":0,"content_block":{"type":"text","text":delta["content"]}},
+                                     {"type":"content_block_stop","index":0}]
+                        else:
+                            records=[
+                                {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"fixture-reasoning","signature":f"fixture-signature-{stage}"}},
+                                {"type":"content_block_stop","index":0},
+                                {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":f"stroke-{stage}","name":"drag","input":args}},
+                                {"type":"content_block_stop","index":1}
+                            ]
+                        records.append({"type":"message_stop"})
+                        wire="".join("data: "+json.dumps(x)+"\n\n" for x in records).encode()
+                        content_type="text/event-stream"
                     else:
                         chunks=[{"choices":[{"index":0,"delta":delta,"finish_reason":None}]},
                                 {"choices":[{"index":0,"delta":{},"finish_reason":reason}]}]
@@ -267,7 +299,7 @@ $g.Dispose();$bmp.Dispose()
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         cfg=root/"stub.toml"
-        dialect="gemini-http" if gemini_grid else "openai-responses" if responses_wire else "openai-compat"
+        dialect="gemini-http" if gemini_grid else "openai-responses" if responses_wire else "anthropic" if anthropic_wire else "openai-compat"
         version="v1beta" if gemini_grid else "v1"
         cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "{dialect}"\nendpoint = "http://127.0.0.1:{server.server_address[1]}/{version}"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
         if responses_wire:
@@ -315,4 +347,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-draw-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),gemini_grid="--gemini-grid" in sys.argv[2:],responses_wire="--responses" in sys.argv[2:]):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),gemini_grid="--gemini-grid" in sys.argv[2:],responses_wire="--responses" in sys.argv[2:],anthropic_wire="--anthropic" in sys.argv[2:]):raise SystemExit(2)

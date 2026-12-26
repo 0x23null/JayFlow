@@ -123,6 +123,10 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --responses
+      - name: Verify actual native ink through Anthropic Messages wire (local stub)
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --anthropic
       - name: Probe actual Microsoft Paint drawing (scripted wire; BLOCKED if Paint unavailable)
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
