@@ -119,6 +119,12 @@ try {{
                             if fr.get("id")=="fixture-click":result=fr.get("response",{}).get("result",{})
                     status=result.get("status")
                     report["engine_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                    reason=str(result.get("reason",""))
+                    known=("WindowIdentity","Excluded","Root","Walker","Budget","ProtectionUnknown","ControlType","Availability","Process","LabelRead","Ambiguous","Bounds","RuntimeIdentity","Traversal","NotFound","HitMismatch","HelperUnsupported","HelperTimeout","HelperQueryFailed","HelperNoValue","HelperFocusChanged","HelperAccessDenied")
+                    report["named_failure_category"]=next((k for k in known if "NamedButton:"+k in reason),None)
+                    if report["named_failure_category"] is None and status not in {"verified","executed"}:
+                        lower=reason.casefold()
+                        report["named_failure_category"]=next((k for k in ("stale_target","policy_denied","preflight_unavailable","helper","unavailable","deadline") if k in lower),"other")
                     part={"text":"Fixture action checked."}
                 else:self.send_error(409);return
                 calls+=1
