@@ -169,12 +169,15 @@ foreach($type in @([System.Windows.Automation.ControlType]::Document,[System.Win
         return False
 
 
-def exact_tab_state(identity,nonce,opened):
+def exact_tab_state(identity,nonce,opened,diagnostics=None):
     """Read only exact nonce tabs in the same foreground, test-owned HWND.
     Before: original selected, target absent. After: original unselected,
     target selected. A same-PID window or a page GET alone cannot pass."""
-    if not identity or foreground_browser_identity()!=identity:return False
-    if not nonce or not all(c in "0123456789abcdef" for c in nonce):return False
+    def note(code):
+        if diagnostics is not None:diagnostics["tab_selection_oracle"]=code
+        return False
+    if not identity or foreground_browser_identity()!=identity:return note("foreground_changed")
+    if not nonce or not all(c in "0123456789abcdef" for c in nonce):return note("invalid_nonce")
     script=f"""
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
@@ -186,21 +189,37 @@ function CheckTab([string]$marker,[bool]$present,[bool]$selected){{
  $name=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$marker)
  $condition=[System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$control))
  $tabs=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
- if(!$present){{return ($tabs.Count -eq 0)}}
- if($tabs.Count -ne 1){{return $false}}
+ if(!$present){{if($tabs.Count -eq 0){{return 'ok'}};return 'unexpected_present'}}
+ if($tabs.Count -eq 0){{return 'missing'}}
+ if($tabs.Count -ne 1){{return 'duplicate'}}
  $el=$tabs.Item(0)
- if($el.Current.IsOffscreen -or $el.Current.ProcessId -ne {identity[1]}){{return $false}}
+ if($el.Current.ProcessId -ne {identity[1]}){{return 'pid'}}
+ if($el.Current.IsOffscreen){{return 'offscreen'}}
  $pattern=$null
- if(-not $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)){{return $false}}
- return ($pattern.Current.IsSelected -eq $selected)
+ if(-not $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)){{return 'no_selection_pattern'}}
+ if($pattern.Current.IsSelected -ne $selected){{return 'selection'}}
+ return 'ok'
 }}
-if((CheckTab 'JayFlow Staging Page {nonce}' $true ${'false' if opened else 'true'}) -and (CheckTab 'JayFlow Local Page {nonce}' ${'true' if opened else 'false'} $true)){{[Console]::Write('1')}}
+for($i=0;$i -lt {5 if opened else 1};$i++){{
+ $old=CheckTab 'JayFlow Staging Page {nonce}' $true ${'false' if opened else 'true'}
+ $new=CheckTab 'JayFlow Local Page {nonce}' ${'true' if opened else 'false'} $true
+ if($old -eq 'ok' -and $new -eq 'ok'){{break}}
+ if($i -lt {4 if opened else 0}){{Start-Sleep -Milliseconds 150}}
+}}
+[Console]::Write($old+':'+$new)
 """
     try:
         result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
             stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,encoding="utf-8",errors="replace")
-        return result.returncode==0 and result.stdout.strip()=="1" and foreground_browser_identity()==identity
-    except (OSError,subprocess.TimeoutExpired):return False
+        if result.returncode!=0:return note("uia_error")
+        if foreground_browser_identity()!=identity:return note("foreground_changed")
+        code=result.stdout.strip()
+        allowed={"ok","unexpected_present","missing","duplicate","pid","offscreen","no_selection_pattern","selection"}
+        pieces=code.split(":")
+        if len(pieces)!=2 or not all(p in allowed for p in pieces):return note("invalid_oracle_output")
+        if diagnostics is not None:diagnostics["tab_selection_oracle"]=code
+        return code=="ok:ok"
+    except (OSError,subprocess.TimeoutExpired):return note("uia_timeout_or_error")
 
 
 def foreground_browser_identity():
@@ -551,7 +570,7 @@ probe();
                             if not report["browser_marker_verified"]:
                                 self.send_error(409);return
                             if new_tab:
-                                report["new_tab_and_original_preserved"]=exact_tab_state(staging_identity,nonce,True)
+                                report["new_tab_and_original_preserved"]=exact_tab_state(staging_identity,nonce,True,report)
                                 if not report["new_tab_and_original_preserved"]:
                                     self.send_error(409);return
                             stage=2;part={"text":"The local link opened in the existing browser."}
@@ -784,7 +803,7 @@ probe();
         report["browser_marker_verified"]=bool(final_pid and (not isolated or foreground_browser_identity()==staging_identity))
         report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
         if new_tab:
-            report["new_tab_and_original_preserved"]=bool(report.get("new_tab_and_original_preserved") and exact_tab_state(staging_identity,nonce,True))
+            report["new_tab_and_original_preserved"]=bool(report.get("new_tab_and_original_preserved") and exact_tab_state(staging_identity,nonce,True,report))
         report.update(target_visibility(nonce))
         if started_at is not None and page_received_at is not None and page_received_at>=started_at:
             report["first_effect_ms"]=round((page_received_at-started_at)*1000)
