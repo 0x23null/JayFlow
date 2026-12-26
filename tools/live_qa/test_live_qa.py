@@ -788,7 +788,9 @@ class RunnerHelperTests(unittest.TestCase):
 
     def test_canvas_fixture_script_uses_lockbits_cells_all_edges_and_dpi(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-canvas-") as tmp:
-            script = _build_canvas_fixture_script("Canvas", Path(tmp) / "ink.json")
+            script = _build_canvas_fixture_script(
+                "Canvas", Path(tmp) / "ink.json", geom_file=Path(tmp) / "geom.json"
+            )
             self.assertIn("SetProcessDpiAwarenessContext", script)
             self.assertIn("JayFlowCanvasMetrics", script)
             self.assertIn("LockBits", script)
@@ -798,6 +800,8 @@ class RunnerHelperTests(unittest.TestCase):
             self.assertNotIn("unsafe", script)
             self.assertIn("x < 6 || x >= w - 6 || y < 6 || y >= h - 6", script)
             self.assertIn("inkCells", script)
+            self.assertIn("$utf8); CountInk", script)
+            self.assertNotIn("$utf8) CountInk", script)
 
     def test_trial_validates_failure_stage_pause_cause_and_scrubs_secrets(self) -> None:
         rec = _trial(

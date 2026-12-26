@@ -703,7 +703,7 @@ def _wait_fixture_ready(
     focus: Path,
     field: Path,
     *,
-    timeout_s: float = 15.0,
+    timeout_s: float = 30.0,
     deadline: float | None = None,
 ) -> bool:
     budget = _remaining_budget(deadline, timeout_s)
@@ -730,7 +730,7 @@ def _build_canvas_fixture_script(
   $pt = $canvas.PointToScreen([Drawing.Point]::new(0,0))
   $v = [Windows.Forms.SystemInformation]::VirtualScreen
   $geom = @{{x=$pt.X;y=$pt.Y;w=$canvas.Width;h=$canvas.Height;vx=$v.X;vy=$v.Y;vw=$v.Width;vh=$v.Height}}
-  [IO.File]::WriteAllText('{geom_path}', ($geom | ConvertTo-Json -Compress), $utf8)"""
+  [IO.File]::WriteAllText('{geom_path}', ($geom | ConvertTo-Json -Compress), $utf8);"""
     return f"""
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -1147,7 +1147,7 @@ def _run_deskdive_trial(
                 title = f"JayFlow Live G4 {nonce}"
                 proc, marker, geom_file = _spawn_canvas_fixture(root, fixture_env, title)
                 forms.append(proc)
-                wait_end = time.monotonic() + _remaining_budget(deadline, 15.0)
+                wait_end = time.monotonic() + _remaining_budget(deadline, 30.0)
                 ready = False
                 while time.monotonic() < wait_end:
                     if _active_title(title) and marker.exists() and geom_file.exists():
