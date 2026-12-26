@@ -105,7 +105,18 @@ def test(candidate, root):
             status=deskdive_status(res)
             entry["engine_status"]=status
             entry["request_ack"]=not res.get("isError",False) and status in {"executed","verified","applied_unverified"}
+            metadata=res.get("structuredContent",{})
+            if isinstance(metadata,dict):
+                code=metadata.get("code")
+                # Report only known protocol tokens, not arbitrary engine/app text.
+                allowed={"confirmation_unavailable","input_unavailable","policy_denied","policy_unavailable","stale_target","entry_evidence_required","protected_entry","preflight_unavailable","observation_expired","stale_context"}
+                entry["engine_code"]=code if code in allowed else "not_reported"
+                entry["review_required"]=metadata.get("review_required") is True or status=="reviewing"
+                if isinstance(metadata.get("executed"),bool): entry["engine_declared_executed"]=metadata["executed"]
             if not entry["request_ack"]:
+                # Observe final fixture state, but never retry/continue on refusal.
+                entry["field_readback"]=read_file(marker)==want
+                entry["focus_after"]=active_title_matches(title) and read_file(focus)=="focused"
                 entry["blocked"]="action refused or needs review"
                 break
             for _ in range(12):

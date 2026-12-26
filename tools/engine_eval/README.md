@@ -64,3 +64,11 @@ by the fixture. Each step requires fresh target observation, actual foreground
 and focused fixture control, accepted action, independent exact field readback
 and retained focus. A review, refusal, wrong content or lost scope stops;
 no approvals overridden, real model/task acceptance remains NOT_RUN.
+
+First input run 51867672366 (`0e0a4aa`) proved both text steps, including
+Vietnamese Unicode, with independent native readback and engine verified
+status. Return failed at step 3. The pinned Standard policy classifies
+single Return as requiring local confirmation, and headless review cannot
+be approved. Capture the actual bounded protocol code on the follow-up,
+plus the final independent fixture state even on refusal. Never retry after
+refusal or auto-approve. No full task or provider acceptance yet.
