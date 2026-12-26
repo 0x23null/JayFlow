@@ -132,7 +132,6 @@ jobs:
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive
       - name: Verify named native button exact positive and safe refusals in owned WinForms
-        continue-on-error: true
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         shell: pwsh
