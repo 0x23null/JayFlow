@@ -16,38 +16,60 @@ COUNTERS=("unique","duplicate_a","duplicate_b","disabled","hidden")
 def run(exe,root,case):
     nonce=secrets.token_hex(6)
     title="JayFlow Named Button Fixture "+nonce
-    marker=root/"clicks.json";script=root/"buttons.ps1"
+    marker=root/"clicks.json";script=root/"buttons.ps1";stage_file=root/"fixture-stage.txt";errors=root/"fixture-errors.txt"
     esc=lambda p:str(p).replace("'","''")
+    # Use ordinary compiled WinForms events rather than PowerShell closure scope.
+    # Synthetic fixture only: all click counters are fixed non-user data.
     script.write_text(f"""
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$form=New-Object Windows.Forms.Form
-$form.Text='{title}'
-$form.ClientSize=[Drawing.Size]::new(500,320)
-$form.StartPosition='CenterScreen'
-$form.TopMost=$true
-$form.AutoScaleMode=[Windows.Forms.AutoScaleMode]::None
-$state=@{{unique=0;duplicate_a=0;duplicate_b=0;disabled=0;hidden=0}}
-$marker='{esc(marker)}'
-$utf8=[Text.UTF8Encoding]::new($false)
-function ReportClicks {{[IO.File]::WriteAllText($marker,($state|ConvertTo-Json -Compress),$utf8)}}
-$spec=@(
- @('unique','QA Unique',30,30,$true,$true),
- @('duplicate_a','QA Duplicate',30,90,$true,$true),
- @('duplicate_b','QA Duplicate',240,90,$true,$true),
- @('disabled','QA Disabled',30,150,$false,$true),
- @('hidden','QA Hidden',30,210,$true,$false))
-foreach($s in $spec) {{
- $b=New-Object Windows.Forms.Button
- $b.Name=$s[0];$b.AccessibleName=$s[1];$b.Text=$s[1]
- $b.Location=[Drawing.Point]::new($s[2],$s[3])
- $b.Size=[Drawing.Size]::new(170,40)
- $b.Enabled=$s[4];$b.Visible=$s[5]
- $b.Add_Click({{param($sender,$args);$state[$sender.Name]++;$sender.BackColor=[Drawing.Color]::LightGreen;$sender.UseVisualStyleBackColor=$false;$sender.Refresh();ReportClicks}})
- $form.Controls.Add($b)
+$ErrorActionPreference='Stop'
+[IO.File]::WriteAllText('{esc(stage_file)}','started')
+try {{
+ Add-Type -AssemblyName System.Windows.Forms
+ Add-Type -AssemblyName System.Drawing
+ Add-Type -ReferencedAssemblies @('System.Windows.Forms.dll','System.Drawing.dll') -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Drawing;
+using System.Windows.Forms;
+using System.Collections.Generic;
+public static class JFNamedFixture {{
+ public static void Run(string title,string output,string stage) {{
+  var state=new Dictionary<string,int>{{{{"unique",0}},{{"duplicate_a",0}},{{"duplicate_b",0}},{{"disabled",0}},{{"hidden",0}}}};
+  Action report=delegate {{
+   var b=new StringBuilder("{{");
+   bool first=true;
+   foreach(var pair in state) {{ if(!first)b.Append(",");first=false;b.Append('"').Append(pair.Key).Append('"').Append(':').Append(pair.Value); }}
+   b.Append("}}"); File.WriteAllText(output,b.ToString(),new UTF8Encoding(false));
+  }};
+  using(var form=new Form()) {{
+   form.Text=title;form.ClientSize=new Size(500,320);
+   form.StartPosition=FormStartPosition.CenterScreen;form.TopMost=true;form.AutoScaleMode=AutoScaleMode.None;
+   Action<string,string,int,int,bool,bool> add=delegate(string id,string text,int x,int y,bool enabled,bool visible) {{
+    var btn=new Button();btn.Name=id;btn.Text=text;btn.AccessibleName=text;
+    btn.Location=new Point(x,y);btn.Size=new Size(170,40);btn.Enabled=enabled;btn.Visible=visible;
+    btn.Click+=delegate {{state[id]++;btn.UseVisualStyleBackColor=false;btn.BackColor=Color.LightGreen;btn.Refresh();report();}};
+    form.Controls.Add(btn);
+   }};
+   add("unique","QA Unique",30,30,true,true);
+   add("duplicate_a","QA Duplicate",30,90,true,true);
+   add("duplicate_b","QA Duplicate",240,90,true,true);
+   add("disabled","QA Disabled",30,150,false,true);
+   add("hidden","QA Hidden",30,210,true,false);
+   File.WriteAllText(stage,"controls_ready");
+   form.Shown+=delegate {{form.Activate();report();File.WriteAllText(stage,"shown");}};
+   Application.Run(form);
+  }}
+ }}
 }}
-$form.Add_Shown({{$form.Activate();ReportClicks}})
-[void]$form.ShowDialog()
+'@
+ [IO.File]::WriteAllText('{esc(stage_file)}','compiled')
+ [JFNamedFixture]::Run('{title}','{esc(marker)}','{esc(stage_file)}')
+}} catch {{
+ [IO.File]::WriteAllText('{esc(stage_file)}','fixture_error')
+ [Console]::Error.WriteLine($_.Exception.GetType().Name)
+ exit 2
+}}
 """,encoding="utf-8")
     report={"route":"owned_winforms_named_button","case":case,
             "real_model_test":"NOT_RUN","fixture_ready":False,"owner_verified":False,
@@ -103,13 +125,28 @@ $form.Add_Shown({{$form.Activate();ReportClicks}})
                 self.send_header("Content-Length",str(len(wire)));self.end_headers();self.wfile.write(wire)
             except (ValueError,OSError,TypeError,KeyError,AttributeError):self.send_error(400)
     env=local_env(root)
+    fixture_env={k:v for k,v in os.environ.items() if k.upper() in {
+        "SYSTEMROOT","WINDIR","PATH","PATHEXT","COMSPEC","SYSTEMDRIVE","NUMBER_OF_PROCESSORS","PROCESSOR_ARCHITECTURE",
+        "USERNAME","USERDOMAIN","SESSIONNAME","OS","HOME","USERPROFILE","APPDATA","LOCALAPPDATA","TEMP","TMP","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432"}}
     try:
-        form=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(script)],
-                              cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        with errors.open("wb") as err:
+            form=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(script)],
+                                  cwd=root,env=fixture_env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=err,
+                                  creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         for _ in range(40):
             if owned() and exact():report["fixture_ready"]=True;break
+            if form.poll() is not None:break
             time.sleep(.5)
-        if not report["fixture_ready"]:return False
+        if not report["fixture_ready"]:
+            report["fixture_process_exit"]=form.poll()
+            report["fixture_foreground_owned"]=owned()
+            report["fixture_marker_exists"]=marker.is_file()
+            report["fixture_counts_valid"]=counts() is not None
+            try:
+                stage=stage_file.read_text(encoding="utf-8-sig").strip()
+                report["fixture_stage"]=stage if stage in {"started","compiled","controls_ready","shown","fixture_error"} else "other"
+            except (OSError,UnicodeError):report["fixture_stage"]="unavailable"
+            return False
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         cfg=root/"fixture.toml"
