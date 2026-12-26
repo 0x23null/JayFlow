@@ -213,6 +213,11 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/browser_pipeline_smoke.py engine/target/debug/deskdive.exe --warm-link
+      - name: Verify new-tab link preserves exact original tab in owned browser
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/browser_pipeline_smoke.py engine/target/debug/deskdive.exe --warm-new-tab-link
   optimized-portable-size:
     needs: windows-native-build
     # Size/portable evidence remains useful if a qualified browser goal fails.
