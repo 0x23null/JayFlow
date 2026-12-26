@@ -22,6 +22,7 @@ import time
 
 from desktop_smoke import local_env, terminate
 from model_pipeline_smoke import daemon_status
+from wire_frame_probe import frame_receipt
 
 W,H=360,240
 ANCHORS=[(15,15,(215,35,131)),(345,15,(26,194,111)),
@@ -249,6 +250,7 @@ def run(exe,root,dog=False):
     paint=owner=server=None;stage=0;geometry=None;surface=None
     dog_baseline=None;baseline_candidate=None;baseline_geometry=None
     recovery_stage=None;recovery_observation=None
+    previous_frame=None
     lock=threading.Lock()
 
     def observe(n):
@@ -292,7 +294,7 @@ def run(exe,root,dog=False):
     class Model(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_POST(self):
-            nonlocal stage,recovery_stage,recovery_observation
+            nonlocal stage,recovery_stage,recovery_observation,previous_frame
             try:
                 size=int(self.headers.get("Content-Length","0"))
                 if self.path!="/v1beta/models/fixture-model:generateContent" or not 0<size<=12*1024*1024:
@@ -302,6 +304,10 @@ def run(exe,root,dog=False):
                 if nonce not in json.dumps(messages) or not any(d.get("name")=="drag" for d in declarations):
                     self.send_error(400);return
                 with lock:
+                    previous_frame, category, latest=frame_receipt(messages,previous_frame)
+                    report.setdefault("gemini_frame_receipts",[]).append(category)
+                    if not latest:
+                        self.send_error(409);return
                     def result_for(ident):
                         for msg in messages:
                             for part in msg.get("parts",[]):
