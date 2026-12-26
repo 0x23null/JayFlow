@@ -1,0 +1,230 @@
+"""Actual native mouse drawing via a scripted model; no key or real model.
+
+Independent WinForms bitmap and native down/move/up event evidence distinguish
+a true failed drag from ink that the engine's progress heuristic ignores.
+Only a disposable synthetic canvas, never the operator's desktop.
+"""
+import http.server
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from desktop_smoke import local_env, terminate
+from model_pipeline_smoke import active_title, daemon_status, read_text
+
+STROKES = [((80,80),(220,80)), ((110,120),(110,150)),
+           ((160,120),(160,150)), ((210,120),(210,150)),
+           ((80,210),(220,210))]
+
+
+def run(exe, root):
+    nonce=secrets.token_hex(6)
+    title=f"JayFlow Synthetic Canvas {nonce}"
+    env=local_env(root)
+    marker=root/"ink.json"; geom=root/"geometry.json"; script=root/"canvas.ps1"
+    esc=lambda p:str(p).replace("'","''")
+    script.write_text(f"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class Dpi {{ [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value); }}
+'@
+[void][Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
+$form=New-Object Windows.Forms.Form
+$form.Text='{title}'
+$form.ClientSize=New-Object Drawing.Size(620,340)
+$form.StartPosition='CenterScreen';$form.TopMost=$true
+$canvas=New-Object Windows.Forms.Panel
+$canvas.Dock='Fill';$canvas.BackColor=[Drawing.Color]::White
+$form.Controls.Add($canvas)
+$bmp=New-Object Drawing.Bitmap(620,340)
+$g=[Drawing.Graphics]::FromImage($bmp)
+$g.Clear([Drawing.Color]::White)
+$state=@{{down=0;up=0;moves=0;dragging=$false;x=0;y=0}}
+$midpoints=@(@(150,80),@(110,135),@(160,135),@(210,135),@(150,210))
+$utf8=[System.Text.UTF8Encoding]::new($false)
+$markerPath='{esc(marker)}'
+function InkNear($x,$y) {{
+  for($dx=-3;$dx -le 3;$dx++) {{
+    for($dy=-3;$dy -le 3;$dy++) {{
+      $p=$bmp.GetPixel($x+$dx,$y+$dy)
+      if ($p.R -lt 180 -and $p.G -lt 180 -and $p.B -lt 180) {{ return $true }}
+    }}
+  }}
+  return $false
+}}
+function ReportInk {{
+  $results=@()
+  foreach($pt in $midpoints) {{ $results += (InkNear $pt[0] $pt[1]) }}
+  $report=@{{down=$state.down;up=$state.up;moves=$state.moves;ink=$results;stray=(InkNear 300 250)}}
+  [IO.File]::WriteAllText($markerPath,($report|ConvertTo-Json -Compress),$utf8)
+}}
+$canvas.Add_Paint({{param($sender,$eventArgs);$eventArgs.Graphics.DrawImageUnscaled($bmp,0,0)}})
+$canvas.Add_MouseDown({{param($sender,$e)
+ if($e.Button -ne [Windows.Forms.MouseButtons]::Left){{return}}
+ $state.down++;$state.dragging=$true;$state.x=$e.X;$state.y=$e.Y
+}})
+$canvas.Add_MouseMove({{param($sender,$e)
+ if(!$state.dragging -or $e.Button -ne [Windows.Forms.MouseButtons]::Left){{return}}
+ $state.moves++
+ $pen=New-Object Drawing.Pen([Drawing.Color]::Black,1)
+ $g.DrawLine($pen,$state.x,$state.y,$e.X,$e.Y);$pen.Dispose()
+ $state.x=$e.X;$state.y=$e.Y;$canvas.Invalidate()
+}})
+$canvas.Add_MouseUp({{param($sender,$e)
+ if(!$state.dragging){{return}}
+ $pen=New-Object Drawing.Pen([Drawing.Color]::Black,1)
+ $g.DrawLine($pen,$state.x,$state.y,$e.X,$e.Y);$pen.Dispose()
+ $state.up++;$state.dragging=$false;$canvas.Invalidate();$canvas.Update()
+ ReportInk
+}})
+$form.Add_Shown({{
+ $form.Activate()
+ $pt=$canvas.PointToScreen([Drawing.Point]::new(0,0))
+ $v=[Windows.Forms.SystemInformation]::VirtualScreen
+ $geometry=@{{x=$pt.X;y=$pt.Y;w=$canvas.Width;h=$canvas.Height;vx=$v.X;vy=$v.Y;vw=$v.Width;vh=$v.Height;monitors=[Windows.Forms.Screen]::AllScreens.Count}}
+ [IO.File]::WriteAllText('{esc(geom)}',($geometry|ConvertTo-Json -Compress),$utf8)
+ ReportInk
+}})
+[void]$form.ShowDialog()
+$g.Dispose();$bmp.Dispose()
+""",encoding="utf-8")
+    report={"scope":"scripted_model_native_drawing_canvas","real_model_test":"NOT_RUN",
+            "fixture_ready":False,"owner_verified":False,"prompt_reached_provider":False,
+            "steps":[],"prompt_completed":False,"owner_stopped":False}
+    owner=form=server=None
+    lock=threading.Lock()
+    stage=0;geometry=None
+
+    def ink():
+        try:
+            value=json.loads(read_text(marker) or "")
+            if len(value.get("ink",[]))==len(STROKES): return value
+        except (ValueError,TypeError): pass
+        return {}
+
+    def exact(n):
+        value=ink()
+        return (value.get("down")==n and value.get("up")==n
+                and value.get("moves",0)>=n
+                and value.get("ink")==[i<n for i in range(len(STROKES))]
+                and value.get("stray") is False)
+
+    def norm(point):
+        x,y=point
+        g=geometry
+        if not 0<x<g["w"]-1 or not 0<y<g["h"]-1:raise ValueError("outside canvas")
+        return {"point":{"x":(g["x"]+x-g["vx"])/(g["vw"]-1),
+                         "y":(g["y"]+y-g["vy"])/(g["vh"]-1)}}
+
+    def receipt(messages,ident):
+        for msg in messages:
+            if msg.get("role")=="tool" and msg.get("tool_call_id")==ident:
+                val=msg.get("content","")
+                data=json.loads(val) if isinstance(val,str) else val
+                if isinstance(data,dict):
+                    status=data.get("status")
+                    return status if status in {"verified","executed","applied_unverified","failed","nack","planned"} else "unknown"
+        return "missing"
+
+    class Model(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*_):pass
+
+        def do_POST(self):
+            nonlocal stage
+            try:
+                size=int(self.headers.get("Content-Length","0"))
+                if self.path!="/v1/chat/completions" or not 0<size<=12*1024*1024:
+                    self.send_error(400);return
+                body=json.loads(self.rfile.read(size));messages=body.get("messages",[])
+                names={x.get("function",{}).get("name") for x in body.get("tools",[])}
+                with lock:
+                    if nonce not in json.dumps(messages) or "drag" not in names:
+                        self.send_error(400);return
+                    report["prompt_reached_provider"]=True
+                    if stage:
+                        token=receipt(messages,f"stroke-{stage}")
+                        entry={"step":stage,"engine_status":token,"native_ink_exact":exact(stage),
+                               "fixture_foreground":active_title(title)}
+                        report["steps"].append(entry)
+                        if token not in {"verified","executed","applied_unverified"} or not entry["native_ink_exact"] or not entry["fixture_foreground"]:
+                            self.send_error(409);return
+                    if stage==len(STROKES):
+                        delta={"content":"Synthetic drawing task complete."};reason="stop";stage+=1
+                    else:
+                        if not active_title(title) or not exact(stage):
+                            self.send_error(409);return
+                        start,end=STROKES[stage];stage+=1
+                        delta={"tool_calls":[{"index":0,"id":f"stroke-{stage}","type":"function",
+                               "function":{"name":"drag","arguments":json.dumps({"from":norm(start),"to":norm(end)})}}]}
+                        reason="tool_calls"
+                    chunks=[{"choices":[{"index":0,"delta":delta,"finish_reason":None}]},
+                            {"choices":[{"index":0,"delta":{},"finish_reason":reason}]}]
+                    wire=("".join("data: "+json.dumps(c)+"\n\n" for c in chunks)+"data: [DONE]\n\n").encode()
+                self.send_response(200);self.send_header("Content-Type","text/event-stream");self.send_header("Content-Length",str(len(wire)));self.end_headers();self.wfile.write(wire)
+            except (ValueError,OSError,TypeError,KeyError,IndexError):
+                self.send_error(400)
+
+    try:
+        form=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(script)],
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(30):
+            if active_title(title) and exact(0):
+                try:geometry=json.loads(read_text(geom) or "")
+                except ValueError:pass
+                if geometry and geometry.get("monitors")==1 and geometry["w"]>=400 and geometry["h"]>=260:
+                    report["fixture_ready"]=True;break
+            time.sleep(.5)
+        if not report["fixture_ready"]:raise RuntimeError("Canvas fixture not ready")
+        server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        cfg=root/"stub.toml"
+        cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "openai-compat"\nendpoint = "http://127.0.0.1:{server.server_address[1]}/v1"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
+        owner=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,
+                               stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(40):
+            if owner.poll() is not None:break
+            try:
+                status=daemon_status(exe,root,env)
+                sup=(status.get("session") or {}).get("supervision") or {}
+                report["owner_verified"]=(status.get("instance") or {}).get("pid")==owner.pid and sup.get("hud_visible") is True and (sup.get("review") or {}).get("review_policy")=="standard"
+                if report["owner_verified"]:break
+            except (OSError,ValueError,subprocess.TimeoutExpired):pass
+            time.sleep(.5)
+        if not report["owner_verified"] or not active_title(title):raise RuntimeError("Owner or canvas unavailable")
+        result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",f"Draw the five simple test strokes on the synthetic canvas. Fixture {nonce}."],
+                              cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
+        report["prompt_completed"]=result.returncode==0 and stage==len(STROKES)+1
+        report["ink_final"]=ink()
+        report["all_ink_exact"]=exact(len(STROKES))
+        status=daemon_status(exe,root,env)
+        report["pause_observed"]=(status.get("session") or {}).get("state")=="paused"
+        if (status.get("instance") or {}).get("pid")==owner.pid:
+            stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+            if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
+    except (RuntimeError,OSError,ValueError,subprocess.TimeoutExpired) as exc:
+        report["blocked_reason"]=type(exc).__name__
+        report["ink_final"]=ink()
+    finally:
+        terminate(owner);terminate(form)
+        if server:server.shutdown();server.server_close()
+    ok=(all(report.get(k) for k in ("fixture_ready","owner_verified","prompt_reached_provider","prompt_completed","all_ink_exact","owner_stopped"))
+        and len(report["steps"])==len(STROKES) and all(x["native_ink_exact"] and x["fixture_foreground"] and x["engine_status"] in {"verified","executed","applied_unverified"} for x in report["steps"]))
+    report["draw_pipeline"]="VERIFIED_WITH_SCRIPTED_STUB" if ok else "BLOCKED_OR_FAIL"
+    print(json.dumps(report,sort_keys=True));return ok
+
+
+if __name__=="__main__":
+    if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
+        raise SystemExit("Disposable Windows CI only.")
+    with tempfile.TemporaryDirectory(prefix="jayflow-draw-",ignore_cleanup_errors=True) as folder:
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder)):raise SystemExit(2)

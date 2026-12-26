@@ -85,6 +85,10 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/cross_window_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Verify actual native ink from scripted drag actions
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe
   optimized-portable-size:
     needs: windows-native-build
     runs-on: windows-latest
