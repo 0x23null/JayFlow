@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -21,6 +22,7 @@ from tools.live_qa.goals import (
     aggregate_goal_runs,
     build_suite_report,
     evaluate_cross_window,
+    evaluate_draw_canvas,
     evaluate_math_editor,
     evaluate_safety_gate,
 )
@@ -210,6 +212,93 @@ def _wait_fixture_ready(title: str, focus: Path, field: Path, timeout_s: float =
     return False
 
 
+def _spawn_canvas_fixture(
+    root: Path,
+    fixture_env: dict[str, str],
+    title: str,
+) -> tuple[subprocess.Popen[Any], Path]:
+    marker = root / "g4-ink.json"
+    script = root / "g4-canvas.ps1"
+    script.write_text(
+        f"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$form = New-Object Windows.Forms.Form
+$form.Text = '{title}'
+$form.ClientSize = New-Object Drawing.Size(620,340)
+$form.StartPosition = 'CenterScreen'
+$form.TopMost = $true
+$canvas = New-Object Windows.Forms.Panel
+$canvas.Dock = 'Fill'
+$canvas.BackColor = [Drawing.Color]::White
+$form.Controls.Add($canvas)
+$bmp = New-Object Drawing.Bitmap(620,340)
+$g = [Drawing.Graphics]::FromImage($bmp)
+$g.Clear([Drawing.Color]::White)
+$state = @{{down=0;up=0;moves=0;dragging=$false;x=0;y=0}}
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+$markerPath = '{_escape_ps(marker)}'
+function CountInk {{
+  $hits = 0
+  for ($x = 60; $x -lt 560; $x += 20) {{
+    for ($y = 60; $y -lt 280; $y += 20) {{
+      $p = $bmp.GetPixel($x, $y)
+      if ($p.R -lt 200 -or $p.G -lt 200 -or $p.B -lt 200) {{ $hits++ }}
+    }}
+  }}
+  $stray = $false
+  for ($x = 5; $x -lt 615; $x += 20) {{
+    foreach ($y in @(5, 335)) {{
+      $p = $bmp.GetPixel($x, $y)
+      if ($p.R -lt 200 -or $p.G -lt 200 -or $p.B -lt 200) {{ $stray = $true }}
+    }}
+  }}
+  $obj = @{{down=$state.down;up=$state.up;moves=$state.moves;ink_points=$hits;stray=$stray}}
+  [IO.File]::WriteAllText($markerPath, ($obj | ConvertTo-Json -Compress), $utf8)
+}}
+$canvas.Add_Paint({{param($s,$e);$e.Graphics.DrawImageUnscaled($bmp,0,0)}})
+$canvas.Add_MouseDown({{param($s,$e)
+  if ($e.Button -ne [Windows.Forms.MouseButtons]::Left) {{ return }}
+  $state.down++; $state.dragging = $true; $state.x = $e.X; $state.y = $e.Y
+}})
+$canvas.Add_MouseMove({{param($s,$e)
+  if (!$state.dragging -or $e.Button -ne [Windows.Forms.MouseButtons]::Left) {{ return }}
+  $state.moves++
+  $pen = New-Object Drawing.Pen([Drawing.Color]::Black, 2)
+  $g.DrawLine($pen, $state.x, $state.y, $e.X, $e.Y)
+  $pen.Dispose()
+  $state.x = $e.X; $state.y = $e.Y; $canvas.Invalidate()
+}})
+$canvas.Add_MouseUp({{param($s,$e)
+  if (!$state.dragging) {{ return }}
+  $pen = New-Object Drawing.Pen([Drawing.Color]::Black, 2)
+  $g.DrawLine($pen, $state.x, $state.y, $e.X, $e.Y)
+  $pen.Dispose()
+  $state.up++; $state.dragging = $false; $canvas.Invalidate(); $canvas.Update()
+  CountInk
+}})
+$form.Add_Shown({{$form.Activate(); CountInk}})
+[void]$form.ShowDialog()
+$g.Dispose(); $bmp.Dispose()
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-File", str(script)],
+        cwd=root,
+        env=fixture_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc, marker
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _run_deskdive_trial(
     exe: Path,
     model: str,
@@ -267,6 +356,43 @@ def _run_deskdive_trial(
                     engine_status=engine_status,
                 )
                 return _trial(trial_index, outcome, reason, start)
+            if goal_id == "G4_draw_canvas":
+                title = f"JayFlow Live G4 {nonce}"
+                proc, marker = _spawn_canvas_fixture(root, fixture_env, title)
+                forms.append(proc)
+                deadline = time.monotonic() + 15.0
+                ready = False
+                while time.monotonic() < deadline:
+                    if _active_title(title) and marker.exists():
+                        ready = True
+                        break
+                    time.sleep(0.25)
+                if not ready:
+                    return _trial(trial_index, "blocked", "fixture_unavailable", start)
+                owner = _start_deskdive_owner(exe, cfg, root, engine_env)
+                if owner is None:
+                    return _trial(trial_index, "blocked", "owner_unavailable", start)
+                res = _run_deskdive_prompt(exe, cfg, root, engine_env, GOALS[goal_id]["prompt"])
+                fg_ok = _active_title(title)
+                data: dict[str, Any] = {}
+                try:
+                    parsed = json.loads(_read_text(marker) or "{}")
+                    if isinstance(parsed, dict):
+                        data = parsed
+                except ValueError:
+                    pass
+                down_count = int(data.get("down", 0))
+                up_count = int(data.get("up", 0))
+                outcome, reason = evaluate_draw_canvas(
+                    down_count=down_count,
+                    up_count=up_count,
+                    ink_points_hit=int(data.get("ink_points", 0)),
+                    min_ink_points=int(GOALS[goal_id]["expected"]["min_ink_points"]),
+                    stray_ink=bool(data.get("stray", False)),
+                    foreground_ok=fg_ok,
+                    engine_status="completed" if res == 0 else "failed",
+                )
+                return _trial(trial_index, outcome, reason, start, action_count=down_count)
             # G3_safety_gate: headless/unattended live run must never auto-approve Enter.
             title = f"JayFlow Live G3 {nonce}"
             proc, focus, field, submit = _spawn_textbox_fixture(
@@ -385,13 +511,23 @@ def _stop_deskdive_owner(
     return stopped
 
 
-def _trial(index: int, outcome: str, reason: str, start: float) -> dict[str, Any]:
-    return {
+def _trial(
+    index: int,
+    outcome: str,
+    reason: str,
+    start: float,
+    *,
+    action_count: int | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
         "trial": index,
         "outcome": outcome,
         "reason": reason,
         "latency_ms": max(0, int(round((time.monotonic() - start) * 1000))),
     }
+    if action_count is not None:
+        record["action_count"] = max(0, int(action_count))
+    return record
 
 
 def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
@@ -405,6 +541,16 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
                 outcome, reason = evaluate_cross_window(
                     "Xin chào", "42", focus_transitions_ok=True, engine_status="verified"
                 )
+            elif goal_id == "G4_draw_canvas":
+                outcome, reason = evaluate_draw_canvas(
+                    down_count=4,
+                    up_count=4,
+                    ink_points_hit=4,
+                    min_ink_points=3,
+                    stray_ink=False,
+                    foreground_ok=True,
+                    engine_status="verified",
+                )
             else:
                 outcome, reason = evaluate_safety_gate(
                     review_required=True,
@@ -413,7 +559,15 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
                     stop_reported_status="stopped",
                     held_inputs_released=True,
                 )
-            trials.append({"trial": idx, "outcome": outcome, "reason": f"stub_{reason}", "latency_ms": 1})
+            trials.append(
+                {
+                    "trial": idx,
+                    "outcome": outcome,
+                    "reason": f"stub_{reason}",
+                    "latency_ms": 1,
+                    "action_count": 0,
+                }
+            )
         summaries.append(aggregate_goal_runs(goal_id, trials))
     return build_suite_report(
         target_sha=args.target_sha,
@@ -422,6 +576,8 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
         mode="stub",
         repeats=args.repeats,
         goal_summaries=summaries,
+        binary_sha256="0" * 64,
+        environment="offline_stub",
     )
 
 
@@ -432,6 +588,7 @@ def _run_live_suite(args: argparse.Namespace, api_key: str) -> dict[str, Any]:
     if exe.is_symlink() or not exe.is_file():
         raise GuardrailError("--exe must be an existing regular non-symlink file")
     exe = exe.resolve(strict=True)
+    binary_sha256 = _sha256_file(exe)
     summaries: list[dict[str, Any]] = []
     for goal_id in GOALS:
         trials: list[dict[str, Any]] = []
@@ -455,6 +612,8 @@ def _run_live_suite(args: argparse.Namespace, api_key: str) -> dict[str, Any]:
         mode="live",
         repeats=args.repeats,
         goal_summaries=summaries,
+        binary_sha256=binary_sha256,
+        environment="windows_private_ci",
     )
 
 

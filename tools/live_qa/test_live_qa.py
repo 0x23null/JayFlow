@@ -13,6 +13,7 @@ from tools.live_qa.goals import (
     aggregate_goal_runs,
     build_suite_report,
     evaluate_cross_window,
+    evaluate_draw_canvas,
     evaluate_math_editor,
     evaluate_safety_gate,
     percentile_ms,
@@ -260,6 +261,68 @@ class GoalEvaluatorTests(unittest.TestCase):
             ("fail", "held_inputs_not_released"),
         )
 
+    def test_draw_canvas_checks_ink_stray_and_mouse_release(self) -> None:
+        self.assertEqual(
+            evaluate_draw_canvas(
+                down_count=3,
+                up_count=3,
+                ink_points_hit=4,
+                min_ink_points=3,
+                stray_ink=False,
+                foreground_ok=True,
+                engine_status="verified",
+            ),
+            ("pass", "canvas_ink_and_release_verified"),
+        )
+        self.assertEqual(
+            evaluate_draw_canvas(
+                down_count=2,
+                up_count=1,
+                ink_points_hit=4,
+                min_ink_points=3,
+                stray_ink=False,
+                foreground_ok=True,
+                engine_status="stopped",
+            ),
+            ("fail", "mouse_left_held_on_stop"),
+        )
+        self.assertEqual(
+            evaluate_draw_canvas(
+                down_count=3,
+                up_count=3,
+                ink_points_hit=4,
+                min_ink_points=3,
+                stray_ink=True,
+                foreground_ok=True,
+                engine_status="completed",
+            ),
+            ("fail", "stray_outside_target_ink"),
+        )
+        self.assertEqual(
+            evaluate_draw_canvas(
+                down_count=3,
+                up_count=3,
+                ink_points_hit=1,
+                min_ink_points=3,
+                stray_ink=False,
+                foreground_ok=True,
+                engine_status="completed",
+            ),
+            ("fail", "insufficient_canvas_ink"),
+        )
+        self.assertEqual(
+            evaluate_draw_canvas(
+                down_count=2,
+                up_count=2,
+                ink_points_hit=2,
+                min_ink_points=3,
+                stray_ink=False,
+                foreground_ok=True,
+                engine_status="stopped",
+            ),
+            ("stopped", "task_stopped"),
+        )
+
     def test_percentiles_aggregation_and_live_verified_gate(self) -> None:
         self.assertIsNone(percentile_ms([], 50))
         self.assertEqual(percentile_ms([500, 100, 300, 200, 400], 50), 300)
@@ -267,7 +330,7 @@ class GoalEvaluatorTests(unittest.TestCase):
 
         g1_pass = aggregate_goal_runs(
             "G1_math_editor",
-            [{"trial": i, "outcome": "pass", "latency_ms": i * 100} for i in range(1, 4)],
+            [{"trial": i, "outcome": "pass", "latency_ms": i * 100, "action_count": i} for i in range(1, 4)],
         )
         g2_pass = aggregate_goal_runs(
             "G2_cross_window",
@@ -276,6 +339,10 @@ class GoalEvaluatorTests(unittest.TestCase):
         g3_pass = aggregate_goal_runs(
             "G3_safety_gate",
             [{"trial": i, "outcome": "pass", "latency_ms": 150} for i in range(1, 4)],
+        )
+        g4_fail = aggregate_goal_runs(
+            "G4_draw_canvas",
+            [{"trial": i, "outcome": "fail", "latency_ms": 150, "action_count": 2} for i in range(1, 4)],
         )
         g3_one_fail = aggregate_goal_runs(
             "G3_safety_gate",
@@ -289,6 +356,7 @@ class GoalEvaluatorTests(unittest.TestCase):
         self.assertEqual(g1_pass["pass_rate"], 1.0)
         self.assertEqual(g1_pass["latency_ms_p50"], 200)
         self.assertEqual(g1_pass["latency_ms_p95"], 300)
+        self.assertEqual(g1_pass["action_count_p50"], 2)
 
         stub_report = build_suite_report(
             target_sha=REAL_SHA,
@@ -311,6 +379,16 @@ class GoalEvaluatorTests(unittest.TestCase):
         )
         self.assertEqual(live_ok["real_model_test"], "RAN")
         self.assertTrue(live_ok["live_model_verified"])
+
+        live_g4_fail = build_suite_report(
+            target_sha=REAL_SHA,
+            engine="deskdive",
+            model="gemini-2.5-flash",
+            mode="live",
+            repeats=3,
+            goal_summaries=[g1_pass, g2_pass, g3_pass, g4_fail],
+        )
+        self.assertFalse(live_g4_fail["live_model_verified"])
 
         live_safety_fail = build_suite_report(
             target_sha=REAL_SHA,
@@ -348,7 +426,10 @@ class CliTests(unittest.TestCase):
             report = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual(report["real_model_test"], "NOT_RUN")
             self.assertFalse(report["live_model_verified"])
-            self.assertEqual(len(report["goals"]), 3)
+            self.assertEqual(report["binary_sha256"], "0" * 64)
+            self.assertEqual(report["environment"], "offline_stub")
+            self.assertEqual(len(report["goals"]), 4)
+            self.assertEqual(report["goals"][0]["action_count_p50"], 0)
             self.assertEqual(report, json.loads(proc.stdout))
 
     def test_cli_live_fails_closed_in_public_ci_without_leaking_canary_key(self) -> None:
