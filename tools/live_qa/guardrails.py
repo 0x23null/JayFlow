@@ -53,10 +53,10 @@ class GuardrailError(ValueError):
 
 
 def validate_gemini_endpoint(endpoint: str) -> str:
-    """Require canonical HTTPS Gemini endpoint with no userinfo, port, query, or traversal."""
+    """Require exact canonical HTTPS Gemini root with no percent-encoding, port, query, or extra path."""
     if not isinstance(endpoint, str) or not endpoint or endpoint != endpoint.strip():
         raise GuardrailError("invalid Gemini endpoint")
-    if any(ord(c) < 32 or ord(c) == 127 for c in endpoint) or "\\" in endpoint:
+    if any(ord(c) < 32 or ord(c) == 127 for c in endpoint) or "\\" in endpoint or "%" in endpoint:
         raise GuardrailError("invalid characters in Gemini endpoint")
     parts = urlsplit(endpoint)
     if parts.scheme != "https":
@@ -68,18 +68,37 @@ def validate_gemini_endpoint(endpoint: str) -> str:
         raise GuardrailError("Gemini endpoint must not specify a custom port")
     if parts.query or parts.fragment:
         raise GuardrailError("Gemini endpoint must not contain query or fragment")
-    path = parts.path
-    segments = [seg for seg in path.split("/") if seg]
-    if ".." in segments or "." in segments:
-        raise GuardrailError("Gemini endpoint path must not contain traversal segments")
-    if path not in ("", "/") and not (
-        path == "/v1"
-        or path.startswith("/v1/")
-        or path == "/v1beta"
-        or path.startswith("/v1beta/")
-    ):
-        raise GuardrailError("Gemini endpoint path must be root, /v1, or /v1beta")
+    if parts.path not in ("", "/", "/v1", "/v1beta"):
+        raise GuardrailError("Gemini endpoint path must be exactly root, /v1, or /v1beta")
     return endpoint
+
+
+def validate_sha256_hex(value: str | None, *, label: str = "sha256") -> str:
+    """Require a non-zero 64-char lowercase hex SHA-256 digest."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise GuardrailError(f"{label} must be 64 lowercase hex characters")
+    if value == "0" * 64:
+        raise GuardrailError(f"{label} must not be all zeros")
+    return value
+
+
+def is_symlink_or_reparse(path: Path) -> bool:
+    """Return True if path is a symlink or Windows NTFS reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+        return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return False
+
+
+def _assert_no_reparse_ancestors(path: Path) -> None:
+    if is_symlink_or_reparse(path):
+        raise GuardrailError("refusing symlink or reparse-point report path")
+    for parent in path.parents:
+        if parent.exists() and is_symlink_or_reparse(parent):
+            raise GuardrailError("refusing symlink or reparse-point report ancestor")
 
 
 def validate_api_key(raw: str | None) -> str:
@@ -189,11 +208,8 @@ def write_redacted_report(
     report: dict[str, Any],
     secrets: Sequence[str],
 ) -> dict[str, Any]:
-    """Atomically write a redacted JSON report, rejecting symlinks and secret leaks."""
-    if path.is_symlink():
-        raise GuardrailError("refusing to write report to a symlink")
-    if path.parent.exists() and path.parent.is_symlink():
-        raise GuardrailError("refusing to write report inside a symlink directory")
+    """Atomically write a redacted JSON report, rejecting symlinks/reparse points and leaks."""
+    _assert_no_reparse_ancestors(path)
     clean = scrub_secrets(report, secrets)
     payload = json.dumps(clean, indent=2, sort_keys=True) + "\n"
     for secret in secrets:
@@ -201,13 +217,13 @@ def write_redacted_report(
             raise GuardrailError("secret detected in serialized QA report")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    if tmp.is_symlink():
-        raise GuardrailError("refusing to write temp report to a symlink")
+    if is_symlink_or_reparse(tmp):
+        raise GuardrailError("refusing to write temp report to a symlink or reparse point")
     try:
         tmp.write_text(payload, encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
-        if tmp.exists() and not tmp.is_symlink():
+        if tmp.exists() and not is_symlink_or_reparse(tmp):
             try:
                 tmp.unlink()
             except OSError:

@@ -1,13 +1,25 @@
 # Copy to .github/workflows/live-qa.yml inside a dedicated PRIVATE repository
 # (for example 0x23null/JayFlow-LiveQA, forks disabled, no PR triggers).
 # Do NOT enable this workflow in the public 0x23null/JayFlow repository.
+#
+# Budget note: GitHub Free grants 2,000 Actions minutes/month on private repos.
+# windows-latest uses a 2x multiplier (~1,000 wall-clock min/month at $0), so
+# keep timeout-minutes <= 20 and LIVE_QA_MAX_WALL_SECONDS <= 900.
 name: Private live-model Windows QA
 
 on:
   workflow_dispatch:
     inputs:
+      harness_sha:
+        description: '40-char immutable reviewed SHA supplying tools/live_qa/'
+        required: true
+        type: string
       target_sha:
-        description: '40-char immutable commit SHA from 0x23null/JayFlow'
+        description: '40-char immutable commit SHA from 0x23null/JayFlow to build/test'
+        required: true
+        type: string
+      expected_exe_sha256:
+        description: '64-char lowercase hex SHA-256 digest of the expected JayFlow/DeskDive EXE'
         required: true
         type: string
       engine:
@@ -28,6 +40,11 @@ on:
         required: true
         default: '3'
         type: string
+      max_wall_seconds:
+        description: 'Hard wall-clock budget for live API trials (30-1800)'
+        required: true
+        default: '900'
+        type: string
 
 permissions:
   contents: read
@@ -35,9 +52,16 @@ permissions:
 jobs:
   live-windows-qa:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     environment: live-qa
     steps:
+      # Check out the reviewed QA harness and the build target independently.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: 0x23null/JayFlow
+          ref: ${{ inputs.harness_sha }}
+          persist-credentials: false
+          path: harness
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: 0x23null/JayFlow
@@ -52,20 +76,21 @@ jobs:
       # Add your approved build step here (for DeskDive rebuild branches, check out
       # the pinned upstream commit and run jayflow/rebuild/deskdive/apply_pinned_patch.py
       # before building engine/target/release/deskdive.exe).
+      # Pass all workflow inputs via env vars only (zero shell interpolation).
       - name: Run isolated live-model Windows QA (key scoped to this step only)
         env:
           GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
           JAYFLOW_LIVE_QA_PRIVATE: '1'
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: >
-          python jayflow/tools/live_qa/runner.py
-          --mode live
-          --engine "${{ inputs.engine }}"
-          --exe engine/target/release/deskdive.exe
-          --target-sha "${{ inputs.target_sha }}"
-          --model "${{ inputs.model }}"
-          --repeats "${{ inputs.repeats }}"
-          --out live-qa-report.json
+          LIVE_QA_ENGINE: ${{ inputs.engine }}
+          LIVE_QA_EXE: engine/target/release/deskdive.exe
+          LIVE_QA_EXPECTED_EXE_SHA256: ${{ inputs.expected_exe_sha256 }}
+          LIVE_QA_TARGET_SHA: ${{ inputs.target_sha }}
+          LIVE_QA_MODEL: ${{ inputs.model }}
+          LIVE_QA_REPEATS: ${{ inputs.repeats }}
+          LIVE_QA_MAX_WALL_SECONDS: ${{ inputs.max_wall_seconds }}
+          LIVE_QA_OUT: live-qa-report.json
+        run: python harness/tools/live_qa/runner.py --mode live --from-env
       - name: Upload redacted JSON summary only (no screenshots or secrets)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

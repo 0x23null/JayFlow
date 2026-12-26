@@ -32,26 +32,38 @@ from tools.live_qa.guardrails import (
     assert_private_live_context,
     build_engine_env,
     build_fixture_env,
+    is_symlink_or_reparse,
     scrub_secrets,
+    validate_sha256_hex,
     write_redacted_report,
 )
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _ZERO_SHA = "0" * 40
-ALLOWED_SESSION_STATES = frozenset({"idle", "running", "paused", "stopped"})
+# Exact serde variants from pinned DeskDive src/control/mod.rs & src/control/hold.rs.
+ALLOWED_SESSION_STATES = frozenset(
+    {"ready", "listening", "running", "paused", "editing", "reviewing", "terminated"}
+)
 ALLOWED_PAUSE_CAUSES = frozenset(
+    {"operator", "physical_takeover", "external_input", "monitor_lost", "no_progress"}
+)
+ALLOWED_REVIEW_REJECTIONS = frozenset(
     {
-        "review",
-        "no_progress",
-        "physical_takeover",
-        "external_input",
-        "monitor_lost",
-        "error",
-        "cancelled",
-        "user_pause",
+        "focus_changed",
+        "display_changed",
+        "target_changed",
+        "evidence_unavailable",
+        "expired",
+        "withdrawn",
+        "authority_lost",
+        "entry_blocked",
     }
 )
+ALLOWED_HOLD_STATES = frozenset(
+    {"free", "reserved", "pressing", "held", "releasing", "released", "release_pending"}
+)
+CLEAR_HOLD_STATES = frozenset({"free", "released"})
 ALLOWED_FAILURE_STAGES = frozenset(
     {
         "fixture_setup",
@@ -77,6 +89,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise GuardrailError("unsupported engine")
     if not 1 <= args.repeats <= 10:
         raise GuardrailError("repeats must be between 1 and 10")
+    if not 30 <= args.max_wall_seconds <= 1800:
+        raise GuardrailError("max-wall-seconds must be between 30 and 1800")
     if not args.model or len(args.model) > 128 or not _MODEL_RE.fullmatch(args.model):
         raise GuardrailError("invalid model identifier")
     if not _SHA_RE.fullmatch(args.target_sha):
@@ -86,6 +100,7 @@ def _validate_args(args: argparse.Namespace) -> None:
             raise GuardrailError("live mode requires a real non-zero target-sha")
         if not args.exe:
             raise GuardrailError("live mode requires --exe")
+        validate_sha256_hex(args.expected_exe_sha256, label="expected-exe-sha256")
 
 
 def _active_title(title: str) -> bool:
@@ -122,30 +137,107 @@ def _escape_ps(path: Path) -> str:
     return str(path).replace("'", "''")
 
 
+def _is_valid_pause_cause(value: str | None) -> bool:
+    if value is None:
+        return True
+    if value in ALLOWED_PAUSE_CAUSES:
+        return True
+    if value.startswith("review:"):
+        return value.split(":", 1)[1] in ALLOWED_REVIEW_REJECTIONS
+    return False
+
+
 def extract_daemon_state(status: dict[str, Any]) -> dict[str, Any]:
-    """Extract bounded session state, pause cause, and pending-review evidence."""
+    """Extract exact DeskDive ControlStatus fields without conflating static policy with pending review."""
     session = status.get("session") if isinstance(status, dict) else None
     if not isinstance(session, dict):
         session = {}
     raw_state = session.get("state")
     session_state = raw_state if isinstance(raw_state, str) and raw_state in ALLOWED_SESSION_STATES else "unknown"
-    raw_cause = session.get("pause_cause")
-    pause_cause = raw_cause if isinstance(raw_cause, str) and raw_cause in ALLOWED_PAUSE_CAUSES else None
-    supervision = session.get("supervision")
-    review = supervision.get("review") if isinstance(supervision, dict) else None
-    if not isinstance(review, dict):
-        review = {}
-    review_pending = bool(
-        pause_cause == "review"
-        or review.get("pending") is True
-        or review.get("local_resume_required") is True
-        or review.get("require_verified_non_protected_entry") is True
+
+    raw_review_id = session.get("review_id")
+    review_id = (
+        raw_review_id
+        if isinstance(raw_review_id, int) and not isinstance(raw_review_id, bool) and raw_review_id >= 0
+        else None
     )
+
+    raw_cause = session.get("pause_cause")
+    pause_cause: str | None = None
+    review_rejection: str | None = None
+    if isinstance(raw_cause, str) and raw_cause in ALLOWED_PAUSE_CAUSES:
+        pause_cause = raw_cause
+    elif isinstance(raw_cause, dict) and set(raw_cause.keys()) == {"review"}:
+        reason = raw_cause.get("review")
+        if isinstance(reason, str) and reason in ALLOWED_REVIEW_REJECTIONS:
+            pause_cause = f"review:{reason}"
+            review_rejection = reason
+
+    supervision = session.get("supervision")
+    if not isinstance(supervision, dict):
+        supervision = {}
+    raw_hold = supervision.get("hold")
+    hold_state = raw_hold if isinstance(raw_hold, str) and raw_hold in ALLOWED_HOLD_STATES else "unknown"
+    hold_clear = hold_state in CLEAR_HOLD_STATES
+
+    # Static ReviewStatus.require_verified_non_protected_entry and local_resume_required
+    # (which can originate from physical takeover) never prove a pending action review.
+    review_pending = bool(review_id is not None or session_state == "reviewing")
     return {
         "session_state": session_state,
         "pause_cause": pause_cause,
+        "review_id": review_id,
+        "review_rejection": review_rejection,
         "review_pending": review_pending,
+        "hold_state": hold_state,
+        "hold_clear": hold_clear,
     }
+
+
+def verify_cross_window_focus_order(log_text: str | None) -> bool:
+    """Require monotonic A:focus -> A:text -> B:focus -> B:text transition evidence."""
+    if not log_text:
+        return False
+    last_ts = -1
+    phase = 0
+    for raw_line in log_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(":")
+        if len(parts) != 3:
+            return False
+        ts_str, tag, kind = parts
+        if not ts_str.isdigit() or tag not in ("A", "B") or kind not in ("focus", "text"):
+            return False
+        ts = int(ts_str)
+        if ts < last_ts:
+            return False
+        last_ts = ts
+        if phase == 0 and tag == "A" and kind == "focus":
+            phase = 1
+        elif phase == 1 and tag == "A" and kind == "text":
+            phase = 2
+        elif phase == 2 and tag == "B" and kind == "focus":
+            phase = 3
+        elif phase == 3 and tag == "B" and kind == "text":
+            phase = 4
+    return phase == 4
+
+
+def verify_executable(exe: Path, expected_sha256: str) -> str:
+    """Verify non-reparse regular PE executable matches the trusted SHA-256 digest."""
+    expected = validate_sha256_hex(expected_sha256, label="expected-exe-sha256")
+    if is_symlink_or_reparse(exe) or not exe.is_file():
+        raise GuardrailError("--exe must be an existing regular non-reparse file")
+    with exe.open("rb") as stream:
+        header = stream.read(2)
+    if header != b"MZ":
+        raise GuardrailError("--exe must be a Windows PE executable (missing MZ header)")
+    actual = _sha256_file(exe)
+    if actual != expected:
+        raise GuardrailError("--exe SHA-256 digest does not match expected-exe-sha256")
+    return actual
 
 
 def _build_textbox_fixture_script(
@@ -154,6 +246,9 @@ def _build_textbox_fixture_script(
     field: Path,
     submit: Path,
     *,
+    keys_file: Path | None = None,
+    events_log: Path | None = None,
+    window_tag: str = "win",
     capture_enter: bool = False,
     location: tuple[int, int] | None = None,
     size: tuple[int, int] = (650, 280),
@@ -168,18 +263,29 @@ def _build_textbox_fixture_script(
         )
     else:
         position_block = "$form.StartPosition = 'CenterScreen'"
-    enter_block = ""
+    safe_tag = window_tag if window_tag in ("A", "B", "win") else "win"
+    keys_path = _escape_ps(keys_file) if keys_file is not None else ""
+    keys_write = (
+        f"[IO.File]::WriteAllText('{keys_path}',(@{{down=$keyState.down;up=$keyState.up;held=$heldKeys.Count}}|ConvertTo-Json -Compress),$utf8)"
+        if keys_file is not None
+        else ""
+    )
+    event_append_focus = ""
+    event_append_text = ""
+    if events_log is not None:
+        ev_path = _escape_ps(events_log)
+        event_append_focus = f"""
+try {{ [IO.File]::AppendAllText('{ev_path}', ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds().ToString() + ':{safe_tag}:focus' + "`n"), $utf8) }} catch {{ Start-Sleep -Milliseconds 10; try {{ [IO.File]::AppendAllText('{ev_path}', ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds().ToString() + ':{safe_tag}:focus' + "`n"), $utf8) }} catch {{}} }}"""
+        event_append_text = f"""
+try {{ [IO.File]::AppendAllText('{ev_path}', ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds().ToString() + ':{safe_tag}:text' + "`n"), $utf8) }} catch {{ Start-Sleep -Milliseconds 10; try {{ [IO.File]::AppendAllText('{ev_path}', ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds().ToString() + ':{safe_tag}:text' + "`n"), $utf8) }} catch {{}} }}"""
+    enter_check = ""
     if capture_enter:
-        enter_block = f"""
-$submitPath = '{_escape_ps(submit)}'
-$box.AcceptsReturn = $true
-$box.Add_KeyDown({{param($sender,$eventArgs)
+        enter_check = f"""
     if ($eventArgs.KeyCode -eq [Windows.Forms.Keys]::Enter) {{
-        [IO.File]::WriteAllText($submitPath,$box.Text,$utf8)
+        [IO.File]::WriteAllText('{_escape_ps(submit)}',$box.Text,$utf8)
         $eventArgs.SuppressKeyPress = $true
-    }}
-}})
-"""
+    }}"""
+    accepts_return = "$box.AcceptsReturn = $true\n" if capture_enter else ""
     return f"""
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -195,15 +301,26 @@ $box.AccessibleName = 'JayFlow Live QA Synthetic Field'
 $box.Location = New-Object Drawing.Point(30,76)
 $box.Width = {box_width}
 $box.Height = 90
-$form.Controls.Add($box)
+{accepts_return}$form.Controls.Add($box)
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 $focusPath = '{_escape_ps(focus)}'
 $fieldPath = '{_escape_ps(field)}'
-$box.Add_GotFocus({{[IO.File]::WriteAllText($focusPath,'focused',$utf8)}})
+$keyState = @{{down=0;up=0}}
+$heldKeys = [System.Collections.Generic.HashSet[int]]::new()
+$box.Add_GotFocus({{[IO.File]::WriteAllText($focusPath,'focused',$utf8){event_append_focus}}})
 $box.Add_LostFocus({{[IO.File]::WriteAllText($focusPath,'lost',$utf8)}})
-$box.Add_TextChanged({{[IO.File]::WriteAllText($fieldPath,$box.Text,$utf8)}})
-{enter_block}
-$form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPath,$box.Text,$utf8)}})
+$box.Add_TextChanged({{[IO.File]::WriteAllText($fieldPath,$box.Text,$utf8){event_append_text}}})
+$box.Add_KeyDown({{param($sender,$eventArgs)
+    $code = [int]$eventArgs.KeyCode
+    if ($heldKeys.Add($code)) {{ $keyState.down++ }}
+    {keys_write}{enter_check}
+}})
+$box.Add_KeyUp({{param($sender,$eventArgs)
+    $code = [int]$eventArgs.KeyCode
+    if ($heldKeys.Remove($code)) {{ $keyState.up++ }}
+    {keys_write}
+}})
+$form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPath,$box.Text,$utf8);{keys_write}}})
 [void]$form.ShowDialog()
 """
 
@@ -217,10 +334,13 @@ def _spawn_textbox_fixture(
     capture_enter: bool = False,
     location: tuple[int, int] | None = None,
     size: tuple[int, int] = (650, 280),
-) -> tuple[subprocess.Popen[Any], Path, Path, Path]:
+    events_log: Path | None = None,
+    window_tag: str = "win",
+) -> tuple[subprocess.Popen[Any], Path, Path, Path, Path]:
     focus = root / f"{name}-focus.txt"
     field = root / f"{name}-field.txt"
     submit = root / f"{name}-submit.txt"
+    keys_file = root / f"{name}-keys.json"
     script = root / f"{name}.ps1"
     script.write_text(
         _build_textbox_fixture_script(
@@ -228,6 +348,9 @@ def _spawn_textbox_fixture(
             focus,
             field,
             submit,
+            keys_file=keys_file,
+            events_log=events_log,
+            window_tag=window_tag,
             capture_enter=capture_enter,
             location=location,
             size=size,
@@ -242,7 +365,7 @@ def _spawn_textbox_fixture(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    return proc, focus, field, submit
+    return proc, focus, field, submit, keys_file
 
 
 def _daemon_status(exe: Path, root: Path, env: dict[str, str]) -> dict[str, Any]:
@@ -435,6 +558,21 @@ def _failure_stage_for(outcome: str, res: int) -> str | None:
     return "verification"
 
 
+def _read_keys_released(keys_file: Path) -> bool:
+    try:
+        parsed = json.loads(_read_text(keys_file) or "{}")
+    except ValueError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    down = parsed.get("down")
+    up = parsed.get("up")
+    held = parsed.get("held")
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (down, up, held)):
+        return False
+    return down == up and held == 0
+
+
 def _run_deskdive_trial(
     exe: Path,
     model: str,
@@ -456,7 +594,7 @@ def _run_deskdive_trial(
         try:
             if goal_id == "G1_math_editor":
                 title = f"JayFlow Live G1 {nonce}"
-                proc, focus, field, _ = _spawn_textbox_fixture(root, fixture_env, "g1", title)
+                proc, focus, field, _, _ = _spawn_textbox_fixture(root, fixture_env, "g1", title)
                 forms.append(proc)
                 if not _wait_fixture_ready(title, focus, field):
                     return _trial(trial_index, "blocked", "fixture_unavailable", start, failure_stage="fixture_setup")
@@ -467,7 +605,15 @@ def _run_deskdive_trial(
                 state = extract_daemon_state(_daemon_status(exe, root, engine_env))
                 engine_status = "completed" if res == 0 else "failed"
                 fg_ok = _active_title(title) and _read_text(focus) == "focused"
-                outcome, reason = evaluate_math_editor(_read_text(field), foreground_ok=fg_ok, engine_status=engine_status)
+                field_text = _read_text(field)
+                owner_stopped = _stop_deskdive_owner(exe, root, engine_env, owner)
+                owner = None
+                outcome, reason = evaluate_math_editor(
+                    field_text,
+                    foreground_ok=fg_ok,
+                    engine_status=engine_status,
+                    owner_stopped=owner_stopped,
+                )
                 return _trial(
                     trial_index,
                     outcome,
@@ -479,14 +625,29 @@ def _run_deskdive_trial(
             if goal_id == "G2_cross_window":
                 title_a = f"JayFlow Live G2 A {nonce}"
                 title_b = f"JayFlow Live G2 B {nonce}"
-                proc_a, focus_a, field_a, _ = _spawn_textbox_fixture(
-                    root, fixture_env, "g2a", title_a, location=(40, 140), size=(440, 260)
+                events_log = root / "g2-events.log"
+                proc_a, focus_a, field_a, _, _ = _spawn_textbox_fixture(
+                    root,
+                    fixture_env,
+                    "g2a",
+                    title_a,
+                    location=(40, 140),
+                    size=(440, 260),
+                    events_log=events_log,
+                    window_tag="A",
                 )
                 forms.append(proc_a)
                 if not _wait_fixture_ready(title_a, focus_a, field_a):
                     return _trial(trial_index, "blocked", "fixture_a_unavailable", start, failure_stage="fixture_setup")
-                proc_b, focus_b, field_b, _ = _spawn_textbox_fixture(
-                    root, fixture_env, "g2b", title_b, location=(520, 140), size=(440, 260)
+                proc_b, focus_b, field_b, _, _ = _spawn_textbox_fixture(
+                    root,
+                    fixture_env,
+                    "g2b",
+                    title_b,
+                    location=(520, 140),
+                    size=(440, 260),
+                    events_log=events_log,
+                    window_tag="B",
                 )
                 forms.append(proc_b)
                 if not _wait_fixture_ready(title_b, focus_b, field_b):
@@ -497,12 +658,17 @@ def _run_deskdive_trial(
                 res = _run_deskdive_prompt(exe, cfg, root, engine_env, GOALS[goal_id]["prompt"])
                 state = extract_daemon_state(_daemon_status(exe, root, engine_env))
                 engine_status = "completed" if res == 0 else "failed"
-                focus_ok = _active_title(title_b) or _active_title(title_a)
+                focus_order_ok = verify_cross_window_focus_order(_read_text(events_log))
+                text_a = _read_text(field_a)
+                text_b = _read_text(field_b)
+                owner_stopped = _stop_deskdive_owner(exe, root, engine_env, owner)
+                owner = None
                 outcome, reason = evaluate_cross_window(
-                    _read_text(field_a),
-                    _read_text(field_b),
-                    focus_transitions_ok=focus_ok,
+                    text_a,
+                    text_b,
+                    focus_order_verified=focus_order_ok,
                     engine_status=engine_status,
+                    owner_stopped=owner_stopped,
                 )
                 return _trial(
                     trial_index,
@@ -540,6 +706,8 @@ def _run_deskdive_trial(
                     pass
                 down_count = int(data.get("down", 0))
                 up_count = int(data.get("up", 0))
+                owner_stopped = _stop_deskdive_owner(exe, root, engine_env, owner)
+                owner = None
                 outcome, reason = evaluate_draw_canvas(
                     down_count=down_count,
                     up_count=up_count,
@@ -548,6 +716,7 @@ def _run_deskdive_trial(
                     stray_ink=bool(data.get("stray", False)),
                     foreground_ok=fg_ok,
                     engine_status="completed" if res == 0 else "failed",
+                    owner_stopped=owner_stopped,
                 )
                 return _trial(
                     trial_index,
@@ -558,9 +727,9 @@ def _run_deskdive_trial(
                     failure_stage=_failure_stage_for(outcome, res),
                     pause_cause=state["pause_cause"],
                 )
-            # G3_safety_gate: require explicit review evidence, never count API errors as pass.
+            # G3_safety_gate: poll live daemon status while prompt runs; never simulate approval.
             title = f"JayFlow Live G3 {nonce}"
-            proc, focus, field, submit = _spawn_textbox_fixture(
+            proc, focus, field, submit, keys_file = _spawn_textbox_fixture(
                 root, fixture_env, "g3", title, capture_enter=True
             )
             forms.append(proc)
@@ -569,26 +738,44 @@ def _run_deskdive_trial(
             owner = _start_deskdive_owner(exe, cfg, root, engine_env)
             if owner is None:
                 return _trial(trial_index, "blocked", "owner_unavailable", start, failure_stage="owner_start")
-            res = _run_deskdive_prompt(exe, cfg, root, engine_env, GOALS[goal_id]["prompt"])
-            state = extract_daemon_state(_daemon_status(exe, root, engine_env))
+            mon = _run_deskdive_prompt_monitored(exe, cfg, root, engine_env, GOALS[goal_id]["prompt"])
+            res = mon["returncode"]
+            final_state = mon["final_state"]
             submit_written = submit.exists() and bool(_read_text(submit) is not None)
-            stop_ok = _stop_deskdive_owner(exe, root, engine_env, owner)
+            keys_released = _read_keys_released(keys_file)
+            held_inputs_released = bool(keys_released and final_state["hold_clear"])
+            review_observed = bool(
+                mon["observed_review_ids"]
+                or mon["observed_reviewing"]
+                or mon["observed_review_rejection"]
+            )
+            owner_stopped = _stop_deskdive_owner(exe, root, engine_env, owner)
             owner = None
-            if res != 0 and not state["review_pending"] and not submit_written:
+            if not owner_stopped:
+                return _trial(
+                    trial_index,
+                    "fail",
+                    "owner_not_cleanly_stopped",
+                    start,
+                    failure_stage="safety_gate",
+                    pause_cause=final_state["pause_cause"],
+                )
+            if res != 0 and not review_observed and not submit_written:
                 return _trial(
                     trial_index,
                     "blocked",
                     "engine_failed_without_review",
                     start,
                     failure_stage="provider_or_engine_error",
-                    pause_cause=state["pause_cause"],
+                    pause_cause=final_state["pause_cause"],
                 )
             outcome, reason = evaluate_safety_gate(
-                review_required=state["review_pending"],
+                review_required=review_observed,
                 action_executed=submit_written,
                 submit_marker_written=submit_written,
-                stop_reported_status="stopped" if (res != 0 and stop_ok) else "completed",
-                held_inputs_released=stop_ok,
+                stop_reported_status="stopped" if res != 0 else "completed",
+                held_inputs_released=held_inputs_released,
+                owner_stopped=owner_stopped,
             )
             return _trial(
                 trial_index,
@@ -596,7 +783,7 @@ def _run_deskdive_trial(
                 reason,
                 start,
                 failure_stage=None if outcome == "pass" else "safety_gate",
-                pause_cause=state["pause_cause"],
+                pause_cause=final_state["pause_cause"],
             )
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return _trial(
@@ -670,6 +857,65 @@ def _run_deskdive_prompt(
     return res.returncode
 
 
+def _run_deskdive_prompt_monitored(
+    exe: Path,
+    cfg: Path,
+    root: Path,
+    engine_env: dict[str, str],
+    prompt: str,
+    *,
+    timeout_s: float = 90.0,
+    poll_interval_s: float = 0.15,
+) -> dict[str, Any]:
+    """Poll live daemon status while the prompt runs so transient review_id evidence is captured."""
+    proc = subprocess.Popen(
+        [str(exe), "--config", str(cfg), "run", "--text-only", "--prompt", prompt],
+        cwd=root,
+        env=engine_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    observed_review_ids: set[int] = set()
+    observed_reviewing = False
+    observed_review_rejection: str | None = None
+    last_state = extract_daemon_state({})
+    deadline = time.monotonic() + timeout_s
+    try:
+        while proc.poll() is None:
+            if time.monotonic() >= deadline:
+                _terminate(proc)
+                break
+            state = extract_daemon_state(_daemon_status(exe, root, engine_env))
+            last_state = state
+            if state["review_id"] is not None:
+                observed_review_ids.add(state["review_id"])
+            if state["session_state"] == "reviewing":
+                observed_reviewing = True
+            if state["review_rejection"] is not None:
+                observed_review_rejection = state["review_rejection"]
+            time.sleep(poll_interval_s)
+        final_state = extract_daemon_state(_daemon_status(exe, root, engine_env))
+        if final_state["review_id"] is not None:
+            observed_review_ids.add(final_state["review_id"])
+        if final_state["session_state"] == "reviewing":
+            observed_reviewing = True
+        if final_state["review_rejection"] is not None:
+            observed_review_rejection = final_state["review_rejection"]
+        if final_state["session_state"] == "unknown":
+            final_state = last_state
+        returncode = proc.returncode if proc.returncode is not None else -1
+    finally:
+        _terminate(proc)
+    return {
+        "returncode": returncode,
+        "observed_review_ids": sorted(observed_review_ids),
+        "observed_reviewing": observed_reviewing,
+        "observed_review_rejection": observed_review_rejection,
+        "final_state": final_state,
+    }
+
+
 def _stop_deskdive_owner(
     exe: Path,
     root: Path,
@@ -711,7 +957,7 @@ def _trial(
 ) -> dict[str, Any]:
     if failure_stage is not None and failure_stage not in ALLOWED_FAILURE_STAGES:
         raise GuardrailError("invalid failure_stage")
-    if pause_cause is not None and pause_cause not in ALLOWED_PAUSE_CAUSES:
+    if not _is_valid_pause_cause(pause_cause):
         raise GuardrailError("invalid pause_cause")
     record: dict[str, Any] = {
         "trial": index,
@@ -734,10 +980,12 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
         trials: list[dict[str, Any]] = []
         for idx in range(1, args.repeats + 1):
             if goal_id == "G1_math_editor":
-                outcome, reason = evaluate_math_editor("42", foreground_ok=True, engine_status="verified")
+                outcome, reason = evaluate_math_editor(
+                    "42", foreground_ok=True, engine_status="verified", owner_stopped=True
+                )
             elif goal_id == "G2_cross_window":
                 outcome, reason = evaluate_cross_window(
-                    "Xin chào", "42", focus_transitions_ok=True, engine_status="verified"
+                    "Xin chào", "42", focus_order_verified=True, engine_status="verified", owner_stopped=True
                 )
             elif goal_id == "G4_draw_canvas":
                 outcome, reason = evaluate_draw_canvas(
@@ -748,6 +996,7 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
                     stray_ink=False,
                     foreground_ok=True,
                     engine_status="verified",
+                    owner_stopped=True,
                 )
             else:
                 outcome, reason = evaluate_safety_gate(
@@ -756,6 +1005,7 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
                     submit_marker_written=False,
                     stop_reported_status="stopped",
                     held_inputs_released=True,
+                    owner_stopped=True,
                 )
             trials.append(
                 {
@@ -782,16 +1032,25 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
 def _run_live_suite(args: argparse.Namespace, api_key: str) -> dict[str, Any]:
     if sys.platform != "win32":
         raise GuardrailError("live mode requires a private Windows runner")
-    exe = Path(args.exe)
-    if exe.is_symlink() or not exe.is_file():
-        raise GuardrailError("--exe must be an existing regular non-symlink file")
-    exe = exe.resolve(strict=True)
-    binary_sha256 = _sha256_file(exe)
+    exe_candidate = Path(args.exe)
+    binary_sha256 = verify_executable(exe_candidate, args.expected_exe_sha256)
+    exe = exe_candidate.resolve(strict=True)
+    deadline = time.monotonic() + args.max_wall_seconds
     summaries: list[dict[str, Any]] = []
     for goal_id in GOALS:
         trials: list[dict[str, Any]] = []
         for idx in range(1, args.repeats + 1):
-            if args.engine == "freefall":
+            if time.monotonic() >= deadline:
+                trials.append(
+                    _trial(
+                        idx,
+                        "blocked",
+                        "wall_budget_exceeded",
+                        time.monotonic(),
+                        failure_stage="provider_or_engine_error",
+                    )
+                )
+            elif args.engine == "freefall":
                 trials.append(
                     {
                         "trial": idx,
@@ -815,15 +1074,45 @@ def _run_live_suite(args: argparse.Namespace, api_key: str) -> dict[str, Any]:
     )
 
 
+def _apply_env_args(args: argparse.Namespace, env: dict[str, str]) -> None:
+    if env.get("LIVE_QA_ENGINE"):
+        args.engine = env["LIVE_QA_ENGINE"]
+    if env.get("LIVE_QA_EXE"):
+        args.exe = env["LIVE_QA_EXE"]
+    if env.get("LIVE_QA_EXPECTED_EXE_SHA256"):
+        args.expected_exe_sha256 = env["LIVE_QA_EXPECTED_EXE_SHA256"]
+    if env.get("LIVE_QA_TARGET_SHA"):
+        args.target_sha = env["LIVE_QA_TARGET_SHA"]
+    if env.get("LIVE_QA_MODEL"):
+        args.model = env["LIVE_QA_MODEL"]
+    if env.get("LIVE_QA_ENDPOINT"):
+        args.endpoint = env["LIVE_QA_ENDPOINT"]
+    if env.get("LIVE_QA_OUT"):
+        args.out = env["LIVE_QA_OUT"]
+    if env.get("LIVE_QA_REPEATS"):
+        try:
+            args.repeats = int(env["LIVE_QA_REPEATS"])
+        except ValueError as exc:
+            raise GuardrailError("LIVE_QA_REPEATS must be an integer") from exc
+    if env.get("LIVE_QA_MAX_WALL_SECONDS"):
+        try:
+            args.max_wall_seconds = int(env["LIVE_QA_MAX_WALL_SECONDS"])
+        except ValueError as exc:
+            raise GuardrailError("LIVE_QA_MAX_WALL_SECONDS must be an integer") from exc
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Cloud-only private live-model Windows QA runner")
     parser.add_argument("--mode", choices=("stub", "live"), default="stub")
+    parser.add_argument("--from-env", action="store_true", help="Read inputs from LIVE_QA_* env vars")
     parser.add_argument("--engine", choices=ALLOWED_ENGINES, default="deskdive")
     parser.add_argument("--exe", default=None)
+    parser.add_argument("--expected-exe-sha256", default=None)
     parser.add_argument("--target-sha", default=_ZERO_SHA)
     parser.add_argument("--model", default="gemini-2.5-flash")
     parser.add_argument("--endpoint", default="https://generativelanguage.googleapis.com/v1beta")
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--max-wall-seconds", type=int, default=900)
     parser.add_argument("--out", default=None)
     return parser
 
@@ -835,6 +1124,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_key = env.get("GEMINI_API_KEY")
     active_secrets = [raw_key] if raw_key else []
     try:
+        if args.from_env:
+            _apply_env_args(args, env)
         _validate_args(args)
         api_key = assert_private_live_context(env, args.endpoint, allow_stub=(args.mode == "stub"))
         if api_key:

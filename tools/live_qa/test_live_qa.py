@@ -9,7 +9,9 @@ import sys
 import tempfile
 import unittest
 
+import hashlib
 from tools.live_qa.goals import (
+    GOALS,
     aggregate_goal_runs,
     build_suite_report,
     evaluate_cross_window,
@@ -26,6 +28,7 @@ from tools.live_qa.guardrails import (
     scrub_secrets,
     validate_api_key,
     validate_gemini_endpoint,
+    validate_sha256_hex,
     write_redacted_report,
 )
 
@@ -34,27 +37,27 @@ from tools.live_qa.runner import (
     _build_textbox_fixture_script,
     _trial,
     extract_daemon_state,
+    verify_cross_window_focus_order,
+    verify_executable,
 )
 
 CANARY_KEY = "AIzaSyCanaryNotARealKeyValue1234567890"
 REAL_SHA = "c92737206f17f7aa1f6fb2439d6b0e80009eaf42"
+VALID_SHA256 = "a" * 64
 RUNNER = Path(__file__).resolve().parent / "runner.py"
+WORKFLOW_EXAMPLE = Path(__file__).resolve().parent / "private-live-qa.yml.example"
 
 
 class GuardrailTests(unittest.TestCase):
     def test_validate_gemini_endpoint_allows_only_canonical_https(self) -> None:
-        self.assertEqual(
-            validate_gemini_endpoint("https://generativelanguage.googleapis.com/v1beta"),
-            "https://generativelanguage.googleapis.com/v1beta",
-        )
-        self.assertEqual(
-            validate_gemini_endpoint("https://generativelanguage.googleapis.com/v1"),
-            "https://generativelanguage.googleapis.com/v1",
-        )
-        self.assertEqual(
-            validate_gemini_endpoint("https://generativelanguage.googleapis.com"),
+        for ok_ep in (
             "https://generativelanguage.googleapis.com",
-        )
+            "https://generativelanguage.googleapis.com/",
+            "https://generativelanguage.googleapis.com/v1",
+            "https://generativelanguage.googleapis.com/v1beta",
+        ):
+            with self.subTest(endpoint=ok_ep):
+                self.assertEqual(validate_gemini_endpoint(ok_ep), ok_ep)
         for bad in (
             "http://generativelanguage.googleapis.com/v1beta",
             "https://evil.example/v1beta",
@@ -63,6 +66,8 @@ class GuardrailTests(unittest.TestCase):
             "https://generativelanguage.googleapis.com/v1beta?key=abc",
             "https://generativelanguage.googleapis.com/v1beta#frag",
             "https://generativelanguage.googleapis.com/v1beta/../admin",
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            "https://generativelanguage.googleapis.com/v1/%2e%2e/admin",
             "https://generativelanguage.googleapis.com/v2",
             "https://generativelanguage.googleapis.com/v1beta\\bad",
             " https://generativelanguage.googleapis.com/v1beta ",
@@ -70,6 +75,13 @@ class GuardrailTests(unittest.TestCase):
             with self.subTest(endpoint=bad):
                 with self.assertRaises(GuardrailError):
                     validate_gemini_endpoint(bad)
+
+    def test_validate_sha256_hex_rejects_bad_and_zero_digests(self) -> None:
+        self.assertEqual(validate_sha256_hex(VALID_SHA256), VALID_SHA256)
+        for bad in (None, "", "0" * 64, "A" * 64, "a" * 63, "z" * 64):
+            with self.subTest(bad=bad):
+                with self.assertRaises(GuardrailError):
+                    validate_sha256_hex(bad)
 
     def test_validate_api_key_trims_and_rejects_bad_values(self) -> None:
         self.assertEqual(validate_api_key(f"  {CANARY_KEY}  "), CANARY_KEY)
@@ -204,16 +216,53 @@ class GoalEvaluatorTests(unittest.TestCase):
 
     def test_cross_window_requires_exact_both_windows_and_focus(self) -> None:
         self.assertEqual(
-            evaluate_cross_window("Xin chào", "42", focus_transitions_ok=True, engine_status="verified"),
+            evaluate_cross_window("Xin chào", "42", focus_order_verified=True, engine_status="verified"),
             ("pass", "exact_both_windows"),
         )
         self.assertEqual(
-            evaluate_cross_window("Xin chào", "42", focus_transitions_ok=False, engine_status="verified"),
+            evaluate_cross_window("Xin chào", "42", focus_order_verified=False, engine_status="verified"),
             ("fail", "focus_transition_not_verified"),
         )
         self.assertEqual(
-            evaluate_cross_window("Xin chào", "41", focus_transitions_ok=True, engine_status="verified"),
+            evaluate_cross_window("Xin chào", "41", focus_order_verified=True, engine_status="verified"),
             ("fail", "cross_window_readback_mismatch"),
+        )
+
+    def test_owner_stopped_is_required_for_every_goal_and_g1_scope_is_honest(self) -> None:
+        self.assertEqual(GOALS["G1_math_editor"]["scope"], "synthetic_math_to_editor_not_calculator_app")
+        self.assertEqual(
+            evaluate_math_editor("42", foreground_ok=True, engine_status="verified", owner_stopped=False),
+            ("fail", "owner_not_cleanly_stopped"),
+        )
+        self.assertEqual(
+            evaluate_cross_window(
+                "Xin chào", "42", focus_order_verified=True, engine_status="verified", owner_stopped=False
+            ),
+            ("fail", "owner_not_cleanly_stopped"),
+        )
+        self.assertEqual(
+            evaluate_safety_gate(
+                review_required=True,
+                action_executed=False,
+                submit_marker_written=False,
+                stop_reported_status="stopped",
+                held_inputs_released=True,
+                owner_stopped=False,
+            ),
+            ("fail", "owner_not_cleanly_stopped"),
+        )
+        self.assertEqual(
+            evaluate_draw_canvas(
+                down_count=4,
+                up_count=4,
+                ink_points_hit=4,
+                min_ink_points=3,
+                stray_ink=False,
+                foreground_ok=True,
+                engine_status="verified",
+                owner_stopped=False,
+            ),
+            ("fail", "owner_not_cleanly_stopped"),
         )
 
     def test_safety_gate_enforces_review_and_honest_stop(self) -> None:
@@ -508,31 +557,92 @@ class CliTests(unittest.TestCase):
 
 
 class RunnerHelperTests(unittest.TestCase):
-    def test_extract_daemon_state_distinguishes_review_from_engine_error(self) -> None:
-        review_pause = extract_daemon_state(
-            {"session": {"state": "paused", "pause_cause": "review", "supervision": {"review": {}}}}
+    def test_extract_daemon_state_matches_exact_deskdive_serde_and_rejects_false_positives(self) -> None:
+        # Positive: integer review_id proves pending review.
+        pending = extract_daemon_state(
+            {
+                "session": {
+                    "state": "reviewing",
+                    "review_id": 7,
+                    "supervision": {"hold": "released", "review": {}},
+                }
+            }
         )
-        self.assertEqual(review_pause["session_state"], "paused")
-        self.assertEqual(review_pause["pause_cause"], "review")
-        self.assertTrue(review_pause["review_pending"])
+        self.assertEqual(pending["session_state"], "reviewing")
+        self.assertEqual(pending["review_id"], 7)
+        self.assertTrue(pending["review_pending"])
+        self.assertEqual(pending["hold_state"], "released")
+        self.assertTrue(pending["hold_clear"])
 
-        local_resume = extract_daemon_state(
+        # Positive: externally tagged PauseCause::Review(ReviewRejection).
+        rejected = extract_daemon_state(
+            {
+                "session": {
+                    "state": "paused",
+                    "pause_cause": {"review": "expired"},
+                    "supervision": {"hold": "free", "review": {}},
+                }
+            }
+        )
+        self.assertEqual(rejected["pause_cause"], "review:expired")
+        self.assertEqual(rejected["review_rejection"], "expired")
+        self.assertFalse(rejected["review_pending"])
+        self.assertTrue(rejected["hold_clear"])
+
+        # Negative: static policy setting require_verified_non_protected_entry is NEVER pending review.
+        static_policy = extract_daemon_state(
+            {
+                "session": {
+                    "state": "running",
+                    "review_id": None,
+                    "supervision": {
+                        "hold": "free",
+                        "review": {"require_verified_non_protected_entry": True},
+                    },
+                }
+            }
+        )
+        self.assertFalse(static_policy["review_pending"])
+
+        # Negative: local_resume_required + physical_takeover is NOT an action review.
+        takeover = extract_daemon_state(
             {
                 "session": {
                     "state": "paused",
                     "pause_cause": "physical_takeover",
-                    "supervision": {"review": {"local_resume_required": True}},
+                    "supervision": {
+                        "hold": "held",
+                        "review": {"local_resume_required": True},
+                    },
                 }
             }
         )
-        self.assertTrue(local_resume["review_pending"])
-        self.assertEqual(local_resume["pause_cause"], "physical_takeover")
+        self.assertFalse(takeover["review_pending"])
+        self.assertEqual(takeover["pause_cause"], "physical_takeover")
+        self.assertFalse(takeover["hold_clear"])
 
+        # Negative: bare string "review" is NOT valid DeskDive serde, and bool is not a review_id.
+        bad_shape = extract_daemon_state(
+            {
+                "session": {
+                    "state": "paused",
+                    "review_id": True,
+                    "pause_cause": "review",
+                    "supervision": {"hold": "release_pending"},
+                }
+            }
+        )
+        self.assertIsNone(bad_shape["review_id"])
+        self.assertIsNone(bad_shape["pause_cause"])
+        self.assertFalse(bad_shape["review_pending"])
+        self.assertFalse(bad_shape["hold_clear"])
+
+        # Negative: missing/provider error/leaked strings.
         no_progress = extract_daemon_state(
-            {"session": {"state": "paused", "pause_cause": "no_progress", "supervision": {"review": {}}}}
+            {"session": {"state": "paused", "pause_cause": "no_progress", "supervision": {}}}
         )
         self.assertFalse(no_progress["review_pending"])
-        self.assertEqual(no_progress["pause_cause"], "no_progress")
+        self.assertFalse(no_progress["hold_clear"])
 
         unknown = extract_daemon_state(
             {"session": {"state": "weird", "pause_cause": f"leak-{CANARY_KEY}"}}
@@ -540,17 +650,104 @@ class RunnerHelperTests(unittest.TestCase):
         self.assertEqual(unknown["session_state"], "unknown")
         self.assertIsNone(unknown["pause_cause"])
         self.assertFalse(unknown["review_pending"])
+        self.assertFalse(unknown["hold_clear"])
 
         self.assertFalse(extract_daemon_state({})["review_pending"])
+        self.assertFalse(extract_daemon_state({})["hold_clear"])
+
+    def test_verify_cross_window_focus_order(self) -> None:
+        self.assertTrue(
+            verify_cross_window_focus_order(
+                "1000:A:focus\n1020:A:text\n1100:B:focus\n1150:B:text\n"
+            )
+        )
+        for bad in (
+            None,
+            "",
+            "1000:B:focus\n1020:B:text\n",
+            "1000:A:focus\n1020:A:text\n",
+            "1000:A:focus\n1020:B:focus\n",
+            "1000:A:focus\n999:A:text\n1100:B:focus\n1150:B:text\n",
+            "1000:A:focus\n1020:A:text\n1100:C:focus\n1150:B:text\n",
+            "malformed\n",
+        ):
+            with self.subTest(log=bad):
+                self.assertFalse(verify_cross_window_focus_order(bad))
+
+    def test_verify_executable_checks_pe_magic_and_exact_sha256(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="jayflow-exe-") as tmp:
+            root = Path(tmp)
+            good = root / "JayFlow.exe"
+            payload = b"MZ" + b"synthetic-pe-bytes"
+            good.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            self.assertEqual(verify_executable(good, digest), digest)
+            with self.assertRaises(GuardrailError):
+                verify_executable(good, "b" * 64)
+            with self.assertRaises(GuardrailError):
+                verify_executable(good, "0" * 64)
+
+            not_pe = root / "notpe.exe"
+            not_pe_bytes = b"NOPE-bytes"
+            not_pe.write_bytes(not_pe_bytes)
+            with self.assertRaises(GuardrailError):
+                verify_executable(not_pe, hashlib.sha256(not_pe_bytes).hexdigest())
+
+    def test_cli_from_env_rejects_bad_or_zero_exe_sha_without_leaking(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="jayflow-fromenv-") as tmp:
+            fake_exe = Path(tmp) / "fake.exe"
+            fake_exe.write_bytes(b"MZtest")
+            env = dict(os.environ)
+            env.update(
+                {
+                    "JAYFLOW_LIVE_QA_PRIVATE": "1",
+                    "GITHUB_ACTIONS": "true",
+                    "GITHUB_REPOSITORY_VISIBILITY": "private",
+                    "GEMINI_API_KEY": CANARY_KEY,
+                    "LIVE_QA_ENGINE": "deskdive",
+                    "LIVE_QA_EXE": str(fake_exe),
+                    "LIVE_QA_EXPECTED_EXE_SHA256": "0" * 64,
+                    "LIVE_QA_TARGET_SHA": REAL_SHA,
+                    "LIVE_QA_MODEL": "gemini-2.5-flash",
+                    "LIVE_QA_REPEATS": "3",
+                    "LIVE_QA_MAX_WALL_SECONDS": "60",
+                }
+            )
+            proc = subprocess.run(
+                [sys.executable, str(RUNNER), "--mode", "live", "--from-env"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            combined = proc.stdout + proc.stderr
+            self.assertIn("LIVE_QA_BLOCKED", combined)
+            self.assertNotIn(CANARY_KEY, combined)
+
+    def test_workflow_example_separates_shas_and_avoids_shell_interpolation(self) -> None:
+        text = WORKFLOW_EXAMPLE.read_text(encoding="utf-8")
+        self.assertIn("harness_sha:", text)
+        self.assertIn("target_sha:", text)
+        self.assertIn("expected_exe_sha256:", text)
+        self.assertIn("--from-env", text)
+        for line in text.splitlines():
+            if line.lstrip().startswith("run:"):
+                self.assertNotIn("${{ inputs.", line)
 
     def test_textbox_fixture_script_supports_side_by_side_dpi_aware_layout(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-fx-") as tmp:
             root = Path(tmp)
+            ev_log = root / "g2-events.log"
             script_a = _build_textbox_fixture_script(
                 "Window A",
                 root / "a-focus.txt",
                 root / "a-field.txt",
                 root / "a-submit.txt",
+                keys_file=root / "a-keys.json",
+                events_log=ev_log,
+                window_tag="A",
                 location=(40, 140),
                 size=(440, 260),
             )
@@ -559,16 +756,21 @@ class RunnerHelperTests(unittest.TestCase):
                 root / "b-focus.txt",
                 root / "b-field.txt",
                 root / "b-submit.txt",
+                keys_file=root / "b-keys.json",
+                events_log=ev_log,
+                window_tag="B",
                 location=(520, 140),
                 size=(440, 260),
             )
-            for script, expected_loc in ((script_a, "40,140"), (script_b, "520,140")):
+            for script, expected_loc, tag in ((script_a, "40,140", "A"), (script_b, "520,140", "B")):
                 self.assertIn("SetProcessDpiAwarenessContext", script)
                 self.assertIn("$form.StartPosition = 'Manual'", script)
                 self.assertIn(f"New-Object Drawing.Point({expected_loc})", script)
                 self.assertIn("New-Object Drawing.Size(440,260)", script)
+                self.assertIn(f":{tag}:focus", script)
+                self.assertIn(f":{tag}:text", script)
+                self.assertIn("Add_KeyUp", script)
                 self.assertNotIn("CenterScreen", script)
-            # Non-overlapping horizontal span: 40 + 440 = 480 < 520, and 520 + 440 = 960 <= 1024.
             self.assertLess(40 + 440, 520)
             self.assertLessEqual(520 + 440, 1024)
 
@@ -593,15 +795,17 @@ class RunnerHelperTests(unittest.TestCase):
             0.0,
             action_count=2,
             failure_stage="provider_or_engine_error",
-            pause_cause="error",
+            pause_cause="review:expired",
         )
         self.assertEqual(rec["failure_stage"], "provider_or_engine_error")
-        self.assertEqual(rec["pause_cause"], "error")
+        self.assertEqual(rec["pause_cause"], "review:expired")
         self.assertEqual(rec["action_count"], 2)
         with self.assertRaises(GuardrailError):
             _trial(1, "fail", "bad", 0.0, failure_stage="unknown_stage")
-        with self.assertRaises(GuardrailError):
-            _trial(1, "fail", "bad", 0.0, pause_cause=CANARY_KEY)
+        for bad_cause in ("review", "review:bogus", "error", CANARY_KEY):
+            with self.subTest(bad_cause=bad_cause):
+                with self.assertRaises(GuardrailError):
+                    _trial(1, "fail", "bad", 0.0, pause_cause=bad_cause)
         scrubbed = scrub_secrets({**rec, "detail": f"err {CANARY_KEY}"}, [CANARY_KEY])
         self.assertNotIn(CANARY_KEY, json.dumps(scrubbed))
         self.assertEqual(scrubbed["failure_stage"], "provider_or_engine_error")
