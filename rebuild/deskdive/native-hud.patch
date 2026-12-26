@@ -176,10 +176,51 @@ index 98a82e6..cbeb5e6 100644
              handoff_stop_failed: self.handoff_stop_failed,
              annotations: self.annotations.clone(),
 diff --git a/src/control/owner/session.rs b/src/control/owner/session.rs
-index 6a7beb0..efd85d6 100644
+index 6a7beb0..df7e081 100644
 --- a/src/control/owner/session.rs
 +++ b/src/control/owner/session.rs
-@@ -294,6 +294,7 @@ impl Owner {
+@@ -117,6 +117,26 @@ impl Owner {
+         if self.draining_audio() {
+             return true;
+         }
++        // Validate the exact completed local text turn *before* normal
++        // retirement advances the generation. Interrupt/cancel paths never
++        // reach this projection, and no pending action or review remains.
++        let local_reply = self
++            .turn
++            .as_ref()
++            .filter(|turn| {
++                self.status.state == Running
++                    && !self.shell_selected()
++                    && self.binding.kind == SurfaceKind::Native
++                    && !self.protected_input
++                    && self.command_origin == Some(CommandOrigin::LocalText)
++                    && turn.generation_id == self.status.generation_id
++                    && turn.origin.session_id == self.status.session_id
++                    && self.report.failure.is_none()
++                    && self.active_tap.borrow().is_none()
++            })
++            .and_then(|turn| {
++                crate::overlay::AssistantReply::from_text(self.report.outcome, &turn.answer)
++            });
+         self.retire_dialogue();
+         let was_running = self.status.state == Running;
+         if was_running {
+@@ -128,6 +148,13 @@ impl Owner {
+             }
+         }
+         self.finish_command();
++        if was_running
++            && matches!(self.status.state, Ready | Listening)
++            && !self.protected_input
++            && self.active_tap.borrow().is_none()
++        {
++            self.hud_local_reply = local_reply;
++        }
+         if was_running
+             && let Err(error) = self
+                 .overlay
+@@ -294,6 +321,7 @@ impl Owner {
          self.status.observation_id = None;
          self.review_observation = None;
          self.hud_command = None;
@@ -187,7 +228,7 @@ index 6a7beb0..efd85d6 100644
          self.release_hold();
      }
  
-@@ -409,6 +410,7 @@ impl Owner {
+@@ -409,6 +437,7 @@ impl Owner {
          self.audio_queue.clear();
          self.clear_playback();
          self.hud_command = None;
@@ -195,7 +236,7 @@ index 6a7beb0..efd85d6 100644
          self.instant_turn = false;
          self.takeover_until = None;
          self.remote.semantic = None;
-@@ -808,6 +810,7 @@ impl Owner {
+@@ -808,6 +837,7 @@ impl Owner {
  
      pub(super) fn begin_turn_until(&mut self, deadline: Instant) {
          if self.turn.is_none() {
@@ -203,26 +244,6 @@ index 6a7beb0..efd85d6 100644
              self.motion.clear();
              self.still_notice = None;
              self.turn_id += 1;
-@@ -921,6 +924,19 @@ impl Owner {
-             self.report.failure = None;
-         }
-         if let Some(t) = &turn {
-+            if !shell
-+                && !self.protected_input
-+                && self.binding.kind == SurfaceKind::Native
-+                && self.command_origin == Some(CommandOrigin::LocalText)
-+                && matches!(self.status.state, Ready | Listening)
-+                && t.generation_id == self.status.generation_id
-+                && t.origin.session_id == self.status.session_id
-+                && self.report.failure.is_none()
-+                && self.active_tap.borrow().is_none()
-+            {
-+                self.hud_local_reply =
-+                    crate::overlay::AssistantReply::from_text(self.report.outcome, &t.answer);
-+            }
-             if !shell
-                 && !self.protected_input
-                 && !matches!(
 diff --git a/src/control/owner/shell.rs b/src/control/owner/shell.rs
 index c43122a..59b9356 100644
 --- a/src/control/owner/shell.rs
@@ -1760,10 +1781,10 @@ index 5715cde..7633db4 100644
          Err(_) => K::ModelsKeyError,
      }
 diff --git a/tests/hud_overlay_suite.rs b/tests/hud_overlay_suite.rs
-index b4269c3..6071b31 100644
+index b4269c3..5bccd48 100644
 --- a/tests/hud_overlay_suite.rs
 +++ b/tests/hud_overlay_suite.rs
-@@ -457,6 +457,71 @@ async fn scoped_guide_turn_keeps_annotations_after_finish_without_execution_gran
+@@ -457,6 +457,72 @@ async fn scoped_guide_turn_keeps_annotations_after_finish_without_execution_gran
      control.stop().await.unwrap();
  }
  
@@ -1777,7 +1798,8 @@ index b4269c3..6071b31 100644
 +    hud.io.hud.push(OverlayEvent::SubmitCommand(
 +        "Describe the synthetic fixture".into(),
 +    ));
-+    until(|| !hud.io.brains.lock().unwrap().is_empty()).await;
++    until(|| !hud.io.brains.lock().unwrap().is_empty() && hud.last().0.pill == PillState::Running)
++        .await;
 +    let sender = hud.io.brains.lock().unwrap()[0].1.clone();
 +    sender
 +        .unbounded_send(BrainEvent::TextDelta("synthetic private answer".into()))

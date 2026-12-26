@@ -125,11 +125,15 @@ $form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPa
                 self.send_error(400)
 
     try:
-        form=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(fixture)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        for _ in range(20):
+        form=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(fixture)],cwd=root,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(30):
             if active_title(title) and read_text(focus)=="focused" and read_text(field)=="":
                 report["fixture_ready"]=True;break
             time.sleep(.5)
+        report["fixture_process_alive"]=form.poll() is None
+        report["fixture_foreground"]=active_title(title)
+        report["fixture_focus_marker"]=read_text(focus)=="focused"
+        report["fixture_initial_empty"]=read_text(field)==""
         if not report["fixture_ready"]: raise RuntimeError("fixture unavailable")
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
