@@ -170,3 +170,16 @@ regression passed category/layout/localization, native build and actual
 owner pause with a local scripted 503 (two identical requests, zero
 dispatch, untouched canvas and clean Stop). This is not a live AI
 acceptance or an assertion of physical screen text pixels.
+
+## Experimental rebuild lane: explicit lossless screen encoding (26 Dec 2026)
+
+The existing optional provider setting `vision_detail = "original"`
+now selects bounded RGB PNG on native Gemini HTTP. Default JPEG and
+other model routes are unchanged; the same authorized frame, edge limit
+and coordinate mapping are preserved, with no alpha or additional screen
+region. Scoped Windows checks passed the explicit one-PNG wire, default
+JPEG signed replay, RGB equality/no upscale/reduced geometry and native
+build, then five independently verified actual synthetic strokes with
+scripted PNG Gemini-wire requests and clean Stop. These results do not
+establish live model accuracy, a saved natural-language creative goal,
+or improved latency. No user default has changed.
