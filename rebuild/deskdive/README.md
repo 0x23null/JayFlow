@@ -116,6 +116,28 @@ native scripted test are not proof that a live model chooses better
 actions or that end-to-end latency improves. The setting is optional,
 not a new default or paid built-in Computer Use service.
 
+### Short-lived visual cycle advisory
+
+On the native Windows HUD's owner-bound HTTP planner path, JayFlow can
+recognize a coarse resemblance to an earlier screen state after a distinct
+intermediate screen. It compares a bounded history of up to four locally
+hashed, quantized RGB samples. Unknown foreground/bounds, a changed
+window/response/viewport, no fresh frame, a fresh instruction or a finished
+exchange reset the history. Guide and external surfaces are excluded.
+
+The notice accompanies only the current authorized frame; it carries no
+window IDs, screenshot hashes, pixel samples or additional image, and is not
+retained in provider replay. It is advice, not an outcome verdict, proof of a
+loop, permission change, dispatch, retry or extra request. Small visual
+differences may be missed; a repeated screen can be a legitimate action.
+
+A disposable Windows no-key regression passed four cycle scope/wire tests
+(including a distinct intermediate state and one transient notice only),
+three existing media/replay tests, native build, and a real synthetic canvas
+with 5/5 exact strokes and independently verified endpoints/ink, no stray ink,
+and clean owner Stop. The model wire was scripted. Actual live-model goal
+completion or improved planning is not verified by this regression.
+
 ## Evidence and limits
 
 Current base evidence is in [PR #33](https://github.com/0x23null/JayFlow/pull/33);
