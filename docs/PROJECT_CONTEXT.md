@@ -60,7 +60,12 @@ Compact egui GUI / global hotkey / optional microphone
 - Credentials: Windows DPAPI for saved keys, environment for brain child,
   never public credential artifacts or CI secrets. Personal bootstrap
   functionality is optional at compile time and MUST be unset for public
-  builds. User data and audio are not checked into Git.
+  builds. User data and audio are not checked into Git. Preferences and
+  DPAPI key files are written atomically (sibling temp file + fsync +
+  rename); `mode` and `target` persist without persisting `drive_approved`,
+  Settings retains per-provider in-session drafts, and corrupt
+  `preferences.json` files are backed up and reported instead of silently
+  ignored.
 - UI: Noto Sans covers Vietnamese. eframe/egui small pill, expanded text
   view, isolated settings panel, activity detail and copyable diagnostics.
   0.2.2 adds a floating response bubble under the pill during and after
