@@ -133,3 +133,15 @@ This is not a proof of modern Notepad, JayFlow overlay UX, DPAPI, or model
 planning; their integration tests are still required.
 
 **Native milestone, 26 Dec 2026 ICT:** Maintainer reported opening Notepad and entering text successfully using v0.2.3, with no issue noticed. This is a user-reported end-to-end success for a single task, not an automated CI result or proof of every acceptance criterion. Preserve issue #3 until scoped mode, Guide, Stop, consent reuse and broader multi-step scenarios are verified.
+
+## Experimental rebuild lane: drag-path advisory (26 Dec 2026)
+
+Stacked on PR #49, native drag receipts distinguish sampled path changes
+from general region changes. The ordinary verifier verdict and input
+admission remain unchanged. Scoped Windows tests and native scripted-wire
+fixtures passed, including Stop and abort on unconfirmed input. This does
+not prove live model planning or goal completion. See
+[rebuild evidence](../rebuild/deskdive/README.md#native-drag-path-feedback).
+Next: strengthen generic UI grounding and verify an actual live-model
+natural drawing including an independently matched saved file; do not send
+another beta merely because CI is green.

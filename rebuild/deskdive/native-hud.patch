@@ -1591,7 +1591,7 @@ index 297ea72..45d2c7a 100644
              .steps()
              .iter()
 diff --git a/src/control/work.rs b/src/control/work.rs
-index 34e1a81..be32947 100644
+index 34e1a81..95c4579 100644
 --- a/src/control/work.rs
 +++ b/src/control/work.rs
 @@ -48,6 +48,7 @@ pub(super) struct Work {
@@ -1777,7 +1777,7 @@ index 34e1a81..be32947 100644
                      name if name == "click" || gate::destructive(name) => {
                          let query = if target.trim().is_empty() {
                              intent
-@@ -1192,6 +1323,24 @@ impl Work {
+@@ -1192,6 +1323,32 @@ impl Work {
              Err(failure) => return Ok(failure),
          };
          let observation_id = after.observation_id;
@@ -1796,13 +1796,21 @@ index 34e1a81..be32947 100644
 +            }) {
 +                return Err("fresh_dispatch_evidence_unavailable");
 +            }
-+            crate::frame::thin_drag_trace(&before, &after, from, to)
++            Ok((
++                crate::frame::thin_drag_trace(&before, &after, from, to),
++                crate::frame::drag_path_advisory(&before, &after, from, to).is_ok(),
++            ))
 +        });
-+        let local_drag_evidence = matches!(drag_evidence, Some(Ok(())));
++        let local_drag_evidence = matches!(drag_evidence, Some(Ok((Ok(()), _))));
++        let advisory_path = matches!(drag_evidence, Some(Ok((_, true))));
++        let drag_failure = match drag_evidence {
++            Some(Err(category)) | Some(Ok((Err(category), _))) => Some(category),
++            _ => None,
++        };
          let check = Check {
              target_roi,
              before,
-@@ -1200,7 +1349,7 @@ impl Work {
+@@ -1200,7 +1357,7 @@ impl Work {
              predicate,
              stop_condition: None,
          };
@@ -1811,7 +1819,7 @@ index 34e1a81..be32947 100644
              native::verify_focused_window_id(&check.after, expected_id)
          } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
              && native::focused(&check.after, target)
-@@ -1213,7 +1362,7 @@ impl Work {
+@@ -1213,7 +1370,7 @@ impl Work {
                  deadline: self.deadline(),
                  ..self.ctx.clone()
              };
@@ -1820,7 +1828,7 @@ index 34e1a81..be32947 100644
                  Ok(verdict) => verdict,
                  Err(error) => {
                      return Ok(ResultMsg::AppliedUnverified {
-@@ -1223,6 +1372,66 @@ impl Work {
+@@ -1223,6 +1380,79 @@ impl Work {
                  }
              }
          };
@@ -1876,18 +1884,31 @@ index 34e1a81..be32947 100644
 +                    reason: "Observed pixel change along the dispatched drag path".into(),
 +                };
 +            }
-+        } else if let (Some(Err(category)), Verdict::Uncertain { reason }) =
-+            (drag_evidence, &mut verdict)
++        } else if let (Some(category), Verdict::Uncertain { reason }) = (drag_failure, &mut verdict)
 +        {
 +            // Bounded reason codes only; never include frame or app content.
 +            reason.push_str(" (drag path: ");
 +            reason.push_str(category);
 +            reason.push(')');
 +        }
++        // This is deliberately advisory, not a change to confirmation,
++        // progress, the repeat guard, or the model's permitted actions.
++        if cfg!(feature = "jayflow-desktop")
++            && self.binding.kind == SurfaceKind::Native
++            && !self.client_frame
++            && self.drag_path.is_some()
++            && let Verdict::Confirmed { reason } = &mut verdict
++        {
++            if advisory_path || local_drag_evidence {
++                reason.push_str("; aligned visual changes sampled along the drag path. This does not verify the intended drawing or item placement.");
++            } else {
++                reason.push_str("; aligned drag-path change not established. Inspect the current result before more drawing or editing; a changed region alone is not proof of the intended result.");
++            }
++        }
          Ok(ResultMsg::Verified(Evidence {
              observation_id,
              verdict,
-@@ -1235,7 +1444,10 @@ impl execution::Attempt {
+@@ -1235,7 +1465,10 @@ impl execution::Attempt {
      fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
          use DispatchDisposition::*;
          match result {
@@ -2860,10 +2881,10 @@ index e353a05..a2b2fe7 100644
      pub window: WindowIdentity,
      pub child: Option<usize>,
 diff --git a/src/frame.rs b/src/frame.rs
-index d81c933..4bab939 100644
+index d81c933..e2f8871 100644
 --- a/src/frame.rs
 +++ b/src/frame.rs
-@@ -498,6 +498,91 @@ pub(crate) fn compare_roi(
+@@ -498,6 +498,114 @@ pub(crate) fn compare_roi(
      }
  }
  
@@ -2876,6 +2897,28 @@ index d81c933..4bab939 100644
 +    after: &Observation,
 +    from: (i32, i32),
 +    to: (i32, i32),
++) -> Result<(), &'static str> {
++    drag_path_samples(before, after, from, to, true)
++}
++
++/// Advisory visual evidence only; unlike the narrow thin-mark exception this
++/// also samples a meaningful pixel change. Never promotes a verifier verdict,
++/// establishes goal completion, or authorizes more input.
++pub(crate) fn drag_path_advisory(
++    before: &Observation,
++    after: &Observation,
++    from: (i32, i32),
++    to: (i32, i32),
++) -> Result<(), &'static str> {
++    drag_path_samples(before, after, from, to, false)
++}
++
++fn drag_path_samples(
++    before: &Observation,
++    after: &Observation,
++    from: (i32, i32),
++    to: (i32, i32),
++    thin_only: bool,
 +) -> Result<(), &'static str> {
 +    let (Some(a), Some(b)) = (&before.active_window, &after.active_window) else {
 +        return Err("foreground_unknown");
@@ -2900,7 +2943,8 @@ index d81c933..4bab939 100644
 +    match compare_roi(before, after, before.bounds, CaretContext::Public) {
 +        RoiComparison::CursorFlickerOnly => {}
 +        RoiComparison::Unchanged => return Err("pixels_unchanged"),
-+        RoiComparison::MeaningfulChange => return Err("not_thin_only"),
++        RoiComparison::MeaningfulChange if thin_only => return Err("not_thin_only"),
++        RoiComparison::MeaningfulChange => {}
 +        RoiComparison::Inconclusive => return Err("geometry_changed"),
 +    }
 +    let point = |(x, y)| {
@@ -2955,7 +2999,7 @@ index d81c933..4bab939 100644
  /// Map inclusive source pixel endpoints into a possibly reduced capture.
  pub(crate) fn frame_roi(obs: &Observation, roi: Rect) -> Option<(u32, u32, u32, u32)> {
      fn axis(origin: i32, length: u32, start: i32, size: u32, pixels: u32) -> Option<(u32, u32)> {
-@@ -566,6 +651,43 @@ mod tests {
+@@ -566,6 +674,69 @@ mod tests {
          FrameGate::default().compare_roi(before, after, ROI)
      }
  
@@ -2994,6 +3038,32 @@ index d81c933..4bab939 100644
 +        edit_after.active_window.as_mut().unwrap().editable = Some(true);
 +        assert!(thin_drag_trace(&edit_before, &edit_after, (50, 50), (50, 79)).is_err());
 +        assert!(thin_drag_trace(&before, &aligned, (50, 50), (50, 61)).is_err());
++    }
++
++    #[test]
++    fn jayflow_drag_advisory_distinguishes_thick_path_from_off_path_region_change() {
++        let mut before = observation(1, &[]);
++        let window = WindowInfo {
++            id: "synthetic-canvas".into(),
++            title: "Canvas".into(),
++            app: Some("fixture.exe".into()),
++            editable: Some(false),
++            bounds: Some(before.bounds),
++        };
++        before.active_window = Some(window.clone());
++        let mut aligned = observation(2, &[(48, 50, 5, 30)]);
++        aligned.active_window = Some(window.clone());
++        assert!(thin_drag_trace(&before, &aligned, (50, 50), (50, 79)).is_err());
++        assert!(drag_path_advisory(&before, &aligned, (50, 50), (50, 79)).is_ok());
++        let mut unrelated = observation(2, &[(70, 50, 10, 30)]);
++        unrelated.active_window = Some(window.clone());
++        assert!(drag_path_advisory(&before, &unrelated, (50, 50), (50, 79)).is_err());
++        let mut endpoint = observation(2, &[(48, 49, 5, 5), (48, 75, 5, 5)]);
++        endpoint.active_window = Some(window.clone());
++        assert!(drag_path_advisory(&before, &endpoint, (50, 50), (50, 79)).is_err());
++        let mut foreign = aligned.clone();
++        foreign.active_window.as_mut().unwrap().id = "other-window".into();
++        assert!(drag_path_advisory(&before, &foreign, (50, 50), (50, 79)).is_err());
 +    }
 +
      #[test]
