@@ -899,6 +899,16 @@ const intervalPair=setInterval(()=>{{
         report["blocked_reason"]=type(exc).__name__
         return not report["fixture_ready"]
     finally:
+        # On early exit after qualified Owner startup, attempt its exact
+        # resident Stop before the owned child fallback. Never stop by name.
+        if owner and owner.poll() is None and report.get("owner_verified") and not report.get("owner_stopped"):
+            try:
+                status=daemon_status(exe,root,env)
+                if (status.get("instance") or {}).get("pid")==owner.pid:
+                    stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                    if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
+            except (OSError,ValueError,subprocess.TimeoutExpired):pass
         terminate(owner);terminate(fixture);terminate(browser_launcher)
         if server:server.shutdown();server.server_close()
         # The browser may use an existing process; never kill/close it by name.

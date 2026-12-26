@@ -21,7 +21,7 @@ import time
 from desktop_smoke import local_env, terminate
 from model_pipeline_smoke import daemon_status
 from notepad_pipeline_smoke import NativeProcess
-from paint_pipeline_smoke import Surface
+from paint_pipeline_smoke import Surface, bitmap, locate, ink
 
 BUTTONS=["num2Button","num5Button","plusButton","num1Button","num7Button","equalButton"]
 EXPECTED=[2,25,25,1,17,42]
@@ -223,12 +223,18 @@ if('{ident}' -ne ''){{
         if self.handle:self.native.cleanup(self.handle);self.handle=None
 
 
-def run(exe,root,keys=False):
+def run(exe,root,keys=False,launch_first=False):
+    if launch_first and not keys:raise ValueError("launch-first uses keyboard route")
     env=local_env(root);nonce=secrets.token_hex(8)
     report={"scope":"actual_calculator_arithmetic_with_scripted_gemini_wire",
-            "route":"native_keyboard" if keys else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
+            "route":"native_launch_then_keyboard" if launch_first else "native_keyboard" if keys else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
             "owner_verified":False,"owner_stopped":False,"steps":[],"prompt_completed":False}
-    app=owner=server=calc=surface=None;stage=0;lock=threading.Lock()
+    app=owner=server=calc=surface=paint=None;stage=0;lock=threading.Lock()
+    launch_requested=False;launch_verified=False
+
+    def encode_part(part):
+        return json.dumps({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]}).encode()
+
 
     def norm(point):
         x,y=point;vx,vy,vw,vh=surface.virtual
@@ -238,7 +244,7 @@ def run(exe,root,keys=False):
     class Model(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_POST(self):
-            nonlocal stage
+            nonlocal stage,launch_requested,launch_verified
             try:
                 size=int(self.headers.get("Content-Length","0"))
                 if self.path!="/v1beta/models/fixture-model:generateContent" or not 0<size<=12*1024*1024:
@@ -248,7 +254,40 @@ def run(exe,root,keys=False):
                 if nonce not in json.dumps(messages) or not any(d.get("name")==("key" if keys else "click") for d in tools):
                     self.send_error(400);return
                 with lock:
-                    read=calc.read(BUTTONS[stage] if not keys and stage<len(BUTTONS) else None)
+                    initial=None
+                    if launch_first and not launch_requested:
+                        semantic=next((d for d in tools if d.get("name")=="semantic_action"),{})
+                        intents=semantic.get("parameters",{}).get("properties",{}).get("intent",{}).get("enum",[])
+                        if "launch_app" not in intents or not paint or not surface.owned(paint.pid,nonce):
+                            report["launch_reject"]="tool_or_owned_start_unavailable";self.send_error(409);return
+                        launch_requested=True;report["launch_requested"]=True
+                        data=encode_part({"functionCall":{"id":"calc-launch","name":"semantic_action","args":{
+                            "intent":"launch_app","target":"Calculator","expected_effect":"Open Windows Calculator"}}})
+                        self.send_response(200);self.send_header("Content-Type","application/json")
+                        self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+                        return
+                    if launch_first and not launch_verified:
+                        receipt=None
+                        for msg in messages:
+                            for part in msg.get("parts",[]):
+                                fr=part.get("functionResponse",{})
+                                if fr.get("id")=="calc-launch":receipt=fr.get("response",{}).get("result",{}).get("status")
+                        report["launch_receipt"]=receipt if receipt in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                        if receipt not in {"verified","executed","applied_unverified"}:
+                            self.send_error(409);return
+                        deadline=time.monotonic()+8
+                        while time.monotonic()<deadline:
+                            if calc.hwnd or calc.qualify():
+                                initial=calc.read()
+                                if initial and initial["value"]==0 and calc.active():
+                                    launch_verified=True;break
+                            time.sleep(.2)
+                        report["launch_verified_new_calculator"]=launch_verified
+                        report["launch_qualification_reason"]=calc.qualification_reason
+                        report["launch_control_read_reason"]=getattr(calc,"read_reason","not_run")
+                        if not launch_verified:
+                            self.send_error(409);return
+                    read=initial if initial and calc.active() else calc.read(BUTTONS[stage] if not keys and stage<len(BUTTONS) else None)
                     expected=EXPECTED[stage-1] if stage else 0
                     if stage:
                         status=None
@@ -290,34 +329,53 @@ def run(exe,root,keys=False):
         report["calculator_available"]=True
         surface=Surface();native=NativeProcess();before=native.snapshot()
         calc=Calculator(native,before)
-        # Normal disposable CI application environment, no provider key.
-        app=subprocess.Popen([str(calc_exe)],cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        deadline=time.monotonic()+20
-        while time.monotonic()<deadline:
-            if calc.hwnd or calc.qualify():
-                initial=calc.read(None if keys else BUTTONS[0])
-                if initial and initial["value"]==0:
-                    # Make sure all exact expected controls are present before
-                    # allowing any input; unsupported localized/legacy UI BLOCKED.
-                    if keys or all(calc.read(button) is not None for button in BUTTONS):
-                        report["fixture_ready"]=True;break
-            time.sleep(.25)
-        if not report["fixture_ready"]:
-            report["blocked_reason"]="owned_calculator_or_native_controls_unavailable"
-            report["launcher_exit_code"]=app.poll();report["qualified_app"]=bool(calc.hwnd)
-            # Bound preflight diagnostics to categories, no window titles.
-            report.update(native.preflight_facts(before,nonce))
-            fg=native.u.GetForegroundWindow()
-            if fg:
-                text=c.create_unicode_buffer(256)
-                native.u.GetWindowTextW(fg,text,len(text))
-                report["foreground_calculator_title"]=("calculator" in text.value.lower())
-                report["foreground_title_empty"]=not bool(text.value)
-            report["qualification_reason"]=calc.qualification_reason
-            report["foreground_image_category"]=getattr(calc,"image_category","unknown")
-            report["official_image_verified"]=getattr(calc,"official_image",False)
-            report["control_read_reason"]=getattr(calc,"read_reason","not_run")
-            return True
+        if launch_first:
+            # Begin elsewhere, with no Calculator launched by the fixture.
+            # The only open-app action must come from the native model tool.
+            paint_exe=Path(os.environ["SystemRoot"])/"System32"/"mspaint.exe"
+            if not paint_exe.is_file():
+                report["blocked_reason"]="owned_start_paint_unavailable";return True
+            doc=root/(nonce+".bmp");bitmap(doc)
+            paint=subprocess.Popen([str(paint_exe),str(doc)],cwd=root,env=env,
+                                   stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            for _ in range(40):
+                if paint.poll() is not None:break
+                frame=surface.capture(paint.pid,nonce)
+                geometry=locate(frame) if frame else None
+                if geometry and ink(frame,geometry)==[0,0,0,0] and surface.owned(paint.pid,nonce):
+                    report["fixture_ready"]=True;break
+                time.sleep(.5)
+            if not report["fixture_ready"]:
+                report["blocked_reason"]="owned_start_paint_unavailable";return True
+        else:
+            # Normal disposable CI application environment, no provider key.
+            app=subprocess.Popen([str(calc_exe)],cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            deadline=time.monotonic()+20
+            while time.monotonic()<deadline:
+                if calc.hwnd or calc.qualify():
+                    initial=calc.read(None if keys else BUTTONS[0])
+                    if initial and initial["value"]==0:
+                        # Make sure all exact expected controls are present before
+                        # allowing any input; unsupported localized/legacy UI BLOCKED.
+                        if keys or all(calc.read(button) is not None for button in BUTTONS):
+                            report["fixture_ready"]=True;break
+                time.sleep(.25)
+            if not report["fixture_ready"]:
+                report["blocked_reason"]="owned_calculator_or_native_controls_unavailable"
+                report["launcher_exit_code"]=app.poll();report["qualified_app"]=bool(calc.hwnd)
+                # Bound preflight diagnostics to categories, no window titles.
+                report.update(native.preflight_facts(before,nonce))
+                fg=native.u.GetForegroundWindow()
+                if fg:
+                    text=c.create_unicode_buffer(256)
+                    native.u.GetWindowTextW(fg,text,len(text))
+                    report["foreground_calculator_title"]=("calculator" in text.value.lower())
+                    report["foreground_title_empty"]=not bool(text.value)
+                report["qualification_reason"]=calc.qualification_reason
+                report["foreground_image_category"]=getattr(calc,"image_category","unknown")
+                report["official_image_verified"]=getattr(calc,"official_image",False)
+                report["control_read_reason"]=getattr(calc,"read_reason","not_run")
+                return True
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         cfg=root/"stub.toml"
@@ -331,9 +389,9 @@ def run(exe,root,keys=False):
                 if report["owner_verified"]:break
             except (OSError,ValueError,subprocess.TimeoutExpired):pass
             time.sleep(.5)
-        if not report["owner_verified"] or not calc.active():raise RuntimeError("owner_or_calculator_unavailable")
+        if not report["owner_verified"] or not (surface.owned(paint.pid,nonce) if launch_first else calc.active()):raise RuntimeError("owner_or_start_fixture_unavailable")
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",
-                               f"Tính 25 + 17 bằng Calculator đang mở. Fixture {nonce}."],
+                               (f"Mở Calculator và tính 25 + 17. Fixture {nonce}." if launch_first else f"Tính 25 + 17 bằng Calculator đang mở. Fixture {nonce}.")],
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=120)
         report["cli_exit_code"]=result.returncode
         final=calc.read();report["result_exact_42"]=bool(final and final.get("value")==42)
@@ -347,16 +405,26 @@ def run(exe,root,keys=False):
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
-        return (report["result_exact_42"] and report["prompt_completed"] and report["owner_stopped"] and len(report["steps"])==len(BUTTONS) and all(x["display_exact"] for x in report["steps"]))
+        return ((not launch_first or launch_verified) and report["result_exact_42"] and report["prompt_completed"] and report["owner_stopped"] and len(report["steps"])==len(BUTTONS) and all(x["display_exact"] for x in report["steps"]))
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__;return not report["fixture_ready"]
     finally:
+        # On early exit after qualified Owner startup, attempt its exact
+        # resident Stop before the owned child fallback. Never stop by name.
+        if owner and owner.poll() is None and report.get("owner_verified") and not report.get("owner_stopped"):
+            try:
+                status=daemon_status(exe,root,env)
+                if (status.get("instance") or {}).get("pid")==owner.pid:
+                    stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                    if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
+            except (OSError,ValueError,subprocess.TimeoutExpired):pass
         terminate(owner)
         if calc:calc.cleanup()
-        terminate(app)
+        terminate(app);terminate(paint)
         if server:server.shutdown();server.server_close()
         report["calculator_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
-            "VERIFIED_WITH_SCRIPTED_STUB" if report.get("result_exact_42") and report["prompt_completed"] and report["owner_stopped"] and len(report["steps"])==len(BUTTONS) and all(x["display_exact"] for x in report["steps"]) else "FAIL")
+            "VERIFIED_WITH_SCRIPTED_STUB" if (not launch_first or launch_verified) and report.get("result_exact_42") and report["prompt_completed"] and report["owner_stopped"] and len(report["steps"])==len(BUTTONS) and all(x["display_exact"] for x in report["steps"]) else "FAIL")
         print(json.dumps(report,sort_keys=True))
 
 
@@ -364,4 +432,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-calculator-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:]):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:],launch_first="--launch-first" in sys.argv[2:]):raise SystemExit(2)
