@@ -3437,7 +3437,7 @@ index ea81598..f32ab06 100644
 +    }
 +}
 diff --git a/src/models/brain/gemini_http.rs b/src/models/brain/gemini_http.rs
-index 3d4eb2c..072aca1 100644
+index 3d4eb2c..c70f3ea 100644
 --- a/src/models/brain/gemini_http.rs
 +++ b/src/models/brain/gemini_http.rs
 @@ -17,7 +17,54 @@ pub(crate) const OPERATIONAL: bool = true;
@@ -3611,7 +3611,18 @@ index 3d4eb2c..072aca1 100644
      }
  }
  
-@@ -98,12 +237,24 @@ impl Codec for Gemini {
+@@ -65,6 +204,10 @@ pub(in crate::models) struct Reply {
+ }
+ 
+ impl Codec for Gemini {
++    fn retry_header_service_unavailable(&self) -> bool {
++        cfg!(feature = "jayflow-desktop")
++    }
++
+     type Reply = Reply;
+ 
+     fn user(&self, text: &str) -> Value {
+@@ -98,12 +241,24 @@ impl Codec for Gemini {
          messages: Vec<Value>,
      ) -> Result<reqwest::RequestBuilder, ModelError> {
          for tool in &mut tools {
@@ -3637,7 +3648,7 @@ index 3d4eb2c..072aca1 100644
          }
          Ok(cfg.transport.post("").json(&body))
      }
-@@ -123,17 +274,17 @@ impl Codec for Gemini {
+@@ -123,17 +278,17 @@ impl Codec for Gemini {
          for part in parts.drain(..) {
              if let Some(function) = part.get("functionCall") {
                  let id = function.get("id").and_then(Value::as_str);
@@ -3662,7 +3673,7 @@ index 3d4eb2c..072aca1 100644
                      extra_content: id.map(|s| json!(s)),
                  });
              } else if part["thought"] != true
-@@ -174,3 +325,135 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
+@@ -174,3 +329,135 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
      assert_eq!(contents[1]["parts"], parts);
      assert!(contents[2]["parts"][1]["inlineData"]["data"].is_string());
  }
@@ -4011,10 +4022,22 @@ index 8a93f5c..037ad83 100644
 +    );
 +}
 diff --git a/src/models/exchange/bounded.rs b/src/models/exchange/bounded.rs
-index 9d9b54f..bd2ec9b 100644
+index 9d9b54f..4baa83d 100644
 --- a/src/models/exchange/bounded.rs
 +++ b/src/models/exchange/bounded.rs
-@@ -282,14 +282,28 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
+@@ -159,6 +159,11 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
+     fn drain_usage(&self) -> bool {
+         true
+     }
++    /// Explicit opt-in only for adapters whose complete HTTP response is
++    /// converted into actions after successful decoding.
++    fn retry_header_service_unavailable(&self) -> bool {
++        false
++    }
+ 
+     fn user(&self, text: &str) -> Value;
+     fn attach_image(
+@@ -282,14 +287,28 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
          lines.push(format!(
              "Task outcome: {}",
              json!({
@@ -4043,7 +4066,7 @@ index 9d9b54f..bd2ec9b 100644
  enum AfterTools {
      Pending,
      Respond(Vec<Value>, u8),
-@@ -477,7 +491,9 @@ impl Transcript {
+@@ -477,7 +496,9 @@ impl Transcript {
              );
          let answers = codec.answers(
              batch
@@ -4054,7 +4077,47 @@ index 9d9b54f..bd2ec9b 100644
                  .collect(),
          );
          if finish {
-@@ -923,6 +939,28 @@ pub(in crate::models) mod tests {
+@@ -631,12 +652,39 @@ impl<C: Codec> Client<C> {
+     ) -> Result<(), ModelError> {
+         let config = &self.config;
+         let mut recovery = Recovery::default();
++        let mut retried_service_unavailable = false;
+         let (calls, updates, finish_rule, text) = loop {
+             let reply = match self
+                 .complete(ctx, history, recovery.attempts() > 0, &turn, events)
+                 .await
+             {
+                 Ok(reply) => reply,
++                Err(e)
++                    if self.codec.retry_header_service_unavailable()
++                        && !retried_service_unavailable
++                        && matches!(&e.error, ModelError::Http { status: 503, .. }) =>
++                {
++                    // Records::attempt creates Http only from non-success
++                    // response headers, before any successful model record.
++                    // No desktop action is replayed. The previous committed
++                    // tool result and the same bound observation stay intact.
++                    let delay = Duration::from_millis(600);
++                    if Instant::now() + delay >= ctx.deadline {
++                        return Err(e.error);
++                    }
++                    if ctx.cancellation_token.is_cancelled() {
++                        return Err(ModelError::Cancelled);
++                    }
++                    turn.check_response(&history.epoch)?;
++                    recovery.retry(e.error)?;
++                    retried_service_unavailable = true;
++                    tokio::select! {
++                        _ = ctx.cancellation_token.cancelled() => return Err(ModelError::Cancelled),
++                        _ = tokio::time::sleep(delay) => {}
++                    }
++                    turn.check_response(&history.epoch)?;
++                    continue;
++                }
+                 Err(e) if e.limited => {
+                     recovery.retry(e.error)?;
+                     tokio::time::sleep(std::time::Duration::from_millis(
+@@ -923,6 +971,28 @@ pub(in crate::models) mod tests {
      use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
      use tokio::net::TcpListener;
  
@@ -4083,6 +4146,111 @@ index 9d9b54f..bd2ec9b 100644
      fn context() -> Ctx {
          Ctx {
              session_id: "session".into(),
+@@ -1001,6 +1071,104 @@ pub(in crate::models) mod tests {
+         serde_json::from_slice(&body).unwrap()
+     }
+ 
++    async fn unavailable(listener: &TcpListener) -> Value {
++        let socket = tokio::time::timeout(Duration::from_secs(5), listener.accept())
++            .await
++            .unwrap()
++            .unwrap()
++            .0;
++        let mut socket = BufReader::new(socket);
++        let mut headers = String::new();
++        while !headers.ends_with("\r\n\r\n") {
++            assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
++        }
++        let size = headers
++            .lines()
++            .find_map(|line| line.strip_prefix("content-length: "))
++            .unwrap();
++        let mut body = vec![0; size.parse().unwrap()];
++        socket.read_exact(&mut body).await.unwrap();
++        socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
++        serde_json::from_slice(&body).unwrap()
++    }
++
++    #[cfg(feature = "jayflow-desktop")]
++    #[tokio::test]
++    async fn jayflow_retry_header_503_replays_request_once_not_desktop_action() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let mut p = profile("gemini-http", &listener);
++        p.model = Some("gemini-3.5-flash-lite".into());
++        p.reasoning_effort = Some("medium".into());
++        let model = brain::build(&p, None).unwrap();
++        let input = stream::iter([
++            BrainInput::Text("synthetic observe".into()),
++            BrainInput::ToolResult {
++                command_id: "click-once".into(),
++                result: ResultMsg::Verified(Evidence {
++                    observation_id: 17,
++                    verdict: Verdict::Confirmed {
++                        reason: "synthetic click receipt".into(),
++                    },
++                    elapsed: Duration::from_millis(5),
++                }),
++            },
++        ])
++        .boxed();
++        let server = async {
++            let _first = reply(&listener, &[json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
++                {"functionCall":{"id":"click-once","name":"click","args":{"target":{"point":{"x":0.5,"y":0.5}}}}}
++            ]}}]})]).await;
++            let failed = unavailable(&listener).await;
++            let next = reply(
++                &listener,
++                &[
++                    json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
++                        {"functionCall":{"id":"inspect-next","name":"inspect","args":{}}}
++                    ]}}]}),
++                ],
++            )
++            .await;
++            assert_eq!(failed, next);
++            assert_eq!(
++                next.to_string().matches("synthetic click receipt").count(),
++                1
++            );
++            assert!(next.to_string().contains("functionResponse"));
++        };
++        let (events, ()) =
++            tokio::join!(model.open(context(), input).try_collect::<Vec<_>>(), server);
++        let actions: Vec<_> = events
++            .unwrap()
++            .into_iter()
++            .filter_map(|event| match event {
++                BrainEvent::Update { envelope, .. } => Some(envelope.command_id),
++                _ => None,
++            })
++            .collect();
++        assert_eq!(actions, ["click-once", "inspect-next"]);
++        assert_eq!(model.usage().retries, 1);
++    }
++
++    #[cfg(feature = "jayflow-desktop")]
++    #[tokio::test]
++    async fn jayflow_retry_header_503_stops_after_second_failure() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let mut p = profile("gemini-http", &listener);
++        p.model = Some("gemini-3.5-flash-lite".into());
++        p.reasoning_effort = Some("medium".into());
++        let model = brain::build(&p, None).unwrap();
++        let input = stream::iter([BrainInput::Text("synthetic observe".into())]).boxed();
++        let server = async {
++            let first = unavailable(&listener).await;
++            let second = unavailable(&listener).await;
++            assert_eq!(first, second);
++        };
++        let (events, ()) =
++            tokio::join!(model.open(context(), input).try_collect::<Vec<_>>(), server);
++        assert!(events.is_err());
++        assert_eq!(model.usage().retries, 1);
++    }
++
+     pub(in crate::models) async fn two_frames(adapter: &str, records: &[Value]) -> Value {
+         use crate::desktop::{Observation, Rect};
+         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 diff --git a/src/models/routing.rs b/src/models/routing.rs
 index ee4fad0..7649009 100644
 --- a/src/models/routing.rs
