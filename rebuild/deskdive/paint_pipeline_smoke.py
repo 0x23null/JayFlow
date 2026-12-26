@@ -173,12 +173,12 @@ def ink(frame,geometry):
     return results
 
 
-def dog_pixels(frame,geometry,stage):
+def dog_pixels(frame,geometry,stage,baseline=frozenset()):
     """Independently qualify the cumulative intended path and all unexpected
     dark pixels inside the original BMP. Only inset line samples score each
     segment so adjoining endpoints do not falsely count as another stroke."""
     x,y,width,height,pixels=frame
-    allowed=set()
+    allowed=set();planned=set()
     def black(px,py):
         xx,yy=px-x,py-y
         if not (0<=xx<width and 0<=yy<height):return False
@@ -188,11 +188,13 @@ def dog_pixels(frame,geometry,stage):
     for idx,(a,b) in enumerate(DOG_STROKES):
         px,py=project(geometry,a);qx,qy=project(geometry,b)
         length=max(abs(qx-px),abs(qy-py),1)
-        if idx<stage:
-            for t in range(length+1):
-                cx=round(px+(qx-px)*t/length);cy=round(py+(qy-py)*t/length)
-                for dy in range(-3,4):
-                    for dx in range(-3,4):allowed.add((cx+dx,cy+dy))
+        for t in range(length+1):
+            cx=round(px+(qx-px)*t/length);cy=round(py+(qy-py)*t/length)
+            for dy in range(-3,4):
+                for dx in range(-3,4):
+                    point=(cx+dx,cy+dy)
+                    planned.add(point)
+                    if idx<stage:allowed.add(point)
         hits=0
         for t in (.24,.32,.40,.48,.56,.64,.72,.80):
             cx=round(px+(qx-px)*t);cy=round(py+(qy-py)*t)
@@ -200,14 +202,17 @@ def dog_pixels(frame,geometry,stage):
         counts.append(hits)
     left,top=project(geometry,(3,3));right,bottom=project(geometry,(W-4,H-4))
     if not(x<=left<right<x+width and y<=top<bottom<y+height):return None
-    stray=0
+    dark=set()
     for py in range(top,bottom+1):
         for px in range(left,right+1):
-            if black(px,py) and (px,py) not in allowed:stray+=1
-    # Four original fiducials have no fully dark pixels; require genuine
-    # trace coverage on each completed segment, plus no unintended ink.
+            if black(px,py):dark.add((px,py))
+    stray=len(dark-allowed-baseline)
+    # Any preexisting dark pixels may only be frozen from the independently
+    # verified blank fixture, bounded, unchanged across two captures, and
+    # disjoint from every planned segment. Never absorb a new stray pixel.
     return {"counts":counts,"unexpected_dark_pixels":stray,
-            "exact":all(n>=7 for n in counts[:stage]) and stray==0}
+            "dark_pixels":frozenset(dark),"overlaps_plan":bool(dark&planned),
+            "exact":all(n>=7 for n in counts[:stage]) and stray==0 and not bool(baseline&planned)}
 
 
 def run(exe,root,dog=False):
@@ -219,19 +224,37 @@ def run(exe,root,dog=False):
             "real_model_test":"NOT_RUN","drawing":"dog_outline" if dog else "four_strokes","paint_available":False,"fixture_ready":False,
             "owner_verified":False,"owner_stopped":False,"steps":[]}
     paint=owner=server=None;stage=0;geometry=None;surface=None
+    dog_baseline=None;baseline_candidate=None;baseline_geometry=None
     lock=threading.Lock()
 
     def observe(n):
+        nonlocal dog_baseline,baseline_candidate,baseline_geometry
         frame=surface.capture(paint.pid,nonce)
         if not frame:return False
         found=locate(frame)
         if found!=geometry:return False
         if dog:
-            evidence=dog_pixels(frame,geometry,n)
-            if evidence is not None:
-                report["drawing_pixels"]={"stage":n,"verified_segments":sum(v>=7 for v in evidence["counts"][:n]),
-                                          "unexpected_dark_pixels":evidence["unexpected_dark_pixels"]}
-            return bool(evidence and evidence["exact"])
+            evidence=dog_pixels(frame,geometry,n,dog_baseline or frozenset())
+            if evidence is None:return False
+            if dog_baseline is None:
+                # Before owner/model startup, calibrate a tiny stable screen
+                # artifact only outside the future drawing, not a moved or
+                # painted pixel. Never update after any input.
+                dark=evidence["dark_pixels"]
+                report["preflight_dark_pixel_count"]=len(dark)
+                report["preflight_dark_overlaps_drawing"]=evidence["overlaps_plan"]
+                if n!=0 or len(dark)>8 or evidence["overlaps_plan"] or any(evidence["counts"]):
+                    baseline_candidate=None;baseline_geometry=None
+                    return False
+                if baseline_candidate!=dark or baseline_geometry!=geometry:
+                    baseline_candidate=dark;baseline_geometry=geometry
+                    return False
+                dog_baseline=dark
+                report["frozen_baseline_dark_pixels"]=len(dog_baseline)
+                evidence=dog_pixels(frame,geometry,n,dog_baseline)
+            report["drawing_pixels"]={"stage":n,"verified_segments":sum(v>=7 for v in evidence["counts"][:n]),
+                                      "unexpected_dark_pixels":evidence["unexpected_dark_pixels"]}
+            return bool(evidence["exact"])
         counts=ink(frame,geometry)
         if counts is None:return False
         return all(c>=7 if i<n else c==0 for i,c in enumerate(counts))
