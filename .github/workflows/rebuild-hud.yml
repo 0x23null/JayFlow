@@ -27,6 +27,25 @@ jobs:
           ref: 9a5fb9011aed3fc96e622193b4cd1970949c69d7
           persist-credentials: false
           path: engine
+      - name: Inventory installed creative apps (read-only, no launch or install)
+        shell: pwsh
+        run: |
+          $blender = @(Get-Command blender.exe -CommandType Application -ErrorAction SilentlyContinue).Count -gt 0
+          $roblox = @(Get-Command RobloxStudioBeta.exe -CommandType Application -ErrorAction SilentlyContinue).Count -gt 0
+          foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if (!$root) { continue }
+            $foundation = Join-Path $root 'Blender Foundation'
+            if (Test-Path -LiteralPath $foundation -PathType Container) {
+              $blender = $blender -or @(Get-ChildItem -LiteralPath $foundation -Directory -Filter 'Blender*' -ErrorAction SilentlyContinue | Select-Object -First 20 | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'blender.exe') -PathType Leaf }).Count -gt 0
+            }
+          }
+          if ($env:LOCALAPPDATA) {
+            $versions = Join-Path $env:LOCALAPPDATA 'Roblox/Versions'
+            if (Test-Path -LiteralPath $versions -PathType Container) {
+              $roblox = $roblox -or @(Get-ChildItem -LiteralPath $versions -Directory -Filter 'version-*' -ErrorAction SilentlyContinue | Select-Object -First 20 | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'RobloxStudioBeta.exe') -PathType Leaf }).Count -gt 0
+            }
+          }
+          @{creative_inventory_only=$true;blender_present=$blender;roblox_studio_present=$roblox;blender_goal='NOT_RUN';roblox_goal='NOT_RUN'} | ConvertTo-Json -Compress
       - name: Verify exact source and apply patch
         run: python jayflow/rebuild/deskdive/apply_pinned_patch.py jayflow engine
       - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a

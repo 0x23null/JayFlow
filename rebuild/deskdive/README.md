@@ -45,8 +45,8 @@ they do **not** verify a live model's planning or Skydive parity.
 | Native Notepad and Calculator | Exact Unicode text/append and independent Calculator six displays ending 42 using native keyboard. Legacy Calculator button oracle remains unavailable before input. |
 | Actual cross-app goal | Calculator → exact owned Notepad, six independently read arithmetic states and two verified focus/write actions; exact Vietnamese result **Kết quả: 42**, no file saved. [7768a9e](https://github.com/0x23null/JayFlow/actions/runs/51896759821/job/160450624949). |
 | Existing browser local link | Isolated Chrome test profile: native click opens exact local target in the same foreground browser; repeated proof via DOM nonce and OS window identity. |
-| New tab, preserve original | [1cb8a66](https://github.com/0x23null/JayFlow/actions/runs/51909273125/job/160490552256): actual isolated Chrome clicked a local new-tab link, requested target in 219 ms, exact active target tab plus original hidden live-document roundtrip and a fresh final roundtrip; same foreground HWND/PID, CLI 0 and clean Stop. Latest repeat was blocked before prompt due the exact original-tab UIA recheck; repeatability not yet verified. This is a local scripted link, not arbitrary URL navigation or live Gemini. |
-| Launch app from elsewhere | Same run: friendly name Calculator could not resolve, before any arithmetic key. Existing pre-opened keyboard route still passes. Candidate fallback is limited to the exact Calculator names and OS system calc.exe after normal resolution finds no match; registered/ambiguous identity handling remains first. [95e6470](https://github.com/0x23null/JayFlow/actions/runs/51910386049/job/160494071427) passes exact-alias and registration-precedence tests and opens a new independently qualified Calculator with zero display; engine receipt is applied_unverified and the first subsequent key is NACK, so launch-and-calculate still fails. The next test adds a single fresh inspect, never a relaunch or key replay. |
+| New tab, preserve original | [1cb8a66](https://github.com/0x23null/JayFlow/actions/runs/51909273125/job/160490552256): actual isolated Chrome clicked a local new-tab link, requested target in 219 ms, exact active target tab plus original hidden live-document roundtrip and a fresh final roundtrip; same foreground HWND/PID, CLI 0 and clean Stop. [0267569](https://github.com/0x23null/JayFlow/actions/runs/51911371362/job/160497198137) repeats the same proof at 250 ms, CLI0 and clean Stop. One intervening run was blocked before input; this is not yet 5/5 repeatability. This is a local scripted link, not arbitrary URL navigation or live Gemini. |
+| Launch app from elsewhere | Same run: friendly name Calculator could not resolve, before any arithmetic key. Existing pre-opened keyboard route still passes. Candidate fallback is limited to the exact Calculator names and OS system calc.exe after normal resolution finds no match; registered/ambiguous identity handling remains first. [95e6470](https://github.com/0x23null/JayFlow/actions/runs/51910386049/job/160494071427) passes exact-alias and registration-precedence tests and opens a new independently qualified Calculator with zero display; engine receipt is applied_unverified and the first subsequent key is NACK, so launch-and-calculate still fails. [0267569](https://github.com/0x23null/JayFlow/actions/runs/51911371362/job/160497198137) verifies the new Calculator, a single fresh inspect after independently observed launch, all six exact displays through 42, CLI0/ready and clean Stop. No relaunch or key replay. |
 | Default browser | Cold Edge has one verified foreground focus recovery at [80872c0](https://github.com/0x23null/JayFlow/actions/runs/51895852167/job/160447726678), but multiple later failures to prove visible page. Warm Edge remains unreliable. Chrome address-bar Ctrl+L/text succeeds; generic Return requires local confirmation under Standard and is not automatically approved. |
 | Stop | Actual resident Stop during a delayed scripted response: terminal `stopped`, no late input, unchanged independently read field, held inputs clear and owned shutdown. Physical Esc/takeover remains unverified. |
 | HUD / settings | Native HWND and synthetic renderer evidence; exact process lineage, disconnected no-forced-modal setup/Cancel and provider-switch isolation on #38. Actual live-model reply and voice experience remain unverified. |
@@ -55,6 +55,7 @@ See [#3](https://github.com/0x23null/JayFlow/issues/3) for goal acceptance,
 [#21](https://github.com/0x23null/JayFlow/issues/21) for Stop,
 [#31](https://github.com/0x23null/JayFlow/issues/31) for HUD,
 and [#35](https://github.com/0x23null/JayFlow/issues/35) for Paint evidence.
+[#24](https://github.com/0x23null/JayFlow/issues/24) tracks authentic editable Blender and Roblox Studio creative tasks, animation playback, and practical document save/recovery; none of these creative goals have passed live-model QA yet. The disposable runner checks only whether approved apps are already present, never installs, signs in or publishes.
 Do not close live/model issues based on these scripted checks.
 
 ## How the experimental checks run
@@ -78,9 +79,11 @@ against a personal desktop or real provider key.
   A tiny stable pre-input baseline is allowed only outside the planned path;
   pointer parking is setup-only, never after a model prompt.
 - `notepad_pipeline_smoke.py`, `calculator_pipeline_smoke.py --keys`,
+  `calculator_pipeline_smoke.py --keys --launch-first`,
   `calc_notepad_pipeline_smoke.py`: actual owned apps with independent numeric
   and native edit readback. No personal documents, saving or clipboard.
-- `browser_pipeline_smoke.py --cold`, `--warm`, `--warm-gui`, `--warm-link`:
+- `browser_pipeline_smoke.py --cold`, `--warm`, `--warm-gui`, `--warm-link`,
+  `--warm-new-tab-link`:
   distinct default handler, existing isolated browser keyboard, and native
   local hyperlink routes, with exact foreground outcome evidence.
 - `portable_smoke.py`: optimized standalone filename, metadata, size,
