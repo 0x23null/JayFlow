@@ -46,6 +46,23 @@ StepConfirm review cancelled with resident Stop. The provider was scripted:
 this is not evidence that Gemini understands a drawing goal or is faster
 over the live service.
 
+## Native drag-path feedback
+
+A confirmed native drag now distinguishes sampled visual changes along the
+requested segment from a changed region alone. It asks the planner to inspect
+the result when the aligned path is not established. This is advisory only:
+it is not semantic goal verification or permission to act. The existing
+thin-mark exception, verdict, review gate, Stop and block-tail abort remain
+unchanged. A sampled path can also represent item movement rather than ink.
+
+A scoped disposable Windows regression using a scripted Gemini-wire provider
+verified the two focused pixel-evidence tests, native build, five exact grouped
+strokes, block-tail abort, resident Stop, and five exact ungrouped strokes.
+All five ungrouped receipts stated sampled path evidence without claiming
+goal completion. No live-provider call or saved drawing acceptance was
+demonstrated. The next milestone remains a natural model-generated drawing
+and independently verified saved file, without a scripted action sequence.
+
 ## Evidence and limits
 
 Current base evidence is in [PR #33](https://github.com/0x23null/JayFlow/pull/33);
