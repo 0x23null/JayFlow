@@ -590,6 +590,8 @@ probe();
                             # to focus that exact title, rather than stealing
                             # focus inside the harness or claiming completion.
                             matches=visible_marker_windows(nonce)
+                            report["target_visible_marker_window_count"]=len(matches)
+                            report["target_visible_marker_matching_staging_pid"]=sum(1 for _,pid,_ in matches if warm and pid==staging_pid)
                             if not report["page_requested"] or len(matches)!=1 or "focus_window" not in intents:
                                 self.send_error(409);return
                             _,focus_pid,exact_title=matches[0]

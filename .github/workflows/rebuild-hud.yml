@@ -166,6 +166,11 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/calculator_pipeline_smoke.py engine/target/debug/deskdive.exe --keys
+      - name: Verify native cross-app Calculator result into owned Notepad
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/calc_notepad_pipeline_smoke.py engine/target/debug/deskdive.exe
       - name: Check cold and warm native browser routes separately (BLOCKED if preflight unavailable)
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:
