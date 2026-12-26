@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index c5df437..ebfd18b 100644
+index c5df437..f959364 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
@@ -11,6 +11,16 @@ index c5df437..ebfd18b 100644
  tray = ["dep:zbus", "zbus/service"]
  wayland = [
      "dep:bitflags",
+@@ -34,7 +36,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
+ rmp-serde = "1"
+ serde = { version = "1", features = ["derive"] }
+ serde_bytes = "0.11"
+-serde_json = "1"
++# Messages tool replay must preserve binary64 coordinate values exactly.
++serde_json = { version = "1", features = ["float_roundtrip"] }
+ sys-locale = "0.3.2"
+ thiserror = "2"
+ tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 diff --git a/build.rs b/build.rs
 index 5b050b8..03947c1 100644
 --- a/build.rs
@@ -1829,6 +1839,45 @@ index 1454b04..3a618b9 100644
      let exit = match result {
          Ok(()) => ExitCode::SUCCESS,
          Err(e) => {
+diff --git a/src/models/brain/anthropic.rs b/src/models/brain/anthropic.rs
+index ea81598..f32ab06 100644
+--- a/src/models/brain/anthropic.rs
++++ b/src/models/brain/anthropic.rs
+@@ -322,3 +322,34 @@ async fn replay_preserves_signed_thinking_and_the_tool_breakpoint() {
+     assert_eq!(body["messages"][1]["content"][0], thinking);
+     assert_eq!(body["messages"][2]["content"][1]["type"], "image");
+ }
++
++#[test]
++fn jayflow_anthropic_replay_preserves_normalized_coordinates() {
++    // These ordinary normalized screen fractions reproduce the default
++    // parser's one-ULP rounding discrepancy in a signed tool replay.
++    let args = r#"{"from":{"point":{"x":0.024437927663734114,"y":0.042033235581622676}},"to":{"point":{"x":0.059628543499511244,"y":0.5}}}"#;
++    let mut reply = Reply::default();
++    for record in [
++        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
++        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"fixture"}}),
++        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"fixture-signature"}}),
++        json!({"type":"content_block_stop","index":0}),
++        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"stroke-1","name":"drag","input":{}}}),
++        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":args}}),
++        json!({"type":"content_block_stop","index":1}),
++    ] {
++        absorb(&mut reply, &record).unwrap();
++    }
++    let replay = assistant(&reply).unwrap();
++    assert_eq!(replay["content"][0]["signature"], "fixture-signature");
++    assert_eq!(replay["content"][1]["id"], "stroke-1");
++    assert_eq!(replay["content"][1]["name"], "drag");
++    let input = &replay["content"][1]["input"];
++    for (coordinate, expected) in [
++        (&input["from"]["point"]["x"], 4582700974491310342_u64),
++        (&input["from"]["point"]["y"], 4586218448687076741_u64),
++        (&input["to"]["point"]["x"], 4588754199796915848_u64),
++    ] {
++        assert_eq!(coordinate.as_f64().unwrap().to_bits(), expected);
++    }
++}
 diff --git a/src/models/brain/gemini_http.rs b/src/models/brain/gemini_http.rs
 index 3d4eb2c..9afc2d4 100644
 --- a/src/models/brain/gemini_http.rs

@@ -116,10 +116,10 @@ class Surface:
             self.u.ReleaseDC(None,dc)
 
 
-def locate(frame):
+def locate(frame,anchors=ANCHORS):
     x,y,width,height,pixels=frame
     centers=[]
-    for _,_,rgb in ANCHORS:
+    for _,_,rgb in anchors:
         pattern=bytes(reversed(rgb));positions=[];i=0
         while True:
             i=pixels.find(pattern,i)
