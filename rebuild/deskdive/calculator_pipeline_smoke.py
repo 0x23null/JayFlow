@@ -90,23 +90,52 @@ class Calculator:
         # consulted; no browsing the rest of the accessibility tree.
         if not self.active() or (button is not None and button not in BUTTONS):return None
         ident=button or ""
+        legacy=getattr(self,"image_category",None)=="win32calc.exe"
+        names={"num2Button":["2"],"num5Button":["5"],"plusButton":["+","Add","Plus"],
+               "num1Button":["1"],"num7Button":["7"],"equalButton":["=","Equals","Equal"]}
+        legacy_names=",".join("'"+x+"'" for x in names.get(ident,[]))
         script=fr"""
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new({int(self.hwnd)}))
-function Item($id){{
- $cond=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,$id)
- $el=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$cond)
- if($null -eq $el -or $el.Current.IsOffscreen){{throw 'missing element'}}
- return $el
+function ByProperty($property,$value){{
+ $cond=[System.Windows.Automation.PropertyCondition]::new($property,$value)
+ return @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond) | Where-Object {{-not $_.Current.IsOffscreen -and $_.Current.ProcessId -eq {self.pid}}})
 }}
+function Item($id){{
+ $items=@(ByProperty ([System.Windows.Automation.AutomationElement]::AutomationIdProperty) $id)
+ if($items.Count -eq 1){{return $items[0]}}
+ return $null
+}}
+function UniqueButton($labels){{
+ $found=@()
+ foreach($label in $labels){{
+  $found+=@(ByProperty ([System.Windows.Automation.AutomationElement]::NameProperty) $label | Where-Object {{$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.IsEnabled}})
+ }}
+ if($found.Count -ne 1){{return $null}}
+ return $found[0]
+}}
+$legacy=${str(legacy).lower()}
 $display=Item 'CalculatorResults'
+if($null -eq $display -and $legacy){{$display=Item '150'}}
+if($null -eq $display){{
+ [Console]::Write('DISPLAY_NOT_FOUND');exit 2
+}}
+if($display.Current.ControlType -notin @([System.Windows.Automation.ControlType]::Edit,[System.Windows.Automation.ControlType]::Text,[System.Windows.Automation.ControlType]::Document,[System.Windows.Automation.ControlType]::Custom)){{
+ [Console]::Write('DISPLAY_TYPE_UNSUPPORTED');exit 2
+}}
 $text=$display.Current.Name
-if($text -notmatch '^(?:Display is\s*)?(-?\d+)$'){{throw 'unsupported result'}}
+$pattern=$null
+if($display.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)){{$text=$pattern.Current.Value}}
+if($text -notmatch '^(?:Display is\s*)?(-?\d+)$'){{
+ [Console]::Write('DISPLAY_VALUE_UNSUPPORTED');exit 2
+}}
 $r=@{{value=[int]$Matches[1]}}
 if('{ident}' -ne ''){{
  $el=Item '{ident}'
+ if($null -eq $el -and $legacy){{$el=UniqueButton @({legacy_names})}}
+ if($null -eq $el){{[Console]::Write('BUTTON_NOT_FOUND');exit 2}}
  $b=$el.Current.BoundingRectangle
  $rb=$root.Current.BoundingRectangle
  if($el.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button -or
@@ -122,8 +151,12 @@ if('{ident}' -ne ''){{
             result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
                                   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                   timeout=4,encoding="utf-8",errors="replace")
-            if result.returncode!=0 or not self.active():return None
+            if result.returncode!=0 or not self.active():
+                category=result.stdout.strip()
+                self.read_reason=category if category in {"DISPLAY_NOT_FOUND","DISPLAY_TYPE_UNSUPPORTED","DISPLAY_VALUE_UNSUPPORTED","BUTTON_NOT_FOUND"} else "uia_read_unavailable"
+                return None
             value=json.loads(result.stdout)
+            self.read_reason="ok"
             return value if isinstance(value,dict) and isinstance(value.get("value"),int) else None
         except (ValueError,OSError,subprocess.TimeoutExpired):return None
 
@@ -217,6 +250,7 @@ def run(exe,root):
             report["qualification_reason"]=calc.qualification_reason
             report["foreground_image_category"]=getattr(calc,"image_category","unknown")
             report["official_image_verified"]=getattr(calc,"official_image",False)
+            report["control_read_reason"]=getattr(calc,"read_reason","not_run")
             return True
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
