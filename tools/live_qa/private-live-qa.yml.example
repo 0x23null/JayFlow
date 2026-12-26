@@ -1,0 +1,91 @@
+# Copy to .github/workflows/live-qa.yml inside a dedicated PRIVATE repository
+# (for example 0x23null/JayFlow-LiveQA, forks disabled, no PR triggers).
+# Do NOT enable this workflow in the public 0x23null/JayFlow repository.
+#
+# Do NOT assume building from source produces reproducible digests across runners.
+# Deliver a maintainer-reviewed precompiled executable into precompiled/deskdive.exe
+# and pin its exact expected_exe_sha256 before dispatching. Confirm private-account
+# runner minutes and Gemini API quotas/billing separately before running.
+name: Private live-model Windows QA
+
+on:
+  workflow_dispatch:
+    inputs:
+      harness_sha:
+        description: '40-char immutable reviewed SHA supplying tools/live_qa/'
+        required: true
+        type: string
+      target_sha:
+        description: '40-char immutable commit SHA from 0x23null/JayFlow for the precompiled EXE'
+        required: true
+        type: string
+      expected_exe_sha256:
+        description: '64-char lowercase hex SHA-256 digest of the trusted precompiled EXE'
+        required: true
+        type: string
+      engine:
+        description: 'Engine candidate'
+        required: true
+        default: 'deskdive'
+        type: choice
+        options:
+          - deskdive
+          - freefall
+      model:
+        description: 'Exact Gemini model ID'
+        required: true
+        default: 'gemini-2.5-flash'
+        type: string
+      repeats:
+        description: 'Trials per goal (3-5 recommended)'
+        required: true
+        default: '3'
+        type: string
+      max_wall_seconds:
+        description: 'Trial wall budget in seconds (30-1800; excludes 25s cleanup allowance)'
+        required: true
+        default: '900'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  live-windows-qa:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    environment: live-qa
+    steps:
+      # Check out the reviewed QA harness separately from any target source.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: 0x23null/JayFlow
+          ref: ${{ inputs.harness_sha }}
+          persist-credentials: false
+          path: harness
+      # Add your maintainer-approved download step here to fetch the exact
+      # precompiled executable into precompiled/deskdive.exe (never commit
+      # binaries or keys to Git; verify origin digest against expected_exe_sha256).
+      # All workflow inputs are passed via env vars only (zero shell interpolation).
+      - name: Run isolated live-model Windows QA (key scoped to this step only)
+        env:
+          GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+          JAYFLOW_LIVE_QA_PRIVATE: '1'
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LIVE_QA_ENGINE: ${{ inputs.engine }}
+          LIVE_QA_EXE: precompiled/deskdive.exe
+          LIVE_QA_EXPECTED_EXE_SHA256: ${{ inputs.expected_exe_sha256 }}
+          LIVE_QA_TARGET_SHA: ${{ inputs.target_sha }}
+          LIVE_QA_MODEL: ${{ inputs.model }}
+          LIVE_QA_REPEATS: ${{ inputs.repeats }}
+          LIVE_QA_MAX_WALL_SECONDS: ${{ inputs.max_wall_seconds }}
+          LIVE_QA_OUT: live-qa-report.json
+        run: python harness/tools/live_qa/runner.py --mode live --from-env
+      - name: Upload redacted JSON summary only (no screenshots or secrets)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: live-qa-report
+          path: live-qa-report.json
+          if-no-files-found: warn
+          retention-days: 1
