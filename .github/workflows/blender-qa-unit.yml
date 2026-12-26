@@ -1,0 +1,27 @@
+name: Blender QA verifier unit tests (offline)
+on:
+  pull_request:
+    paths:
+      - 'tools/blender_qa/**'
+      - '.github/workflows/blender-qa-unit.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/blender_qa/**'
+      - '.github/workflows/blender-qa-unit.yml'
+permissions:
+  contents: read
+jobs:
+  unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Offline .blend and PNG preview verifier unit tests
+        run: python -m unittest discover -s tools/blender_qa -v
