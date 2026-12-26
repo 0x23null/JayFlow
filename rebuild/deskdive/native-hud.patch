@@ -4718,7 +4718,7 @@ index ea81598..f32ab06 100644
 +    }
 +}
 diff --git a/src/models/brain/gemini_http.rs b/src/models/brain/gemini_http.rs
-index 3d4eb2c..079eb7d 100644
+index 3d4eb2c..570c059 100644
 --- a/src/models/brain/gemini_http.rs
 +++ b/src/models/brain/gemini_http.rs
 @@ -17,7 +17,54 @@ pub(crate) const OPERATIONAL: bool = true;
@@ -4912,7 +4912,7 @@ index 3d4eb2c..079eb7d 100644
      }
  }
  
-@@ -65,6 +224,10 @@ pub(in crate::models) struct Reply {
+@@ -65,17 +224,29 @@ pub(in crate::models) struct Reply {
  }
  
  impl Codec for Gemini {
@@ -4923,7 +4923,28 @@ index 3d4eb2c..079eb7d 100644
      type Reply = Reply;
  
      fn user(&self, text: &str) -> Value {
-@@ -98,12 +261,24 @@ impl Codec for Gemini {
+         json!({"role":"user","parts":[{"text":text}]})
+     }
+-    fn attach_image(&self, turn: &mut Vec<Value>, data: &str, _: &str) -> Result<(), ModelError> {
++    fn lossless_image(&self, detail: &str) -> bool {
++        cfg!(feature = "jayflow-desktop") && detail == "original"
++    }
++    fn attach_image(
++        &self,
++        turn: &mut Vec<Value>,
++        data: &str,
++        detail: &str,
++    ) -> Result<(), ModelError> {
+         let last = turn.last_mut().ok_or_else(invalid_response)?;
+         last["parts"]
+             .as_array_mut()
+             .ok_or_else(invalid_response)?
+-            .push(json!({"inlineData":{"mimeType":"image/jpeg","data":data}}));
++            .push(json!({"inlineData":{"mimeType":if self.lossless_image(detail) {"image/png"} else {"image/jpeg"},"data":data}}));
+         Ok(())
+     }
+ 
+@@ -98,12 +269,24 @@ impl Codec for Gemini {
          messages: Vec<Value>,
      ) -> Result<reqwest::RequestBuilder, ModelError> {
          for tool in &mut tools {
@@ -4949,7 +4970,7 @@ index 3d4eb2c..079eb7d 100644
          }
          Ok(cfg.transport.post("").json(&body))
      }
-@@ -123,17 +298,17 @@ impl Codec for Gemini {
+@@ -123,17 +306,17 @@ impl Codec for Gemini {
          for part in parts.drain(..) {
              if let Some(function) = part.get("functionCall") {
                  let id = function.get("id").and_then(Value::as_str);
@@ -4974,10 +4995,40 @@ index 3d4eb2c..079eb7d 100644
                      extra_content: id.map(|s| json!(s)),
                  });
              } else if part["thought"] != true
-@@ -174,3 +349,184 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
+@@ -174,3 +357,214 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
      assert_eq!(contents[1]["parts"], parts);
      assert!(contents[2]["parts"][1]["inlineData"]["data"].is_string());
  }
++
++#[cfg(feature = "jayflow-desktop")]
++#[tokio::test]
++async fn jayflow_gemini_original_detail_uses_one_lossless_png_on_wire() {
++    use base64::{Engine, engine::general_purpose::STANDARD};
++    let records =
++        [json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]})];
++    let body = crate::models::exchange::bounded::tests::two_frames_with_detail(
++        "gemini-http",
++        &records,
++        Some("original"),
++    )
++    .await;
++    let part = &body["contents"][2]["parts"][1]["inlineData"];
++    assert_eq!(part["mimeType"], "image/png");
++    let bytes = STANDARD.decode(part["data"].as_str().unwrap()).unwrap();
++    assert_eq!(
++        image::guess_format(&bytes).unwrap(),
++        image::ImageFormat::Png
++    );
++    let image = image::load_from_memory(&bytes).unwrap().into_rgb8();
++    assert_eq!(image.dimensions(), (2, 2));
++    assert!(image.pixels().all(|p| p.0 == [0, 0, 0]));
++    let default_body =
++        crate::models::exchange::bounded::tests::two_frames("gemini-http", &records).await;
++    assert_eq!(
++        default_body["contents"][2]["parts"][1]["inlineData"]["mimeType"],
++        "image/jpeg"
++    );
++}
 +
 +#[test]
 +fn jayflow_gemini_grid_is_explicit_and_strict() {
@@ -5245,6 +5296,158 @@ index 4bc2302..5fae0f7 100644
  #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
  pub struct EpochId(pub u64);
  
+diff --git a/src/models/brain/media.rs b/src/models/brain/media.rs
+index 441fc2c..d1f69fe 100644
+--- a/src/models/brain/media.rs
++++ b/src/models/brain/media.rs
+@@ -1,7 +1,11 @@
+ use std::{borrow::Cow, io, sync::Arc};
+ 
+ use base64::{Engine, engine::general_purpose::STANDARD};
+-use image::{ImageError, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
++use image::{
++    ImageEncoder, ImageError, RgbaImage,
++    codecs::{jpeg::JpegEncoder, png::PngEncoder},
++    imageops::FilterType,
++};
+ use serde_json::Value;
+ 
+ use crate::{
+@@ -75,6 +79,46 @@ impl BrainVisual<'_> {
+         encode(self.source.frame.clone(), (edge, edge), usize::MAX, point).await
+     }
+ 
++    /// Explicit lossless encoding of the same already-authorized clean
++    /// observation. Never upscale, crop, add hidden data or modify geometry.
++    pub(in crate::models) async fn http_png(&self, edge: u32) -> Result<String, ModelError> {
++        let frame = self.source.frame.clone();
++        let (width, height) = fit_dimensions(frame.width(), frame.height(), (edge, edge))?;
++        tokio::task::spawn_blocking(move || {
++            // Keep allocation bounded before doing a potentially large encoding.
++            const MAX_PNG_BYTES: usize = 6 * 1024 * 1024;
++            if u64::from(width) * u64::from(height) * 3 > MAX_PNG_BYTES as u64 {
++                return Err(ModelError::Config(
++                    "Lossless screen exceeds size limit; reduce vision_max_edge".into(),
++                ));
++            }
++            let pixels = if frame.dimensions() == (width, height) {
++                Cow::Borrowed(frame.as_ref())
++            } else {
++                Cow::Owned(image::imageops::resize(
++                    frame.as_ref(),
++                    width,
++                    height,
++                    FilterType::Triangle,
++                ))
++            };
++            // RGB, just as the JPEG path: no hidden alpha plane is exported.
++            let rgb = image::DynamicImage::ImageRgba8(pixels.into_owned()).into_rgb8();
++            let mut output = BoundedImageBuffer {
++                bytes: Vec::with_capacity(64 * 1024),
++                limit: MAX_PNG_BYTES,
++            };
++            PngEncoder::new(&mut output)
++                .write_image(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
++                .map_err(|_| {
++                    ModelError::Protocol("Cannot encode bounded lossless screen capture".into())
++                })?;
++            Ok(STANDARD.encode(&output.bytes))
++        })
++        .await
++        .map_err(|_| ModelError::Unavailable("Image encoder".into()))?
++    }
++
+     pub(in crate::models) async fn realtime_jpeg(
+         &self,
+         limit: Option<(u32, u32)>,
+@@ -110,12 +154,12 @@ fn fit_dimensions(
+     Ok((new_w, new_h))
+ }
+ 
+-struct JpegBuffer {
++struct BoundedImageBuffer {
+     bytes: Vec<u8>,
+     limit: usize,
+ }
+ 
+-impl io::Write for JpegBuffer {
++impl io::Write for BoundedImageBuffer {
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+         let len = buf.len().min(self.limit - self.bytes.len());
+         if len == 0 && !buf.is_empty() {
+@@ -153,7 +197,7 @@ async fn encode(
+         if let Some(point) = point {
+             draw_pointing(pixels.to_mut(), point)?;
+         }
+-        let mut output = JpegBuffer {
++        let mut output = BoundedImageBuffer {
+             bytes: Vec::with_capacity(if max_bytes == usize::MAX {
+                 64 * 1024
+             } else {
+@@ -203,6 +247,54 @@ mod tests {
+     use super::*;
+     use image::DynamicImage;
+ 
++    #[tokio::test]
++    async fn jayflow_lossless_screen_keeps_visible_rgb_without_alpha_or_upscale() {
++        use crate::desktop::{Observation, Rect};
++        let mut pixels = RgbaImage::new(8, 6);
++        for (x, y, p) in pixels.enumerate_pixels_mut() {
++            *p = image::Rgba([
++                (x * 31) as u8,
++                (y * 39) as u8,
++                ((x + y) * 13) as u8,
++                (x * 3 + y * 7) as u8,
++            ]);
++        }
++        let source = Observation {
++            observation_id: 23,
++            captured_at: tokio::time::Instant::now(),
++            bounds: Rect {
++                x: -100,
++                y: 12,
++                width: 8,
++                height: 6,
++            },
++            frame: Arc::new(pixels.clone()),
++            monitors: vec![],
++            active_window: None,
++            pointer: None,
++        };
++        let visual = BrainVisual {
++            source: &source,
++            scene_revision: 2,
++        };
++        let raw = STANDARD
++            .decode(visual.http_png(1280).await.unwrap())
++            .unwrap();
++        assert_eq!(image::guess_format(&raw).unwrap(), image::ImageFormat::Png);
++        let rgb = image::load_from_memory(&raw).unwrap().into_rgb8();
++        assert_eq!(rgb.dimensions(), (8, 6));
++        for (x, y, p) in rgb.enumerate_pixels() {
++            assert_eq!(&p.0, &pixels.get_pixel(x, y).0[..3]);
++        }
++        let reduced =
++            image::load_from_memory(&STANDARD.decode(visual.http_png(4).await.unwrap()).unwrap())
++                .unwrap();
++        assert_eq!((reduced.width(), reduced.height()), (4, 3));
++        assert!(visual.http_png(0).await.is_err());
++        assert_eq!(source.bounds.x, -100);
++        assert_eq!(source.frame.as_ref(), &pixels);
++    }
++
+     #[tokio::test]
+     async fn brain_visual_keeps_the_source_and_explicit_coordinates_native() {
+         use crate::desktop::{MonitorInfo, Observation, Rect};
+@@ -273,7 +365,7 @@ mod tests {
+     fn realtime_writer_stops_at_the_first_byte_over_the_base64_limit() {
+         use std::io::Write;
+         for size in [196_607, 196_608, 196_609] {
+-            let mut output = JpegBuffer {
++            let mut output = BoundedImageBuffer {
+                 bytes: Vec::new(),
+                 limit: REALTIME_JPEG_LIMIT,
+             };
 diff --git a/src/models/brain/mod.rs b/src/models/brain/mod.rs
 index 587581c..9c9c9f6 100644
 --- a/src/models/brain/mod.rs
@@ -5669,10 +5872,10 @@ index 357747d..0547bff 100644
              [ActionBlockStep::TypeText { text }] => command(text),
              [_] => false,
 diff --git a/src/models/exchange/bounded.rs b/src/models/exchange/bounded.rs
-index 9d9b54f..4baa83d 100644
+index 9d9b54f..05022a0 100644
 --- a/src/models/exchange/bounded.rs
 +++ b/src/models/exchange/bounded.rs
-@@ -159,6 +159,11 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
+@@ -159,6 +159,16 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
      fn drain_usage(&self) -> bool {
          true
      }
@@ -5681,10 +5884,15 @@ index 9d9b54f..4baa83d 100644
 +    fn retry_header_service_unavailable(&self) -> bool {
 +        false
 +    }
++
++    /// Opt-in wire encoding; default preserves each adapter's JPEG behavior.
++    fn lossless_image(&self, _detail: &str) -> bool {
++        false
++    }
  
      fn user(&self, text: &str) -> Value;
      fn attach_image(
-@@ -282,14 +287,28 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
+@@ -282,14 +292,28 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
          lines.push(format!(
              "Task outcome: {}",
              json!({
@@ -5713,7 +5921,7 @@ index 9d9b54f..4baa83d 100644
  enum AfterTools {
      Pending,
      Respond(Vec<Value>, u8),
-@@ -477,7 +496,9 @@ impl Transcript {
+@@ -477,7 +501,9 @@ impl Transcript {
              );
          let answers = codec.answers(
              batch
@@ -5724,7 +5932,7 @@ index 9d9b54f..4baa83d 100644
                  .collect(),
          );
          if finish {
-@@ -631,12 +652,39 @@ impl<C: Codec> Client<C> {
+@@ -631,12 +657,39 @@ impl<C: Codec> Client<C> {
      ) -> Result<(), ModelError> {
          let config = &self.config;
          let mut recovery = Recovery::default();
@@ -5764,7 +5972,29 @@ index 9d9b54f..4baa83d 100644
                  Err(e) if e.limited => {
                      recovery.retry(e.error)?;
                      tokio::time::sleep(std::time::Duration::from_millis(
-@@ -923,6 +971,28 @@ pub(in crate::models) mod tests {
+@@ -888,9 +941,18 @@ impl<C: Codec> Brain for Client<C> {
+                         scene_revision: revision,
+                     };
+                     turn.image = Some(
+-                        visual
+-                            .http_jpeg(client.config.vision.vision_max_edge, None)
+-                            .await?,
++                        if client
++                            .codec
++                            .lossless_image(&client.config.vision.image_detail)
++                        {
++                            visual
++                                .http_png(client.config.vision.vision_max_edge)
++                                .await?
++                        } else {
++                            visual
++                                .http_jpeg(client.config.vision.vision_max_edge, None)
++                                .await?
++                        },
+                     );
+                 }
+                 client
+@@ -923,6 +985,28 @@ pub(in crate::models) mod tests {
      use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
      use tokio::net::TcpListener;
  
@@ -5793,7 +6023,7 @@ index 9d9b54f..4baa83d 100644
      fn context() -> Ctx {
          Ctx {
              session_id: "session".into(),
-@@ -1001,6 +1071,104 @@ pub(in crate::models) mod tests {
+@@ -1001,7 +1085,113 @@ pub(in crate::models) mod tests {
          serde_json::from_slice(&body).unwrap()
      }
  
@@ -5896,8 +6126,48 @@ index 9d9b54f..4baa83d 100644
 +    }
 +
      pub(in crate::models) async fn two_frames(adapter: &str, records: &[Value]) -> Value {
++        two_frames_with_detail(adapter, records, None).await
++    }
++
++    pub(in crate::models) async fn two_frames_with_detail(
++        adapter: &str,
++        records: &[Value],
++        detail: Option<&str>,
++    ) -> Value {
          use crate::desktop::{Observation, Rect};
          let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+         let mut profile = profile(adapter, &listener);
+@@ -1013,7 +1203,12 @@ pub(in crate::models) mod tests {
+             keep_alive: Some("5m".into()),
+             ..Default::default()
+         });
+-        let model = brain::build(&profile, None).unwrap();
++        let vision = Vision::from(&crate::config::ProviderConfig {
++            vision_detail: detail.map(str::to_owned),
++            ..Default::default()
++        });
++        let model =
++            brain::build_with_vision(&profile, None, MotorMode::Unspecified, vision).unwrap();
+         let frame = |id| BrainInput::Observation {
+             observation: Observation {
+                 observation_id: id,
+@@ -1060,7 +1255,15 @@ pub(in crate::models) mod tests {
+             })
+             .collect();
+         assert_eq!(sent, [1, 3]);
+-        assert_eq!(body.to_string().matches("/9j/").count(), 1);
++        if cfg!(feature = "jayflow-desktop")
++            && adapter == "gemini-http"
++            && detail == Some("original")
++        {
++            assert_eq!(body.to_string().matches("iVBORw0KGgo").count(), 1);
++            assert_eq!(body.to_string().matches("/9j/").count(), 0);
++        } else {
++            assert_eq!(body.to_string().matches("/9j/").count(), 1);
++        }
+         body
+     }
+ 
 diff --git a/src/models/routing.rs b/src/models/routing.rs
 index ee4fad0..7649009 100644
 --- a/src/models/routing.rs

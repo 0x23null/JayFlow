@@ -98,6 +98,24 @@ terminal failed and clean Stop. The layout check uses a synthetic surface;
 the actual Windows test verifies pause/Stop and HUD visibility, not
 rendered text pixels. No live provider, saved creative result or release.
 
+## Optional lossless screen encoding for Gemini HTTP
+
+The existing provider setting `vision_detail = "original"` explicitly
+selects bounded lossless PNG for the Gemini HTTP route in this experimental
+Windows build. This preserves visible RGB before compression and the
+same screen dimensions and normalized coordinate mapping; it neither
+upscales nor includes a new screen region or alpha data. The default
+remains JPEG and other provider routes keep their prior behavior. The
+existing `vision_max_edge` still applies; a lossless screen exceeding the
+6 MiB safety cap is refused, not silently mislabelled or sent by a
+different provider. No new dependency or permission is required.
+
+This may improve small UI label and icon readability; it can increase
+encoded bytes or CPU time on photo-heavy desktops. The exact wire and
+native scripted test are not proof that a live model chooses better
+actions or that end-to-end latency improves. The setting is optional,
+not a new default or paid built-in Computer Use service.
+
 ## Evidence and limits
 
 Current base evidence is in [PR #33](https://github.com/0x23null/JayFlow/pull/33);
