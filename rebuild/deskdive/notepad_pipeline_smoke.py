@@ -31,6 +31,85 @@ class GuiThreadInfo(c.Structure):
               ("hwndMoveSize",w.HWND),("hwndCaret",w.HWND),("rcCaret",w.RECT)]
 
 
+class ProcessEntry(c.Structure):
+    _fields_=[("size",w.DWORD),("usage",w.DWORD),("pid",w.DWORD),
+              ("heap",c.c_size_t),("module",w.DWORD),("threads",w.DWORD),
+              ("parent",w.DWORD),("priority",w.LONG),("flags",w.DWORD),("name",w.WCHAR*260)]
+
+
+class NativeProcess:
+    """Qualify a redirected Notepad instance by new PID + exact document
+    title + installed executable location. Never attach to a prior instance."""
+    def __init__(self):
+        self.k=c.WinDLL("kernel32",use_last_error=True)
+        self.u=c.WinDLL("user32",use_last_error=True)
+        k=self.k;u=self.u
+        k.CreateToolhelp32Snapshot.argtypes=[w.DWORD,w.DWORD]
+        k.CreateToolhelp32Snapshot.restype=w.HANDLE
+        k.Process32FirstW.argtypes=[w.HANDLE,c.POINTER(ProcessEntry)]
+        k.Process32FirstW.restype=w.BOOL
+        k.Process32NextW.argtypes=[w.HANDLE,c.POINTER(ProcessEntry)]
+        k.Process32NextW.restype=w.BOOL
+        k.OpenProcess.argtypes=[w.DWORD,w.BOOL,w.DWORD]
+        k.OpenProcess.restype=w.HANDLE
+        k.CloseHandle.argtypes=[w.HANDLE]
+        k.QueryFullProcessImageNameW.argtypes=[w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD)]
+        k.QueryFullProcessImageNameW.restype=w.BOOL
+        k.WaitForSingleObject.argtypes=[w.HANDLE,w.DWORD]
+        k.WaitForSingleObject.restype=w.DWORD
+        k.TerminateProcess.argtypes=[w.HANDLE,w.UINT]
+        k.TerminateProcess.restype=w.BOOL
+        u.GetForegroundWindow.restype=w.HWND
+        u.GetWindowTextW.argtypes=[w.HWND,w.LPWSTR,c.c_int]
+        u.GetWindowThreadProcessId.argtypes=[w.HWND,c.POINTER(w.DWORD)]
+
+    def snapshot(self):
+        k=self.k;s=k.CreateToolhelp32Snapshot(2,0)
+        if not s or s==c.c_void_p(-1).value:raise RuntimeError("process_snapshot_unavailable")
+        ids=set()
+        try:
+            entry=ProcessEntry();entry.size=c.sizeof(entry)
+            ok=k.Process32FirstW(s,c.byref(entry))
+            if not ok:raise RuntimeError("process_snapshot_empty")
+            while ok:
+                ids.add(entry.pid);ok=k.Process32NextW(s,c.byref(entry))
+        finally:k.CloseHandle(s)
+        return ids
+
+    def qualify(self,before,nonce):
+        hwnd=self.u.GetForegroundWindow()
+        if not hwnd:return None,None
+        title=c.create_unicode_buffer(512)
+        self.u.GetWindowTextW(hwnd,title,len(title))
+        if nonce not in title.value or "notepad" not in title.value.lower():return None,None
+        pid=w.DWORD()
+        if not self.u.GetWindowThreadProcessId(hwnd,c.byref(pid)) or pid.value in before:return None,None
+        k=self.k
+        handle=k.OpenProcess(0x101001,False,pid.value)
+        if not handle:return None,None
+        path=c.create_unicode_buffer(32768);length=w.DWORD(len(path))
+        if not k.QueryFullProcessImageNameW(handle,0,path,c.byref(length)):
+            k.CloseHandle(handle);return None,None
+        normalized=os.path.normcase(os.path.normpath(path.value))
+        system=os.path.normcase(os.path.join(os.environ["SystemRoot"],"System32","notepad.exe"))
+        program_files=os.environ.get("ProgramFiles",r"C:\Program Files")
+        package_root=os.path.normcase(os.path.join(program_files,"WindowsApps","Microsoft.WindowsNotepad_"))
+        in_official_package=normalized.startswith(package_root) and os.path.basename(normalized)=="notepad.exe"
+        if normalized!=system and not in_official_package:
+            k.CloseHandle(handle);return None,None
+        check=w.DWORD()
+        if self.u.GetForegroundWindow()!=hwnd or not self.u.GetWindowThreadProcessId(hwnd,c.byref(check)) or check.value!=pid.value:
+            k.CloseHandle(handle);return None,None
+        return pid.value,handle
+
+    def cleanup(self,handle):
+        if handle:
+            if self.k.WaitForSingleObject(handle,0)!=0:
+                self.k.TerminateProcess(handle,1)
+                self.k.WaitForSingleObject(handle,5000)
+            self.k.CloseHandle(handle)
+
+
 class Editor:
     def __init__(self,pid,nonce):
         self.pid=pid;self.nonce=nonce
@@ -85,7 +164,7 @@ def run(exe,root):
             "real_model_test":"NOT_RUN","notepad_available":False,
             "fixture_ready":False,"owner_verified":False,"owner_stopped":False,
             "steps":[],"prompt_completed":False}
-    app=owner=server=None;editor=None;stage=0;lock=threading.Lock()
+    app=owner=server=None;editor=None;native=None;qualified_handle=None;stage=0;lock=threading.Lock()
 
     class Model(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
@@ -130,12 +209,19 @@ def run(exe,root):
         if not app_exe.is_file():
             report["blocked_reason"]="notepad_not_installed";return True
         report["notepad_available"]=True
+        native=NativeProcess();before=native.snapshot()
         app=subprocess.Popen([str(app_exe),str(doc)],cwd=root,env=env,stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        editor=Editor(app.pid,nonce)
         for _ in range(40):
-            if app.poll() is not None:break
-            if editor.read()=="":
+            # The System32 launcher may redirect to the modern Notepad
+            # package. A new exact process and nonce title are required.
+            if editor is None:
+                pid,qualified_handle=native.qualify(before,nonce)
+                if pid:
+                    report["notepad_redirected"]=pid!=app.pid
+                    report["notepad_owned_new_pid"]=True
+                    editor=Editor(pid,nonce)
+            if editor is not None and editor.read()=="":
                 report["fixture_ready"]=True;break
             time.sleep(.5)
         if not report["fixture_ready"]:
@@ -170,7 +256,9 @@ def run(exe,root):
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__;return not report["fixture_ready"]
     finally:
-        terminate(owner);terminate(app)
+        terminate(owner)
+        if native:native.cleanup(qualified_handle)
+        terminate(app)
         if server:server.shutdown();server.server_close()
         report["notepad_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
             "VERIFIED_WITH_SCRIPTED_STUB" if report.get("text_exact") and report["prompt_completed"] and report["owner_stopped"] and len(report["steps"])==len(PARTS) and all(s["text_exact"] for s in report["steps"]) else "FAIL")
