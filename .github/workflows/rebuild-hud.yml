@@ -214,6 +214,11 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/calculator_pipeline_smoke.py engine/target/debug/deskdive.exe --keys --launch-first
+      - name: Verify native note edit, save and independently reopen owned file
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/notepad_pipeline_smoke.py engine/target/debug/deskdive.exe --save-reopen
       - name: Verify native cross-app Calculator result into owned Notepad
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:
