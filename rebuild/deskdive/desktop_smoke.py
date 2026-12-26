@@ -147,15 +147,17 @@ def settings_cancel_roundtrip(exe,root,env):
             data=status()
             pid=(data.get("instance") or {}).get("pid")
             if pid:
-                api,handle=owned_settings_child(parent.pid,pid,exe)
-                if not handle:break
-                child_pid=pid
-                report["settings_child_owned"]=True
+                if child_pid is None:
+                    api,handle=owned_settings_child(parent.pid,pid,exe)
+                    if not handle:break
+                    child_pid=pid
+                    report["settings_child_owned"]=True
+                elif pid!=child_pid:
+                    break
                 sup=(data.get("session") or {}).get("supervision") or {}
                 _,modal,_=visible_setup(pid)
                 report["settings_child_disconnected"]=data.get("active_route") is None and sup.get("hud_visible") is True and (sup.get("review") or {}).get("review_policy")=="standard" and modal is None
                 if report["settings_child_disconnected"]:break
-                api.CloseHandle(handle);api=handle=None
             time.sleep(.5)
         if handle and report["settings_child_disconnected"] and (status().get("instance") or {}).get("pid")==child_pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
