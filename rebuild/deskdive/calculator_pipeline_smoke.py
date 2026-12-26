@@ -28,6 +28,25 @@ EXPECTED=[2,25,25,1,17,42]
 KEYS=["2","5","+","1","7","="]
 
 
+def calculator_registration():
+    """Disposable fixture's read-only Start registration summary; no names,
+    paths or arbitrary records are returned. Does not launch an app."""
+    script=r"""
+$ErrorActionPreference='Stop'
+if(-not (Get-Command Get-StartApps -ErrorAction SilentlyContinue)){[Console]::Write('unavailable');exit 0}
+$apps=@(Get-StartApps | Where-Object {$_.Name -in @('Calculator','Microsoft Calculator') -or $_.AppID -like 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!*'})
+if($apps.Count -eq 0){[Console]::Write('none')}
+elseif($apps.Count -eq 1){if($apps[0].AppID -like 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!*'){[Console]::Write('one_packaged')}else{[Console]::Write('one_other')}}
+else{[Console]::Write('multiple')}
+"""
+    try:
+        r=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
+            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=7,encoding="utf-8",errors="replace")
+        v=r.stdout.strip()
+        return v if r.returncode==0 and v in {"unavailable","none","one_packaged","one_other","multiple"} else "query_failed"
+    except (OSError,subprocess.TimeoutExpired):return "query_failed"
+
+
 class Calculator:
     def __init__(self,native,before):
         self.native=native;self.before=before
@@ -337,6 +356,7 @@ def run(exe,root,keys=False,launch_first=False):
         surface=Surface();native=NativeProcess();before=native.snapshot()
         calc=Calculator(native,before)
         if launch_first:
+            report["calculator_start_registration"]=calculator_registration()
             # Begin elsewhere, with no Calculator launched by the fixture.
             # The only open-app action must come from the native model tool.
             paint_exe=Path(os.environ["SystemRoot"])/"System32"/"mspaint.exe"
