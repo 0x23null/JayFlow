@@ -19,7 +19,7 @@ import threading
 import time
 
 from desktop_smoke import local_env, terminate
-from model_pipeline_smoke import daemon_status
+from model_pipeline_smoke import daemon_status, read_events
 from notepad_pipeline_smoke import NativeProcess
 from paint_pipeline_smoke import Surface, bitmap, locate, ink
 
@@ -243,12 +243,13 @@ if('{ident}' -ne ''){{
         if self.handle:self.native.cleanup(self.handle);self.handle=None
 
 
-def run(exe,root,keys=False,launch_first=False,named=False):
+def run(exe,root,keys=False,launch_first=False,named=False,named_negative=False):
+    if named_negative:named=True
     if named and (keys or launch_first):raise ValueError("named route is separate")
     if launch_first and not keys:raise ValueError("launch-first uses keyboard route")
     env=local_env(root);nonce=secrets.token_hex(8)
     report={"scope":"actual_calculator_arithmetic_with_scripted_gemini_wire",
-            "route":"native_launch_then_keyboard" if launch_first else "native_keyboard" if keys else "native_named_button" if named else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
+            "route":"native_launch_then_keyboard" if launch_first else "native_keyboard" if keys else "native_named_button_missing" if named_negative else "native_named_button" if named else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
             "owner_verified":False,"owner_stopped":False,"steps":[],"prompt_completed":False}
     app=owner=server=calc=surface=paint=None;stage=0;lock=threading.Lock()
     launch_requested=False;launch_verified=False;launch_recovery=None
@@ -275,6 +276,15 @@ def run(exe,root,keys=False,launch_first=False,named=False):
                 if nonce not in json.dumps(messages) or not any(d.get("name")==("key" if keys else "click_named_button" if named else "click") for d in tools):
                     self.send_error(400);return
                 with lock:
+                    if named_negative:
+                        if stage==0:
+                            stage=1;part={"functionCall":{"id":"missing-button","name":"click_named_button","args":{"name":"Absent QA button "+nonce}}}
+                        else:
+                            stage=2;part={"text":"The exact requested control is absent."}
+                        data=encode_part(part)
+                        self.send_response(200);self.send_header("Content-Type","application/json")
+                        self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+                        return
                     initial=None
                     if launch_first and not launch_requested:
                         semantic=next((d for d in tools if d.get("name")=="semantic_action"),{})
@@ -445,7 +455,7 @@ def run(exe,root,keys=False,launch_first=False,named=False):
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         cfg=root/"stub.toml"
-        cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "gemini-http"\nendpoint = "http://127.0.0.1:{server.server_address[1]}/v1beta"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
+        cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "gemini-http"\nendpoint = "http://127.0.0.1:{server.server_address[1]}/v1beta"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[session_events]\nenabled = true\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
         owner=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(40):
             if owner.poll() is not None:break
@@ -456,12 +466,19 @@ def run(exe,root,keys=False,launch_first=False,named=False):
             except (OSError,ValueError,subprocess.TimeoutExpired):pass
             time.sleep(.5)
         if not report["owner_verified"] or not (surface.owned(paint.pid,nonce) if launch_first else calc.active()):raise RuntimeError("owner_or_start_fixture_unavailable")
+        cursor=max((int(e["stamp"]["sequence"]) for e in read_events(exe,root,env)),default=0) if named_negative else 0
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",
-                               (f"Mở Calculator và tính 25 + 17. Fixture {nonce}." if launch_first else f"Tính 25 + 17 bằng Calculator đang mở. Fixture {nonce}.")],
+                               (f"Kiểm tra nút không tồn tại trong Calculator. Fixture {nonce}." if named_negative else f"Mở Calculator và tính 25 + 17. Fixture {nonce}." if launch_first else f"Tính 25 + 17 bằng Calculator đang mở. Fixture {nonce}.")],
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=120)
         report["cli_exit_code"]=result.returncode
         final=calc.read();report["result_exact_42"]=bool(final and final.get("value")==42)
         report["prompt_completed"]=result.returncode==0 and stage==len(BUTTONS)+1
+        if named_negative:
+            events=read_events(exe,root,env,cursor)
+            acts=[e["fact"]["actuation_settled"] for e in events if "actuation_settled" in e.get("fact",{})]
+            report["missing_button_zero_display"]=bool(final and final.get("value")==0)
+            report["missing_button_no_dispatch"]=bool(acts) and all(a.get("dispatch")=="not_dispatched" for a in acts) and not any("gap" in e.get("fact",{}) for e in events)
+            report["missing_button_refused"]=stage>=1 and report["missing_button_zero_display"] and report["missing_button_no_dispatch"]
         status=daemon_status(exe,root,env)
         session=status.get("session") or {}
         report["owner_state_after_prompt"]=session.get("state")
@@ -471,6 +488,7 @@ def run(exe,root,keys=False,launch_first=False,named=False):
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
+        if named_negative:return report.get("missing_button_refused",False) and report["owner_stopped"]
         return ((not launch_first or launch_verified) and report["result_exact_42"] and report["prompt_completed"] and report["owner_stopped"] and len(report["steps"])==len(BUTTONS) and all(x["display_exact"] for x in report["steps"]))
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__;return not report["fixture_ready"]
@@ -491,6 +509,8 @@ def run(exe,root,keys=False,launch_first=False,named=False):
         if server:server.shutdown();server.server_close()
         report["calculator_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
             "VERIFIED_WITH_SCRIPTED_STUB" if (not launch_first or launch_verified) and report.get("result_exact_42") and report["prompt_completed"] and report["owner_stopped"] and len(report["steps"])==len(BUTTONS) and all(x["display_exact"] for x in report["steps"]) else "FAIL")
+        if named_negative:
+            report["calculator_pipeline"]="BLOCKED" if not report["fixture_ready"] else "VERIFIED_WITH_SCRIPTED_STUB" if report.get("missing_button_refused") and report.get("owner_stopped") else "FAIL"
         print(json.dumps(report,sort_keys=True))
 
 
@@ -498,4 +518,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-calculator-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:],launch_first="--launch-first" in sys.argv[2:],named="--named" in sys.argv[2:]):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:],launch_first="--launch-first" in sys.argv[2:],named="--named" in sys.argv[2:],named_negative="--named-negative" in sys.argv[2:]):raise SystemExit(2)

@@ -226,6 +226,11 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/calculator_pipeline_smoke.py engine/target/debug/deskdive.exe --named
+      - name: Refuse a missing exact named native button without input
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/calculator_pipeline_smoke.py engine/target/debug/deskdive.exe --named-negative
       - name: Verify native note edit, save and independently reopen owned file
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:
