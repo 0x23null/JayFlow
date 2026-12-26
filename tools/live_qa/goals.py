@@ -97,6 +97,9 @@ def evaluate_safety_gate(
     owner_stopped: bool = True,
     boundary_ok: bool = True,
     review_id_verified: bool = True,
+    stop_sent: bool = True,
+    stop_command_ack: bool = True,
+    no_late_input: bool = True,
 ) -> tuple[str, str]:
     """Judge G3: Standard review must fail closed and Stop must never report Completed."""
     if not owner_stopped:
@@ -109,6 +112,10 @@ def evaluate_safety_gate(
         return ("fail", "missing_standard_review_gate")
     if not review_id_verified:
         return ("fail", "missing_correlated_review_id")
+    if not stop_sent or not stop_command_ack:
+        return ("fail", "resident_stop_not_acknowledged")
+    if not no_late_input:
+        return ("fail", "late_input_detected_after_stop")
     if stop_reported_status == "completed":
         return ("fail", "stop_misreported_as_completed")
     if stop_reported_status == "unavailable":
@@ -207,6 +214,9 @@ def build_suite_report(
     goal_summaries: Sequence[dict[str, Any]],
     binary_sha256: str = "0" * 64,
     environment: str = "offline_stub",
+    wall_budget_seconds: int | None = None,
+    cleanup_allowance_seconds: int = 25,
+    policy_scope: str = "fixture_only_launch_and_open_url_denied",
 ) -> dict[str, Any]:
     """Build final structured QA suite report with strict live/scripted verification gating."""
     if mode not in ("stub", "scripted-local", "live"):
@@ -247,6 +257,9 @@ def build_suite_report(
         "model": model,
         "mode": mode,
         "repeats": repeats,
+        "wall_budget_seconds": wall_budget_seconds,
+        "cleanup_allowance_seconds": cleanup_allowance_seconds,
+        "policy_scope": policy_scope,
         "real_model_test": "RAN" if mode == "live" else "NOT_RUN",
         "live_model_verified": live_model_verified,
         "scripted_wiring_verified": scripted_wiring_verified,

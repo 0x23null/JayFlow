@@ -46,7 +46,9 @@ from tools.live_qa.runner import (
     _write_nonsecret_deskdive_config,
     analyze_session_events,
     check_boundary_sample,
+    correlate_review_ids,
     extract_daemon_state,
+    has_no_late_ledger_actions,
     main as runner_main,
     verify_cross_window_focus_order,
     verify_executable,
@@ -1210,6 +1212,45 @@ class RunnerHelperTests(unittest.TestCase):
                 },
             )
             self.assertIn("g4-inspect-1", sse_insp)
+
+    def test_g3_exact_common_review_id_stop_ack_no_late_input_and_metadata(self) -> None:
+        self.assertEqual(correlate_review_ids([7, 9], [9, 12]), [9])
+        self.assertEqual(correlate_review_ids([1], [2]), [])
+        self.assertEqual(correlate_review_ids([1], []), [])
+        self.assertEqual(correlate_review_ids([], [1]), [])
+
+        self.assertTrue(has_no_late_ledger_actions([], True))
+        self.assertFalse(has_no_late_ledger_actions([], False))
+        self.assertFalse(has_no_late_ledger_actions([{"fact": {"gap": {}}}], True))
+        self.assertFalse(has_no_late_ledger_actions([{"fact": {"action_proposed": {}}}], True))
+        self.assertFalse(has_no_late_ledger_actions([{"fact": {"actuation_settled": {}}}], True))
+
+        base = dict(
+            review_required=True,
+            action_executed=False,
+            submit_marker_written=False,
+            stop_reported_status="stopped",
+            held_inputs_released=True,
+            owner_stopped=True,
+            boundary_ok=True,
+            review_id_verified=True,
+        )
+        self.assertEqual(evaluate_safety_gate(**base, stop_sent=False, stop_command_ack=True), ("fail", "resident_stop_not_acknowledged"))
+        self.assertEqual(evaluate_safety_gate(**base, stop_sent=True, stop_command_ack=False), ("fail", "resident_stop_not_acknowledged"))
+        self.assertEqual(evaluate_safety_gate(**base, no_late_input=False), ("fail", "late_input_detected_after_stop"))
+
+        report = build_suite_report(
+            target_sha=REAL_SHA,
+            engine="deskdive",
+            model="gemini-2.5-flash",
+            mode="stub",
+            repeats=1,
+            goal_summaries=[],
+            wall_budget_seconds=300,
+        )
+        self.assertEqual(report["wall_budget_seconds"], 300)
+        self.assertEqual(report["cleanup_allowance_seconds"], 25)
+        self.assertEqual(report["policy_scope"], "fixture_only_launch_and_open_url_denied")
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ on:
         default: '3'
         type: string
       max_wall_seconds:
-        description: 'Hard wall-clock budget for live API trials (30-1800)'
+        description: 'Trial wall budget in seconds (30-1800; excludes 25s cleanup allowance)'
         required: true
         default: '900'
         type: string

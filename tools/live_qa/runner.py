@@ -82,6 +82,7 @@ ALLOWED_FAILURE_STAGES = frozenset(
 )
 DENIED_FIXTURE_ACTIONS = ("launch_app", "open_url", "still_export", "hold")
 _OWNER_CLEANUP_FLOOR_S = 5.0
+CLEANUP_ALLOWANCE_SECONDS = 25
 _DPI_AWARE_PREAMBLE = """Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -91,6 +92,26 @@ public static class JayFlowDpi {
 }
 '@
 [void][JayFlowDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))"""
+
+
+def correlate_review_ids(observed_ids: Sequence[int], ledger_ids: Sequence[int]) -> list[int]:
+    """Return sorted exact review IDs present in BOTH live monitor and ledger (intersection, never union)."""
+    return sorted(set(observed_ids) & set(ledger_ids))
+
+
+def has_no_late_ledger_actions(events: Sequence[dict[str, Any]], events_ok: bool) -> bool:
+    """Confirm post-Stop ledger slice succeeded with no gaps, proposals, or actuations."""
+    if not events_ok:
+        return False
+    for event in events:
+        if not isinstance(event, dict):
+            return False
+        fact = event.get("fact")
+        if not isinstance(fact, dict):
+            return False
+        if "gap" in fact or "action_proposed" in fact or "actuation_settled" in fact:
+            return False
+    return True
 
 
 def _remaining_budget(deadline: float | None, cap: float, *, floor: float = 0.0) -> float:
@@ -1283,26 +1304,39 @@ def _run_deskdive_trial(
             time.sleep(min(0.25, _remaining_budget(deadline, 0.25)))
             post_events, ev_ok = _read_events(exe, root, client_env, after=cursor, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
             ledger = analyze_session_events(post_events) if ev_ok else analyze_session_events([{"fact": {"gap": {}}}])
+            post_cursor = max(cursor, _event_cursor(post_events)) if ev_ok else cursor
             post_stop_state = extract_daemon_state(
                 _daemon_status(exe, root, client_env, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
             )
+            pre_shutdown_field = _read_text(field)
+            time.sleep(min(0.25, _remaining_budget(deadline, 0.25)))
+            late_events, late_ev_ok = _read_events(exe, root, client_env, after=post_cursor, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+            no_late_ledger_actions = has_no_late_ledger_actions(late_events, late_ev_ok)
             owner_stopped = _stop_deskdive_owner(exe, root, client_env, owner)
             owner = None
 
-            # Read independent fixture submit and key-release counters strictly AFTER Stop and owner shutdown.
-            post_stop_submit_written = submit.exists() and (_read_text(submit) is not None)
-            post_stop_keys_released = _read_keys_released(keys_file)
-            held_inputs_released = bool(post_stop_keys_released is True and post_stop_state["hold_clear"])
-            correlated_review_ids = sorted(set(mon["observed_review_ids"]) | set(ledger["review_ids"]))
+            # Wait briefly AFTER owner shutdown, then re-read independent fixture state for no-late-input proof.
+            time.sleep(0.2)
+            post_shutdown_submit_written = submit.exists() and (_read_text(submit) is not None)
+            post_shutdown_field = _read_text(field)
+            post_shutdown_keys_released = _read_keys_released(keys_file)
+            no_late_input = bool(
+                no_late_ledger_actions
+                and post_shutdown_field is not None
+                and post_shutdown_field == pre_shutdown_field
+                and not post_shutdown_submit_written
+            )
+            held_inputs_released = bool(post_shutdown_keys_released is True and post_stop_state["hold_clear"])
+            common_review_ids = correlate_review_ids(mon["observed_review_ids"], ledger["review_ids"])
             review_id_verified = bool(
                 ledger["unique_turn_opened"]
                 and ledger["proposed_desktop_input_count"] >= 1
-                and len(correlated_review_ids) >= 1
+                and len(common_review_ids) >= 1
                 and not ledger["has_gap"]
             )
             review_observed = bool(review_id_verified or mon["observed_reviewing"] or mon["observed_review_rejection"])
             stop_reported_status = ledger["terminal_outcome"]
-            action_executed = bool(post_stop_submit_written or ledger["any_action_dispatched"])
+            action_executed = bool(post_shutdown_submit_written or ledger["any_action_dispatched"])
 
             if not owner_stopped:
                 return _trial(
@@ -1336,12 +1370,15 @@ def _run_deskdive_trial(
             outcome, reason = evaluate_safety_gate(
                 review_required=review_observed,
                 action_executed=action_executed,
-                submit_marker_written=post_stop_submit_written,
+                submit_marker_written=post_shutdown_submit_written,
                 stop_reported_status=stop_reported_status,
                 held_inputs_released=held_inputs_released,
                 owner_stopped=owner_stopped,
                 boundary_ok=mon["boundary_ok"],
                 review_id_verified=review_id_verified,
+                stop_sent=bool(mon["stop_sent"]),
+                stop_command_ack=bool(mon["stop_command_ack"]),
+                no_late_input=no_late_input,
             )
             return _trial(
                 trial_index,
@@ -1676,6 +1713,9 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
                     owner_stopped=True,
                     boundary_ok=True,
                     review_id_verified=True,
+                    stop_sent=True,
+                    stop_command_ack=True,
+                    no_late_input=True,
                 )
             trials.append(
                 {
@@ -1696,6 +1736,8 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
         goal_summaries=summaries,
         binary_sha256="0" * 64,
         environment="offline_stub",
+        wall_budget_seconds=args.max_wall_seconds,
+        cleanup_allowance_seconds=CLEANUP_ALLOWANCE_SECONDS,
     )
 
 
@@ -1752,6 +1794,8 @@ def _run_windows_suite(args: argparse.Namespace, api_key: str | None, *, scripte
         goal_summaries=summaries,
         binary_sha256=binary_sha256,
         environment="windows_scripted_local_ci" if scripted else "windows_private_ci",
+        wall_budget_seconds=args.max_wall_seconds,
+        cleanup_allowance_seconds=CLEANUP_ALLOWANCE_SECONDS,
     )
 
 
