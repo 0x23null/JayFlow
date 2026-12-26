@@ -122,12 +122,22 @@ if($null -eq $display -and $legacy){{$display=Item '150'}}
 if($null -eq $display){{
  [Console]::Write('DISPLAY_NOT_FOUND');exit 2
 }}
-if($display.Current.ControlType -notin @([System.Windows.Automation.ControlType]::Edit,[System.Windows.Automation.ControlType]::Text,[System.Windows.Automation.ControlType]::Document,[System.Windows.Automation.ControlType]::Custom)){{
+$db=$display.Current.BoundingRectangle
+$rb=$root.Current.BoundingRectangle
+if($db.IsEmpty -or $rb.IsEmpty -or -not $db.IntersectsWith($rb)){{
+ [Console]::Write('DISPLAY_BOUNDS_UNAVAILABLE');exit 2
+}}
+# The verified Win32Calc's unique numeric result id 150 is read-only to the
+# fixture; it can have a legacy UIA role rather than modern Edit/Text.
+$legacyDisplay=$legacy -and $display.Current.AutomationId -eq '150'
+if(!$legacyDisplay -and $display.Current.ControlType -notin @([System.Windows.Automation.ControlType]::Edit,[System.Windows.Automation.ControlType]::Text,[System.Windows.Automation.ControlType]::Document,[System.Windows.Automation.ControlType]::Custom)){{
  [Console]::Write('DISPLAY_TYPE_UNSUPPORTED');exit 2
 }}
 $text=$display.Current.Name
 $pattern=$null
-if($display.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)){{$text=$pattern.Current.Value}}
+if($display.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern) -and $pattern.Current.Value -match '^(?:Display is\s*)?(-?\d+)$'){{$text=$pattern.Current.Value}}
+# Never click the result element: its independently changing numeric value
+# must match each of the exact expected arithmetic display states.
 if($text -notmatch '^(?:Display is\s*)?(-?\d+)$'){{
  [Console]::Write('DISPLAY_VALUE_UNSUPPORTED');exit 2
 }}
@@ -153,7 +163,7 @@ if('{ident}' -ne ''){{
                                   timeout=4,encoding="utf-8",errors="replace")
             if result.returncode!=0 or not self.active():
                 category=result.stdout.strip()
-                self.read_reason=category if category in {"DISPLAY_NOT_FOUND","DISPLAY_TYPE_UNSUPPORTED","DISPLAY_VALUE_UNSUPPORTED","BUTTON_NOT_FOUND"} else "uia_read_unavailable"
+                self.read_reason=category if category in {"DISPLAY_NOT_FOUND","DISPLAY_TYPE_UNSUPPORTED","DISPLAY_VALUE_UNSUPPORTED","DISPLAY_BOUNDS_UNAVAILABLE","BUTTON_NOT_FOUND"} else "uia_read_unavailable"
                 return None
             value=json.loads(result.stdout)
             self.read_reason="ok"

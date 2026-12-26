@@ -164,6 +164,11 @@ jobs:
           python jayflow/rebuild/deskdive/browser_pipeline_smoke.py engine/target/debug/deskdive.exe --warm
           $warm = $LASTEXITCODE
           if ($cold -ne 0 -or $warm -ne 0) { throw 'A qualified browser task failed' }
+      - name: Check separate warm GUI navigation in a fresh owned browser profile
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/browser_pipeline_smoke.py engine/target/debug/deskdive.exe --warm-gui
   optimized-portable-size:
     needs: windows-native-build
     # Size/portable evidence remains useful if a qualified browser goal fails.
