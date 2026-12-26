@@ -1,0 +1,118 @@
+name: One-off Blender portable preflight and standalone preview
+on:
+  push:
+    branches: [jay/blender-portable-preflight]
+    paths: ['.github/workflows/blender-portable-preflight.yml', 'rebuild/creative-preview/**']
+permissions:
+  contents: read
+jobs:
+  disposable-windows:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch exact official Blender portable and validate SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'jayflow-blender-4.5.17'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $zip = Join-Path $root 'blender.zip'
+          curl.exe --fail --silent --show-error --proto '=https' --max-time 240 --output $zip 'https://download.blender.org/release/Blender4.5/blender-4.5.17-windows-x64.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Official archive fetch failed' }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '282b9bfc14065d6341c0d70d83992f80bde09d99e0099bff260c94bbec93803d') { throw 'Official archive SHA256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $root
+          $exe = Join-Path $root 'blender-4.5.17-windows-x64/blender.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Expected portable exe absent' }
+          $env:BLENDER_USER_RESOURCES = Join-Path $root 'user'
+          $out = Join-Path $root 'preview'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          "JAYFLOW_BLENDER_EXE=$exe" >> $env:GITHUB_ENV
+          "JAYFLOW_BLENDER_ROOT=$root" >> $env:GITHUB_ENV
+          "JAYFLOW_BLENDER_OUTPUT=$out" >> $env:GITHUB_ENV
+          "BLENDER_USER_RESOURCES=$env:BLENDER_USER_RESOURCES" >> $env:GITHUB_ENV
+          @{blender_archive_verified=$true;archive_bytes=(Get-Item -LiteralPath $zip).Length;version='4.5.17';installation='portable temporary only'} | ConvertTo-Json -Compress
+      - name: Independently inspect whether owned Blender GUI appears
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class JFWindow {
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h,StringBuilder name,int count);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
+            [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out Rect r);
+          }
+          '@
+          $p = $null
+          $result = @{blender_gui_preflight='BLOCKED';owned_foreground=$false;ghost_window=$false;responsive=$false;viewport_bounds=$false;real_model_test='NOT_RUN'}
+          try {
+            $p = Start-Process -FilePath $env:JAYFLOW_BLENDER_EXE -ArgumentList @('--factory-startup','--disable-autoexec','--offline-mode','--window-maximized') -WorkingDirectory $env:JAYFLOW_BLENDER_ROOT -RedirectStandardOutput (Join-Path $env:JAYFLOW_BLENDER_ROOT 'gui-out.txt') -RedirectStandardError (Join-Path $env:JAYFLOW_BLENDER_ROOT 'gui-err.txt') -PassThru
+            for ($i=0; $i -lt 45; $i++) {
+              $p.Refresh()
+              if ($p.HasExited) { $result.exit_code=$p.ExitCode;break }
+              $h=[JFWindow]::GetForegroundWindow();[uint32]$owner=0
+              [void][JFWindow]::GetWindowThreadProcessId($h,[ref]$owner)
+              if ($owner -eq $p.Id -and [JFWindow]::IsWindowVisible($h)) {
+                $result.owned_foreground=$true
+                $name=[Text.StringBuilder]::new(128)
+                [void][JFWindow]::GetClassName($h,$name,128)
+                $result.ghost_window=$name.ToString().StartsWith('GHOST_WindowClass',[StringComparison]::Ordinal)
+                $r=[JFWindow+Rect]::new()
+                $result.viewport_bounds=[JFWindow]::GetWindowRect($h,[ref]$r) -and ($r.Right-$r.Left -ge 640) -and ($r.Bottom-$r.Top -ge 480)
+                $result.responsive=![JFWindow]::IsHungAppWindow($h)
+                if ($result.ghost_window -and $result.viewport_bounds -and $result.responsive) {
+                  $result.blender_gui_preflight='QUALIFIED_WINDOW_ONLY'
+                  break
+                }
+              }
+              Start-Sleep -Seconds 1
+            }
+          } finally {
+            if ($p -and !$p.HasExited) {
+              [void]$p.CloseMainWindow()
+              if (!$p.WaitForExit(3000)) { $p.Kill();$p.WaitForExit() }
+            }
+            $lines = @()
+            foreach ($name in @('gui-out.txt','gui-err.txt')) {
+              $f = Join-Path $env:JAYFLOW_BLENDER_ROOT $name
+              if (Test-Path -LiteralPath $f) { $lines += Get-Content -LiteralPath $f -Tail 20 -ErrorAction SilentlyContinue }
+            }
+            $raw = ($lines -join ' ').ToLowerInvariant()
+            $result.graphics_error_reported = ($raw -match 'opengl|gpu|graphics card|vulkan|unsupported graphics')
+            $result | ConvertTo-Json -Compress
+          }
+      - name: Render standalone fictional workshop scene (not JayFlow output)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = Join-Path $env:GITHUB_WORKSPACE 'rebuild/creative-preview/scene.py'
+          $out = Join-Path $env:JAYFLOW_BLENDER_ROOT 'render-out.txt'
+          $err = Join-Path $env:JAYFLOW_BLENDER_ROOT 'render-err.txt'
+          $p = Start-Process -FilePath $env:JAYFLOW_BLENDER_EXE -ArgumentList @('--background','--factory-startup','--disable-autoexec','--offline-mode','--python-exit-code','2','--python',('"' + $script + '"')) -WorkingDirectory $env:JAYFLOW_BLENDER_ROOT -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+          if (!$p.WaitForExit(480000)) { $p.Kill();$p.WaitForExit();throw 'Bounded CPU preview render timed out' }
+          $png = Join-Path $env:JAYFLOW_BLENDER_OUTPUT 'workshop-preview.png'
+          $blend = Join-Path $env:JAYFLOW_BLENDER_OUTPUT 'fictional-workshop.blend'
+          $ok = $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $png -PathType Leaf) -and (Test-Path -LiteralPath $blend -PathType Leaf) -and ((Get-Content -LiteralPath $out -Tail 30) -match 'JAYFLOW_STANDALONE_SCENE_RENDER_OK')
+          @{standalone_script_preview=[bool]$ok;blender_exit_code=$p.ExitCode;real_model_test='NOT_RUN';jayflow_engine_test='NOT_RUN'} | ConvertTo-Json -Compress
+          if (!$ok) {
+            $raw = ((Get-Content -LiteralPath $out -Tail 20) + (Get-Content -LiteralPath $err -Tail 20)) -join ' '
+            @{graphics_error_reported=($raw -match 'opengl|gpu|graphics card|vulkan');python_exception_reported=($raw -match 'Traceback|Error:')} | ConvertTo-Json -Compress
+            throw 'Standalone Blender preview failed'
+          }
+          Copy-Item -LiteralPath $png -Destination (Join-Path $env:GITHUB_WORKSPACE 'standalone-workshop-preview.png')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: standalone-blender-workshop-preview-not-jayflow
+          path: standalone-workshop-preview.png
+          if-no-files-found: error
+          retention-days: 1
