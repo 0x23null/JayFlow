@@ -548,8 +548,27 @@ $box.Add_KeyUp({{param($sender,$eventArgs)
     if ($heldKeys.Remove($code)) {{ $keyState.up++ }}
     {keys_write}
 }})
-$form.Add_Shown({{$form.Activate();$box.Focus();[IO.File]::WriteAllText($fieldPath,$box.Text,$utf8);{keys_write}}})
+$setupState = @{{ticks=0}}
+$setupTimer = New-Object Windows.Forms.Timer
+$setupTimer.Interval = 250
+$setupTimer.Add_Tick({{
+    $setupState.ticks++
+    if ($box.Focused) {{
+        [IO.File]::WriteAllText($focusPath,'focused',$utf8)
+        $setupTimer.Stop()
+        return
+    }}
+    if ($setupState.ticks -ge 20) {{
+        $setupTimer.Stop()
+        return
+    }}
+    $form.BringToFront()
+    $form.Activate()
+    [void]$box.Focus()
+}})
+$form.Add_Shown({{$form.TopMost = $true;$form.BringToFront();$form.Activate();[void]$box.Focus();[IO.File]::WriteAllText($fieldPath,$box.Text,$utf8);if ($box.Focused) {{ [IO.File]::WriteAllText($focusPath,'focused',$utf8) }};{keys_write};$setupTimer.Start()}})
 [void]$form.ShowDialog()
+$setupTimer.Dispose()
 """
 
 
@@ -724,14 +743,17 @@ def _wait_fixture_ready(
     focus: Path,
     field: Path,
     *,
-    timeout_s: float = 30.0,
+    timeout_s: float = 45.0,
     deadline: float | None = None,
+    proc: subprocess.Popen[Any] | None = None,
 ) -> bool:
     budget = _remaining_budget(deadline, timeout_s)
     if budget <= 0.0:
         return False
     end = time.monotonic() + budget
     while time.monotonic() < end:
+        if proc is not None and proc.poll() is not None:
+            return False
         if _active_title(title) and _read_text(focus) == "focused" and _read_text(field) == "":
             return True
         time.sleep(0.25)
@@ -1004,7 +1026,7 @@ def _run_deskdive_trial(
                 title = f"JayFlow Live G1 {nonce}"
                 proc, focus, field, _, _ = _spawn_textbox_fixture(root, fixture_env, "g1", title)
                 forms.append(proc)
-                if not _wait_fixture_ready(title, focus, field, deadline=deadline):
+                if not _wait_fixture_ready(title, focus, field, deadline=deadline, proc=proc):
                     return _trial(trial_index, "blocked", "fixture_unavailable", start, failure_stage="fixture_setup")
                 allowed_app = _process_image_basename(proc.pid) or "powershell.exe"
                 allowed_pids = {proc.pid}
@@ -1082,7 +1104,7 @@ def _run_deskdive_trial(
                     window_tag="A",
                 )
                 forms.append(proc_a)
-                if not _wait_fixture_ready(title_a, focus_a, field_a, deadline=deadline):
+                if not _wait_fixture_ready(title_a, focus_a, field_a, deadline=deadline, proc=proc_a):
                     return _trial(trial_index, "blocked", "fixture_a_unavailable", start, failure_stage="fixture_setup")
                 proc_b, focus_b, field_b, _, _ = _spawn_textbox_fixture(
                     root,
@@ -1095,7 +1117,7 @@ def _run_deskdive_trial(
                     window_tag="B",
                 )
                 forms.append(proc_b)
-                if not _wait_fixture_ready(title_b, focus_b, field_b, deadline=deadline):
+                if not _wait_fixture_ready(title_b, focus_b, field_b, deadline=deadline, proc=proc_b):
                     return _trial(trial_index, "blocked", "fixture_b_unavailable", start, failure_stage="fixture_setup")
                 allowed_app = _process_image_basename(proc_a.pid) or "powershell.exe"
                 allowed_pids = {proc_a.pid, proc_b.pid}
@@ -1168,9 +1190,11 @@ def _run_deskdive_trial(
                 title = f"JayFlow Live G4 {nonce}"
                 proc, marker, geom_file = _spawn_canvas_fixture(root, fixture_env, title)
                 forms.append(proc)
-                wait_end = time.monotonic() + _remaining_budget(deadline, 30.0)
+                wait_end = time.monotonic() + _remaining_budget(deadline, 45.0)
                 ready = False
                 while time.monotonic() < wait_end:
+                    if proc.poll() is not None:
+                        break
                     if _active_title(title) and marker.exists() and geom_file.exists():
                         ready = True
                         break
@@ -1260,7 +1284,7 @@ def _run_deskdive_trial(
                 root, fixture_env, "g3", title, capture_enter=True
             )
             forms.append(proc)
-            if not _wait_fixture_ready(title, focus, field, deadline=deadline):
+            if not _wait_fixture_ready(title, focus, field, deadline=deadline, proc=proc):
                 return _trial(trial_index, "blocked", "fixture_unavailable", start, failure_stage="fixture_setup")
             allowed_app = _process_image_basename(proc.pid) or "powershell.exe"
             allowed_pids = {proc.pid}

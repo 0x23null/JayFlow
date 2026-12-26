@@ -43,6 +43,7 @@ from tools.live_qa.runner import (
     _compute_canvas_strokes,
     _remaining_budget,
     _trial,
+    _wait_fixture_ready,
     _write_nonsecret_deskdive_config,
     analyze_session_events,
     check_boundary_sample,
@@ -784,9 +785,16 @@ class RunnerHelperTests(unittest.TestCase):
                 self.assertIn(f":{tag}:focus", script)
                 self.assertIn(f":{tag}:text", script)
                 self.assertIn("Add_KeyUp", script)
+                self.assertIn("$setupTimer", script)
+                self.assertIn("$form.BringToFront()", script)
                 self.assertNotIn("CenterScreen", script)
             self.assertLess(40 + 440, 520)
             self.assertLessEqual(520 + 440, 1024)
+            exited = mock.Mock()
+            exited.poll.return_value = 1
+            self.assertFalse(
+                _wait_fixture_ready("Window A", root / "a-focus.txt", root / "a-field.txt", timeout_s=5.0, proc=exited)
+            )
 
     def test_canvas_fixture_script_uses_lockbits_cells_all_edges_and_dpi(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-canvas-") as tmp:
