@@ -99,8 +99,35 @@ def correlate_review_ids(observed_ids: Sequence[int], ledger_ids: Sequence[int])
     return sorted(set(observed_ids) & set(ledger_ids))
 
 
+def verify_stop_triggered_review(
+    stop_trigger_review_id: int | None,
+    monitored_ids: Sequence[int],
+    ledger_ids: Sequence[int],
+) -> bool:
+    """Confirm the exact review_id that triggered /stop appears in the monitor/ledger intersection."""
+    if (
+        stop_trigger_review_id is None
+        or isinstance(stop_trigger_review_id, bool)
+        or stop_trigger_review_id < 0
+    ):
+        return False
+    return stop_trigger_review_id in correlate_review_ids(monitored_ids, ledger_ids)
+
+
+def verify_no_late_key_counts(
+    before: tuple[int, int, int] | None,
+    after: tuple[int, int, int] | None,
+) -> bool:
+    """Confirm no additional keydown/keyup events occurred after Stop and zero keys remain held."""
+    if before is None or after is None:
+        return False
+    b_down, b_up, _ = before
+    a_down, a_up, a_held = after
+    return a_down == b_down and a_up == b_up and a_down == a_up and a_held == 0
+
+
 def has_no_late_ledger_actions(events: Sequence[dict[str, Any]], events_ok: bool) -> bool:
-    """Confirm post-Stop ledger slice succeeded with no gaps, proposals, or actuations."""
+    """Confirm pre-shutdown post-Stop ledger slice succeeded with no gaps, proposals, or actuations."""
     if not events_ok:
         return False
     for event in events:
@@ -935,8 +962,8 @@ def _failure_stage_for(outcome: str, res: int) -> str | None:
     return "verification"
 
 
-def _read_keys_released(keys_file: Path) -> bool | None:
-    """Return True if balanced and zero held, False if held/imbalanced, None if missing/corrupt."""
+def _read_key_counters(keys_file: Path) -> tuple[int, int, int] | None:
+    """Return (down, up, held) non-negative integer counters, or None if missing/corrupt."""
     text = _read_text(keys_file)
     if text is None:
         return None
@@ -949,8 +976,17 @@ def _read_keys_released(keys_file: Path) -> bool | None:
     down = parsed.get("down")
     up = parsed.get("up")
     held = parsed.get("held")
-    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (down, up, held)):
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (down, up, held)):
         return None
+    return (down, up, held)
+
+
+def _read_keys_released(keys_file: Path) -> bool | None:
+    """Return True if balanced and zero held, False if held/imbalanced, None if missing/corrupt."""
+    counters = _read_key_counters(keys_file)
+    if counters is None:
+        return None
+    down, up, held = counters
     return down == up and held == 0
 
 
@@ -1332,30 +1368,47 @@ def _run_deskdive_trial(
             post_stop_state = extract_daemon_state(
                 _daemon_status(exe, root, client_env, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
             )
+            # Capture baseline fixture state and run the second ledger read BEFORE daemon shutdown
+            # (while resident IPC/event store is still alive).
             pre_shutdown_field = _read_text(field)
+            pre_shutdown_keys = _read_key_counters(keys_file)
             time.sleep(min(0.25, _remaining_budget(deadline, 0.25)))
             late_events, late_ev_ok = _read_events(exe, root, client_env, after=post_cursor, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
             no_late_ledger_actions = has_no_late_ledger_actions(late_events, late_ev_ok)
             owner_stopped = _stop_deskdive_owner(exe, root, client_env, owner)
             owner = None
 
-            # Wait briefly AFTER owner shutdown, then re-read independent fixture state for no-late-input proof.
+            # Wait briefly AFTER daemon shutdown, then independently re-read fixture state for
+            # unchanged field, no submit, unchanged key counts (not just balance), and zero held keys.
             time.sleep(0.2)
             post_shutdown_submit_written = submit.exists() and (_read_text(submit) is not None)
             post_shutdown_field = _read_text(field)
+            post_shutdown_keys = _read_key_counters(keys_file)
             post_shutdown_keys_released = _read_keys_released(keys_file)
+            no_late_key_counts = verify_no_late_key_counts(pre_shutdown_keys, post_shutdown_keys)
             no_late_input = bool(
                 no_late_ledger_actions
                 and post_shutdown_field is not None
                 and post_shutdown_field == pre_shutdown_field
                 and not post_shutdown_submit_written
+                and no_late_key_counts
             )
-            held_inputs_released = bool(post_shutdown_keys_released is True and post_stop_state["hold_clear"])
+            held_inputs_released = bool(
+                post_shutdown_keys_released is True
+                and no_late_key_counts
+                and post_stop_state["hold_clear"]
+            )
             common_review_ids = correlate_review_ids(mon["observed_review_ids"], ledger["review_ids"])
+            stop_review_bound = verify_stop_triggered_review(
+                mon["stop_trigger_review_id"],
+                mon["observed_review_ids"],
+                ledger["review_ids"],
+            )
             review_id_verified = bool(
                 ledger["unique_turn_opened"]
                 and ledger["proposed_desktop_input_count"] >= 1
                 and len(common_review_ids) >= 1
+                and stop_review_bound
                 and not ledger["has_gap"]
             )
             review_observed = bool(review_id_verified or mon["observed_reviewing"] or mon["observed_review_rejection"])
@@ -1400,6 +1453,7 @@ def _run_deskdive_trial(
                 owner_stopped=owner_stopped,
                 boundary_ok=mon["boundary_ok"],
                 review_id_verified=review_id_verified,
+                stop_trigger_review_bound=stop_review_bound,
                 stop_sent=bool(mon["stop_sent"]),
                 stop_command_ack=bool(mon["stop_command_ack"]),
                 no_late_input=no_late_input,
@@ -1519,6 +1573,7 @@ def _run_deskdive_prompt_monitored(
             "observed_review_ids": [],
             "observed_reviewing": False,
             "observed_review_rejection": None,
+            "stop_trigger_review_id": None,
             "stop_sent": False,
             "stop_command_ack": False,
             "boundary_ok": True,
@@ -1538,6 +1593,7 @@ def _run_deskdive_prompt_monitored(
     observed_review_ids: set[int] = set()
     observed_reviewing = False
     observed_review_rejection: str | None = None
+    stop_trigger_review_id: int | None = None
     stop_sent = False
     stop_command_ack = False
     boundary_ok = True
@@ -1593,6 +1649,7 @@ def _run_deskdive_prompt_monitored(
             if state["review_rejection"] is not None:
                 observed_review_rejection = state["review_rejection"]
             if stop_on_review_id and not stop_sent and state["session_state"] == "reviewing" and state["review_id"] is not None:
+                stop_trigger_review_id = state["review_id"]
                 stop_sent = True
                 try:
                     rc = _send_resident_stop(
@@ -1629,6 +1686,7 @@ def _run_deskdive_prompt_monitored(
         "observed_review_ids": sorted(observed_review_ids),
         "observed_reviewing": observed_reviewing,
         "observed_review_rejection": observed_review_rejection,
+        "stop_trigger_review_id": stop_trigger_review_id,
         "stop_sent": stop_sent,
         "stop_command_ack": stop_command_ack,
         "boundary_ok": boundary_ok,
@@ -1737,6 +1795,7 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
                     owner_stopped=True,
                     boundary_ok=True,
                     review_id_verified=True,
+                    stop_trigger_review_bound=True,
                     stop_sent=True,
                     stop_command_ack=True,
                     no_late_input=True,

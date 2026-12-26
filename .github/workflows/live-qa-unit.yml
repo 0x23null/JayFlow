@@ -66,4 +66,4 @@ jobs:
         run: python jayflow/tools/live_qa/runner.py --mode scripted-local --from-env
       - name: Assert honest scripted-only flags and 4/4 goal passes
         run: |
-          python -c "import json; r=json.load(open('scripted-integration-report.json', encoding='utf-8')); assert r['real_model_test']=='NOT_RUN', r; assert r['live_model_verified'] is False, r; assert r['scripted_wiring_verified'] is True, r; assert len(r['goals'])==4, r; assert all(g['total']==1 and g['counts']['pass']==1 for g in r['goals']), r; print('SCRIPTED_INTEGRATION_ASSERT_OK')"
+          python -c "import json; r=json.load(open('scripted-integration-report.json', encoding='utf-8')); assert r['real_model_test']=='NOT_RUN', r; assert r['live_model_verified'] is False, r; assert r['scripted_wiring_verified'] is True, r; assert r['policy_scope']=='fixture_only_launch_and_open_url_denied', r; assert r['g3_sampling_sequence']=='second_ledger_read_before_daemon_shutdown_fixture_recheck_after_shutdown', r; assert len(r['goals'])==4, r; assert all(g['total']==1 and g['counts']['pass']==1 for g in r['goals']), r; print('SCRIPTED_INTEGRATION_ASSERT_OK')"

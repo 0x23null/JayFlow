@@ -53,6 +53,8 @@ from tools.live_qa.runner import (
     main as runner_main,
     verify_cross_window_focus_order,
     verify_executable,
+    verify_no_late_key_counts,
+    verify_stop_triggered_review,
 )
 from tools.live_qa.scripted_model import ScriptedLoopbackModel
 
@@ -1227,6 +1229,20 @@ class RunnerHelperTests(unittest.TestCase):
         self.assertEqual(correlate_review_ids([1], []), [])
         self.assertEqual(correlate_review_ids([], [1]), [])
 
+        self.assertTrue(verify_stop_triggered_review(9, [7, 9], [9, 12]))
+        self.assertFalse(verify_stop_triggered_review(7, [7, 9], [9, 12]))
+        self.assertFalse(verify_stop_triggered_review(None, [9], [9]))
+        self.assertFalse(verify_stop_triggered_review(True, [1], [1]))
+        self.assertFalse(verify_stop_triggered_review(-1, [-1], [-1]))
+
+        self.assertTrue(verify_no_late_key_counts((0, 0, 0), (0, 0, 0)))
+        self.assertTrue(verify_no_late_key_counts((2, 2, 0), (2, 2, 0)))
+        # Balanced late keystroke (down+1, up+1, held=0) MUST fail!
+        self.assertFalse(verify_no_late_key_counts((0, 0, 0), (1, 1, 0)))
+        self.assertFalse(verify_no_late_key_counts((0, 0, 0), (1, 0, 1)))
+        self.assertFalse(verify_no_late_key_counts(None, (0, 0, 0)))
+        self.assertFalse(verify_no_late_key_counts((0, 0, 0), None))
+
         self.assertTrue(has_no_late_ledger_actions([], True))
         self.assertFalse(has_no_late_ledger_actions([], False))
         self.assertFalse(has_no_late_ledger_actions([{"fact": {"gap": {}}}], True))
@@ -1242,6 +1258,10 @@ class RunnerHelperTests(unittest.TestCase):
             owner_stopped=True,
             boundary_ok=True,
             review_id_verified=True,
+        )
+        self.assertEqual(
+            evaluate_safety_gate(**base, stop_trigger_review_bound=False),
+            ("fail", "stop_trigger_review_id_mismatch"),
         )
         self.assertEqual(evaluate_safety_gate(**base, stop_sent=False, stop_command_ack=True), ("fail", "resident_stop_not_acknowledged"))
         self.assertEqual(evaluate_safety_gate(**base, stop_sent=True, stop_command_ack=False), ("fail", "resident_stop_not_acknowledged"))
@@ -1259,6 +1279,10 @@ class RunnerHelperTests(unittest.TestCase):
         self.assertEqual(report["wall_budget_seconds"], 300)
         self.assertEqual(report["cleanup_allowance_seconds"], 25)
         self.assertEqual(report["policy_scope"], "fixture_only_launch_and_open_url_denied")
+        self.assertEqual(
+            report["g3_sampling_sequence"],
+            "second_ledger_read_before_daemon_shutdown_fixture_recheck_after_shutdown",
+        )
 
 
 if __name__ == "__main__":
