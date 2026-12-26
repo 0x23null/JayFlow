@@ -98,6 +98,14 @@ foreach($type in @([System.Windows.Automation.ControlType]::Document,[System.Win
         return False
 
 
+def foreground_browser_identity():
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetForegroundWindow.restype=wintypes.HWND
+    hwnd=u.GetForegroundWindow()
+    pid=browser_window_pid(hwnd) if hwnd else None
+    return (hwnd,pid) if pid else None
+
+
 def browser_pid(nonce,stage=False):
     u=ctypes.WinDLL("user32",use_last_error=True)
     u.GetForegroundWindow.restype=wintypes.HWND
@@ -196,30 +204,84 @@ def run(exe,root,warm):
     env=local_env(root)
     nonce=secrets.token_hex(8);title="JayFlow Browser Fixture "+nonce
     route="/test/"+nonce;staging_route="/staging/"+nonce
+    target_focus_route="/focus-target/"+nonce;staging_focus_route="/focus-staging/"+nonce
+    focus_beacons={"target":None,"staging":None}
+    evidence_lock=threading.Lock()
     got_page=threading.Event();got_staging=threading.Event()
     owner=fixture=server=None;stage=0;target=None;staging_pid=None
     started_at=None;page_received_at=None;surface=None;focus_pid=None
     lock=threading.Lock()
 
+    def proven_page_pid(staging=False):
+        # A local, generated document reports focus only after exact title
+        # and heading are rendered, page visibility is visible, and JS sees
+        # document focus. Independently correlate the fresh beacon with the
+        # same real foreground browser HWND+PID at receipt and observation.
+        # A title/UIA marker remains the alternative independent oracle.
+        label="staging" if staging else "target"
+        with evidence_lock:
+            evidence=focus_beacons[label]
+        current=foreground_browser_identity()
+        if evidence and current==evidence[1] and time.monotonic()-evidence[0]<=1.5:
+            report[label+"_marker_proof"]="document_focus_beacon_and_os_foreground"
+            return current[1]
+        pid=browser_pid(nonce,stage=staging)
+        if pid:
+            report[label+"_marker_proof"]="native_title_or_uia"
+        return pid
+
     def fixture_active():
         if warm:
-            return bool(staging_pid and browser_pid(nonce,stage=True)==staging_pid and got_staging.is_set())
+            return bool(staging_pid and proven_page_pid(staging=True)==staging_pid and got_staging.is_set())
         return bool(fixture and fixture.poll() is None and surface and surface.owned(fixture.pid,nonce))
 
     class Local(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_GET(self):
             nonlocal page_received_at
-            if self.path not in (route,staging_route):
+            if self.path not in (route,staging_route,target_focus_route,staging_focus_route):
                 self.send_error(404);return
-            # Do not mistake a probe or model-client call for a browser page.
+            # Only the generated page can reach its nonce-bearing local
+            # focus route; do not treat a model client as a browser.
             ua=self.headers.get("User-Agent","")
             if not any(s in ua for s in ("Chrome/","Firefox/","Edg/","MSIE","Trident/","Opera/")):
                 self.send_error(400);return
+            if self.path in (target_focus_route,staging_focus_route):
+                label="staging" if self.path==staging_focus_route else "target"
+                delivered=got_staging.is_set() if label=="staging" else got_page.is_set()
+                current=foreground_browser_identity()
+                if delivered and current:
+                    with evidence_lock:
+                        focus_beacons[label]=(time.monotonic(),current)
+                    if label=="target":report["target_focus_beacon_observed"]=True
+                    else:report["staging_focus_beacon_observed"]=True
+                self.send_response(204);self.send_header("Cache-Control","no-store")
+                self.end_headers();return
             is_staging=self.path==staging_route
             heading="JayFlow Staging Page " if is_staging else "JayFlow Local Page "
-            data=("<!doctype html><html lang='en'><head><meta charset='utf-8'><title>"+heading+nonce+
-                  "</title></head><body><h1>"+heading+nonce+"</h1><p>Disposable navigation fixture.</p></body></html>").encode()
+            marker=heading+nonce
+            evidence_route=staging_focus_route if is_staging else target_focus_route
+            # Test-oracle script only; the model and desktop motor never get
+            # a scripting capability. No data beyond the nonce, no external
+            # accesses. Beacons stop after 50s, or when the page is not focused.
+            script=f"""<script>
+const expected={json.dumps(marker)}, path={json.dumps(evidence_route)};
+const until=Date.now()+50000;
+function probe(){{
+ if(Date.now()>until){{clearInterval(timer);return;}}
+ const h=document.querySelector('h1');
+ if(document.visibilityState==='visible' && document.hasFocus() &&
+    document.title===expected && h && h.textContent===expected){{
+   fetch(path,{{cache:'no-store',credentials:'omit'}}).catch(()=>{{}});
+ }}
+}}
+const timer=setInterval(probe,300);
+addEventListener('focus',probe);
+addEventListener('visibilitychange',probe);
+probe();
+</script>"""
+            data=("<!doctype html><html lang='en'><head><meta charset='utf-8'><title>"+marker+
+                  "</title></head><body><h1>"+marker+"</h1><p>Disposable navigation fixture.</p>"+script+"</body></html>").encode()
             self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
             self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)))
             self.end_headers();self.wfile.write(data)
@@ -269,7 +331,7 @@ def run(exe,root,warm):
                         deadline=time.monotonic()+8
                         while time.monotonic()<deadline:
                             report["page_requested"]=got_page.is_set()
-                            pid=browser_pid(nonce)
+                            pid=proven_page_pid()
                             report["browser_marker_verified"]=bool(pid)
                             report["reused_browser_pid"]=bool(warm and pid==staging_pid)
                             if report["page_requested"] and report["browser_marker_verified"] and (not warm or report["reused_browser_pid"]):break
@@ -307,7 +369,7 @@ def run(exe,root,warm):
                             self.send_error(409);return
                         deadline=time.monotonic()+8
                         while time.monotonic()<deadline:
-                            pid=browser_pid(nonce)
+                            pid=proven_page_pid()
                             if pid and pid==focus_pid and (not warm or pid==staging_pid):
                                 report["focus_recovery_verified"]=True
                                 report["browser_marker_verified"]=True
@@ -337,7 +399,7 @@ def run(exe,root,warm):
             os.startfile(endpoint+staging_route)
             deadline=time.monotonic()+20;activation_attempted=False
             while time.monotonic()<deadline:
-                staging_pid=browser_pid(nonce,stage=True)
+                staging_pid=proven_page_pid(staging=True)
                 if not staging_pid and got_staging.is_set() and not activation_attempted and visible_marker_windows(nonce,stage=True):
                     activation_attempted=True
                     report["staging_focus_attempted"]=True
@@ -396,7 +458,7 @@ def run(exe,root,warm):
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
         report["cli_exit_code"]=result.returncode
         report["page_requested"]=got_page.is_set()
-        final_pid=browser_pid(nonce)
+        final_pid=proven_page_pid()
         report["browser_marker_verified"]=bool(final_pid)
         report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
         report.update(target_visibility(nonce))
