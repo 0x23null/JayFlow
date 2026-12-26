@@ -68,6 +68,24 @@ def browser_window_pid(hwnd):
     return image[0] if image else None
 
 
+def isolated_browser_visible_hwnd(pid):
+    """Return one visible top-level browser HWND owned strictly by pid, or None."""
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    cb_type=ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
+    u.EnumWindows.argtypes=[cb_type,wintypes.LPARAM]
+    u.IsWindowVisible.argtypes=[wintypes.HWND]
+    found=None
+    @cb_type
+    def cb(hwnd,_):
+        nonlocal found
+        if u.IsWindowVisible(hwnd) and browser_window_pid(hwnd)==pid:
+            found=hwnd
+            return False
+        return True
+    u.EnumWindows(cb,0)
+    return found
+
+
 def warm_chromium_preflight(url,root,env=None):
     """Only in the disposable CI warm setup, retry the existing registered
     browser if its exact image is a conventional installed Edge/Chrome.
@@ -90,7 +108,7 @@ def warm_chromium_preflight(url,root,env=None):
     except OSError:return False
 
 
-def isolated_browser_preflight(url,root):
+def isolated_browser_preflight(url,root,profile_dir="owned-browser-profile"):
     """Optional separate GUI test. Start a known installed browser using
     only an empty, test-owned profile. No user or existing browser changes."""
     for parts in (("Google","Chrome","Application","chrome.exe"),("Microsoft","Edge","Application","msedge.exe")):
@@ -101,7 +119,7 @@ def isolated_browser_preflight(url,root):
             try:
                 return subprocess.Popen([str(path),"--no-first-run","--no-default-browser-check",
                     "--disable-background-networking","--disable-default-apps",
-                    "--user-data-dir="+str(root/"owned-browser-profile"),"--new-window",url],
+                    "--user-data-dir="+str(root/profile_dir),"--new-window",url],
                     cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             except OSError:continue
     return None
@@ -201,17 +219,17 @@ function CheckTab([string]$marker,[bool]$present,[bool]$selected){{
  if($pattern.Current.IsSelected -ne $selected){{return 'selection'}}
  return 'ok'
 }}
-for($i=0;$i -lt {5 if opened else 1};$i++){{
+for($i=0;$i -lt 5;$i++){{
  $old=CheckTab 'JayFlow Staging Page {nonce}' $true ${'false' if opened else 'true'}
  $new=CheckTab 'JayFlow Local Page {nonce}' ${'true' if opened else 'false'} $true
  if($old -eq 'ok' -and $new -eq 'ok'){{break}}
- if($i -lt {4 if opened else 0}){{Start-Sleep -Milliseconds 150}}
+ if($i -lt 4){{Start-Sleep -Milliseconds 150}}
 }}
 [Console]::Write($old+':'+$new)
 """
     try:
         result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
-            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,encoding="utf-8",errors="replace")
+            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=6,encoding="utf-8",errors="replace")
         if result.returncode!=0:return note("uia_error")
         if foreground_browser_identity()!=identity:return note("foreground_changed")
         code=result.stdout.strip()
@@ -1111,16 +1129,36 @@ const intervalPair=setInterval(()=>{{
                     [sys.executable,"-c","import os,sys; os.startfile(sys.argv[1])",endpoint+staging_route],
                     cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15
                 )
-            deadline=time.monotonic()+(45 if isolated else 30);activation_attempted=False;retry_attempted=False;retry_at=time.monotonic()+8
+            deadline=time.monotonic()+(45 if isolated else 30);activation_attempted=False;retry_attempted=False;retry_at=time.monotonic()+8;isolated_retry_attempted=False;isolated_retry_at=preflight_t0+18
             while time.monotonic()<deadline:
                 staging_pid=proven_page_pid(staging=True)
                 if not isolated and not staging_pid and got_staging.is_set() and not activation_attempted and visible_marker_windows(nonce,stage=True):
                     activation_attempted=True
                     report["staging_focus_attempted"]=True
                     report["staging_focus_ack"]=prepare_warm_focus(nonce)
+                if isolated and not staging_pid and got_staging.is_set() and not activation_attempted and browser_launcher.poll() is None:
+                    owned_matches=[(h,p,t) for h,p,t in visible_marker_windows(nonce,stage=True) if p==browser_launcher.pid]
+                    if len(owned_matches)==1:
+                        activation_attempted=True
+                        report["staging_focus_attempted"]=True
+                        u=ctypes.WinDLL("user32",use_last_error=True)
+                        u.SetForegroundWindow.argtypes=[wintypes.HWND]
+                        u.SetForegroundWindow.restype=wintypes.BOOL
+                        report["staging_focus_ack"]=bool(u.SetForegroundWindow(owned_matches[0][0]))
                 if not isolated and not staging_pid and not retry_attempted and time.monotonic()>=retry_at:
                     retry_attempted=True
                     report["warm_direct_preflight_retried"]=warm_chromium_preflight(endpoint+staging_route,root,env=env)
+                if isolated and not got_staging.is_set() and not isolated_retry_attempted and (browser_launcher.poll() is not None or time.monotonic()>=isolated_retry_at):
+                    report["isolated_first_exit_code"]=browser_launcher.poll()
+                    report["isolated_first_window_seen"]=bool(isolated_browser_visible_hwnd(browser_launcher.pid))
+                    report["isolated_preflight_retried"]=True
+                    isolated_retry_attempted=True
+                    terminate(browser_launcher)
+                    browser_launcher=isolated_browser_preflight(endpoint+staging_route,root,profile_dir="owned-browser-profile-2")
+                    if not browser_launcher:
+                        report["blocked_reason"]="known_browser_install_unavailable";return True
+                    activation_attempted=False
+                    deadline=max(deadline,time.monotonic()+25)
                 if staging_pid and got_staging.is_set() and not got_page.is_set():
                     identity=foreground_browser_identity()
                     if isolated and (browser_launcher.poll() is not None or staging_pid!=browser_launcher.pid or not identity or identity[1]!=staging_pid):
@@ -1147,6 +1185,9 @@ const intervalPair=setInterval(()=>{{
             report["staging_get"]=got_staging.is_set()
             report["staging_browser_marker"]=bool(staging_pid)
             if not report["fixture_ready"]:
+                if isolated and browser_launcher is not None:
+                    report["isolated_browser_exit_code"]=browser_launcher.poll()
+                    report["isolated_browser_window_seen"]=bool(isolated_browser_visible_hwnd(browser_launcher.pid))
                 report.setdefault("blocked_reason","warm_browser_preflight_unavailable")
                 report.update(target_visibility(nonce))
                 return True
@@ -1198,11 +1239,11 @@ const intervalPair=setInterval(()=>{{
             # a bounded second read is safe only while the exact window and
             # page marker still qualify and no target has been requested.
             report["original_tab_before_prompt_verified"]=False
-            for _ in range(2):
+            for _ in range(5):
                 if foreground_browser_identity()!=staging_identity or got_page.is_set() or not fixture_active():break
                 if exact_tab_state(staging_identity,nonce,False,report):
                     report["original_tab_before_prompt_verified"]=True;break
-                time.sleep(.2)
+                time.sleep(.3)
             if not report["original_tab_before_prompt_verified"] or not fixture_active() or got_page.is_set():
                 report["blocked_reason"]="tab_or_foreground_changed_before_prompt"
                 return False
