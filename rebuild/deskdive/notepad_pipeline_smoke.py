@@ -91,16 +91,44 @@ class NativeProcess:
         if not k.QueryFullProcessImageNameW(handle,0,path,c.byref(length)):
             k.CloseHandle(handle);return None,None
         normalized=os.path.normcase(os.path.normpath(path.value))
-        system=os.path.normcase(os.path.join(os.environ["SystemRoot"],"System32","notepad.exe"))
+        root=os.environ["SystemRoot"]
+        expected={os.path.normcase(os.path.join(root,"System32","notepad.exe")),
+                  os.path.normcase(os.path.join(root,"notepad.exe"))}
         program_files=os.environ.get("ProgramFiles",r"C:\Program Files")
-        package_root=os.path.normcase(os.path.join(program_files,"WindowsApps","Microsoft.WindowsNotepad_"))
-        in_official_package=normalized.startswith(package_root) and os.path.basename(normalized)=="notepad.exe"
-        if normalized!=system and not in_official_package:
+        apps_root=os.path.normcase(os.path.join(program_files,"WindowsApps"))
+        try:
+            relative=Path(normalized).relative_to(apps_root)
+            package=relative.parts[0]
+            in_official_package=package.startswith("microsoft.windowsnotepad_") and package.endswith("__8wekyb3d8bbwe") and os.path.basename(normalized)=="notepad.exe"
+        except (ValueError,IndexError):
+            in_official_package=False
+        if normalized not in expected and not in_official_package:
             k.CloseHandle(handle);return None,None
         check=w.DWORD()
         if self.u.GetForegroundWindow()!=hwnd or not self.u.GetWindowThreadProcessId(hwnd,c.byref(check)) or check.value!=pid.value:
             k.CloseHandle(handle);return None,None
         return pid.value,handle
+
+    def preflight_facts(self,before,nonce):
+        # Diagnostics are bounded booleans only, never actual window titles.
+        hwnd=self.u.GetForegroundWindow()
+        if not hwnd:return {"foreground_present":False}
+        title=c.create_unicode_buffer(512)
+        self.u.GetWindowTextW(hwnd,title,len(title))
+        pid=w.DWORD()
+        tid=self.u.GetWindowThreadProcessId(hwnd,c.byref(pid))
+        handle=self.k.OpenProcess(0x1000,False,pid.value) if tid else None
+        app_category="unknown"
+        if handle:
+            try:
+                path=c.create_unicode_buffer(32768);length=w.DWORD(len(path))
+                if self.k.QueryFullProcessImageNameW(handle,0,path,c.byref(length)):
+                    name=os.path.basename(path.value).lower()
+                    app_category=("notepad" if name=="notepad.exe" else "paint" if name=="mspaint.exe"
+                                  else "store" if name in {"winstore.app.exe","applicationframehost.exe"} else "other")
+            finally:self.k.CloseHandle(handle)
+        return {"foreground_present":True,"foreground_new_pid":pid.value not in before if tid else None,
+                "foreground_nonce_title":nonce in title.value,"foreground_app_category":app_category}
 
     def cleanup(self,handle):
         if handle:
@@ -225,7 +253,11 @@ def run(exe,root):
                 report["fixture_ready"]=True;break
             time.sleep(.5)
         if not report["fixture_ready"]:
-            report["blocked_reason"]="owned_native_edit_unavailable";return True
+            report["blocked_reason"]="owned_native_edit_unavailable"
+            report["launcher_exit_code"]=app.poll()
+            report.update(native.preflight_facts(before,nonce))
+            report["qualified_owned_editor"]=editor is not None
+            return True
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         cfg=root/"stub.toml"
