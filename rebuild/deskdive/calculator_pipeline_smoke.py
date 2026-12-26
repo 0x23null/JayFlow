@@ -91,8 +91,8 @@ class Calculator:
         if not self.active() or (button is not None and button not in BUTTONS):return None
         ident=button or ""
         legacy=getattr(self,"image_category",None)=="win32calc.exe"
-        names={"num2Button":["2"],"num5Button":["5"],"plusButton":["+","Add","Plus"],
-               "num1Button":["1"],"num7Button":["7"],"equalButton":["=","Equals","Equal"]}
+        names={"num2Button":["2","Two"],"num5Button":["5","Five"],"plusButton":["+","Add","Plus"],
+               "num1Button":["1","One"],"num7Button":["7","Seven"],"equalButton":["=","Equals","Equal"]}
         legacy_names=",".join("'"+x+"'" for x in names.get(ident,[]))
         script=fr"""
 $ErrorActionPreference='Stop'
@@ -108,10 +108,13 @@ function Item($id){{
  if($items.Count -eq 1){{return $items[0]}}
  return $null
 }}
+function IsButton($element){{
+ return $element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -or ({str(legacy).lower().replace("true","$true").replace("false","$false")} -and $element.Current.ClassName -eq 'Button')
+}}
 function UniqueButton($labels){{
  $found=@()
  foreach($label in $labels){{
-  $found+=@(ByProperty ([System.Windows.Automation.AutomationElement]::NameProperty) $label | Where-Object {{$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.IsEnabled}})
+  $found+=@(ByProperty ([System.Windows.Automation.AutomationElement]::NameProperty) $label | Where-Object {{(IsButton $_) -and $_.Current.IsEnabled}})
  }}
  if($found.Count -ne 1){{return $null}}
  return $found[0]
@@ -145,10 +148,10 @@ $r=@{{value=[int]$Matches[1]}}
 if('{ident}' -ne ''){{
  $el=Item '{ident}'
  if($null -eq $el -and $legacy){{$el=UniqueButton @({legacy_names})}}
- if($null -eq $el){{[Console]::Write('BUTTON_NOT_FOUND');exit 2}}
+ if($null -eq $el){{[Console]::Write(($r|ConvertTo-Json -Compress));exit 3}}
  $b=$el.Current.BoundingRectangle
  $rb=$root.Current.BoundingRectangle
- if($el.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button -or
+ if(!(IsButton $el) -or
     -not $el.Current.IsEnabled -or $b.IsEmpty -or $b.Width -le 0 -or $b.Height -le 0 -or
     $rb.IsEmpty -or -not $b.IntersectsWith($rb)){{throw 'unsupported button'}}
  $r.x=[int][Math]::Round($b.X+$b.Width/2)
@@ -161,6 +164,15 @@ if('{ident}' -ne ''){{
             result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
                                   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                   timeout=4,encoding="utf-8",errors="replace")
+            if result.returncode==3 and legacy and button and self.active():
+                value=json.loads(result.stdout)
+                if isinstance(value,dict) and isinstance(value.get("value"),int):
+                    point=self.native_button(names[button])
+                    if point:
+                        self.read_reason="native_legacy_button_ok"
+                        return {**value,"x":point[0],"y":point[1]}
+                self.read_reason="BUTTON_NOT_FOUND"
+                return None
             if result.returncode!=0 or not self.active():
                 category=result.stdout.strip()
                 self.read_reason=category if category in {"DISPLAY_NOT_FOUND","DISPLAY_TYPE_UNSUPPORTED","DISPLAY_VALUE_UNSUPPORTED","DISPLAY_BOUNDS_UNAVAILABLE","BUTTON_NOT_FOUND"} else "uia_read_unavailable"
@@ -169,6 +181,42 @@ if('{ident}' -ne ''){{
             self.read_reason="ok"
             return value if isinstance(value,dict) and isinstance(value.get("value"),int) else None
         except (ValueError,OSError,subprocess.TimeoutExpired):return None
+
+    def native_button(self,labels):
+        # Read only the known owned Win32Calc native Button children;
+        # captions are never logged. Actual clicks still go through JayFlow.
+        if not self.active() or getattr(self,"image_category",None)!="win32calc.exe":return None
+        u=self.native.u
+        callback=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
+        u.EnumChildWindows.argtypes=[w.HWND,callback,w.LPARAM]
+        u.GetClassNameW.argtypes=[w.HWND,w.LPWSTR,c.c_int]
+        u.IsWindowVisible.argtypes=[w.HWND];u.IsWindowEnabled.argtypes=[w.HWND]
+        u.GetWindowRect.argtypes=[w.HWND,c.POINTER(w.RECT)]
+        u.SendMessageTimeoutW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM,w.UINT,w.UINT,c.POINTER(c.c_size_t)]
+        u.SendMessageTimeoutW.restype=c.c_ssize_t
+        u.WindowFromPoint.argtypes=[w.POINT];u.WindowFromPoint.restype=w.HWND
+        found=[];wanted={label.casefold() for label in labels};seen=0
+        @callback
+        def cb(hwnd,_):
+            nonlocal seen
+            if not self.active():return False
+            seen+=1
+            if seen>120:return False
+            pid=w.DWORD()
+            if not u.GetWindowThreadProcessId(hwnd,c.byref(pid)) or pid.value!=self.pid:return True
+            name=c.create_unicode_buffer(64)
+            u.GetClassNameW(hwnd,name,len(name))
+            if name.value.casefold()!="button" or not u.IsWindowVisible(hwnd) or not u.IsWindowEnabled(hwnd):return True
+            buf=c.create_unicode_buffer(64);result=c.c_size_t()
+            if not u.SendMessageTimeoutW(hwnd,0x000D,len(buf),c.addressof(buf),2,100,c.byref(result)):return True
+            if result.value>=len(buf)-1 or buf.value.replace("&","").strip().casefold() not in wanted:return True
+            rect=w.RECT()
+            if u.GetWindowRect(hwnd,c.byref(rect)) and rect.right>rect.left and rect.bottom>rect.top:
+                x=(rect.left+rect.right)//2;y=(rect.top+rect.bottom)//2
+                if u.WindowFromPoint(w.POINT(x,y))==hwnd:found.append((x,y))
+            return True
+        u.EnumChildWindows(self.hwnd,cb,0)
+        return found[0] if len(found)==1 and seen<=120 and self.active() else None
 
     def cleanup(self):
         if self.handle:self.native.cleanup(self.handle);self.handle=None
