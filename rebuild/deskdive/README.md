@@ -73,3 +73,22 @@ JayFlow 0.2.4-dev (development version, not a tag/release), retaining upstream
 copyright attribution and a single executable. The optimized CI build checks
 an unsigned native EXE's exact version metadata and upstream 21 MiB size
 ceiling; it reports the digest but does **not** upload or publish the binary.
+
+### Direct-launch HUD / disconnected settings experiment
+
+No-argument launch opens a disconnected native HUD using a separate generated
+idle profile (no providers, no speech, no hosted capture or credential route).
+Click the idle HUD's AI settings affordance or the local panel/tray AI settings
+entry. The resident must first acknowledge Stop and release input; only after
+normal shutdown does it open the explicit native provider settings dialog in
+a new process. On Cancel, return to a fresh disconnected HUD; on Start, the
+existing session-only key and explicit provider consent stay in that new owner
+process. No credentials passed through arguments, saved in config, or forwarded
+between processes. Existing explicit CLI and --jayflow-setup remain available.
+
+The implementation is an experimental intermediate design: the settings dialog
+is no longer forced on launch; it is not seamless live provider switching or
+persistent credentials. CI checks explicit Settings HWND/masked input/Cancel
+and actual no-argument disconnected HUD, exact owner PID, no modal and clean stop.
+Actual physical HUD-to-settings-to-resident handoff and real model consent
+remain separately required. Never fake approval or claim live-model pass.

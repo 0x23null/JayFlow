@@ -99,10 +99,10 @@ index 00d03ce..56351eb 100644
          if [
              Some(self.kind.as_str()),
 diff --git a/src/config/persist.rs b/src/config/persist.rs
-index ccd1b7c..b9b2bdd 100644
+index ccd1b7c..e32a64e 100644
 --- a/src/config/persist.rs
 +++ b/src/config/persist.rs
-@@ -642,3 +642,18 @@ macos_stream_idle_secs = 3
+@@ -642,3 +642,23 @@ macos_stream_idle_secs = 3
          assert!(!text.contains("max_disk_mb"));
      }
  }
@@ -111,8 +111,13 @@ index ccd1b7c..b9b2bdd 100644
 +/// normal settings file or write any API secret into TOML.
 +#[cfg(all(windows, feature = "jayflow-desktop"))]
 +pub fn save_jayflow_profile(path: &Path, app: &AppConfig) -> io::Result<()> {
-+    if path.file_name().and_then(|s| s.to_str()) != Some("jayflow-native.toml") {
-+        return Err(io::ErrorKind::InvalidInput.into());
++    match path.file_name().and_then(|s| s.to_str()) {
++        Some("jayflow-native.toml") => {}
++        Some("jayflow-idle.toml")
++            if app.providers.is_empty()
++                && app.routing.brain.provider() == "disabled"
++                && app.routing.speech.provider() == "disabled" => {}
++        _ => return Err(io::ErrorKind::InvalidInput.into()),
 +    }
 +    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
 +    crate::private_fs::create_private_dir(dir)?;
@@ -411,12 +416,35 @@ index 34e1a81..d4af872 100644
              Err(ControlError::Desktop(DesktopError::Preflight(code))) => {
                  self.refuse(*code);
                  if sent {
+diff --git a/src/daemon/server.rs b/src/daemon/server.rs
+index b95146a..93fd25f 100644
+--- a/src/daemon/server.rs
++++ b/src/daemon/server.rs
+@@ -899,6 +899,18 @@ impl DaemonServer {
+                 return IpcResponse::Accepted;
+             }
+             OpenConsole => {
++                #[cfg(all(windows, feature = "jayflow-desktop"))]
++                if crate::jayflow_setup::gui_active() {
++                    // This is the local HUD/tray action, not a provider command.
++                    // Never open a credential dialog while the old Owner can
++                    // capture or hold input. Require successful ordered Stop.
++                    if let Err(error) = self.stop().await {
++                        return error.into();
++                    }
++                    crate::jayflow_setup::request_settings();
++                    self.0.cancel.cancel();
++                    return IpcResponse::Accepted;
++                }
+                 let spawned = std::env::current_exe()
+                     .is_ok_and(|exe| spawn_console(&exe, &self.0.config, self.0.config_explicit));
+                 return if spawned {
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
-index 0000000..338e1a0
+index 0000000..31fb344
 --- /dev/null
 +++ b/src/jayflow_setup.rs
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,373 @@
 +//! Experimental JayFlow native setup. No live provider calls happen here.
 +//! Credentials are session-only, never passed through argv or environment and
 +//! never serialized. The actual existing Owner still controls all desktop input.
@@ -424,7 +452,13 @@ index 0000000..338e1a0
 +    AppConfig, CredentialsStore, EnvFileStore, ProviderConfig, SecretSource, SecretValue, persist,
 +};
 +use crate::models::{Catalog, ModelError, RoutePlan};
-+use std::{path::PathBuf, sync::Mutex};
++use std::{
++    path::PathBuf,
++    sync::{
++        Mutex,
++        atomic::{AtomicBool, Ordering},
++    },
++};
 +
 +mod win32;
 +
@@ -519,6 +553,46 @@ index 0000000..338e1a0
 +}
 +static SESSION: Mutex<Option<BoundSession>> = Mutex::new(None);
 +
++// These flags are set only by the native GUI entry point, never by a model
++// or IPC command. The idle GUI has no hosted route and no API credential.
++static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
++static GUI_IDLE: AtomicBool = AtomicBool::new(false);
++static SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
++
++pub fn enter_gui(idle: bool) {
++    GUI_IDLE.store(idle, Ordering::Release);
++    GUI_ACTIVE.store(true, Ordering::Release);
++}
++pub fn gui_active() -> bool {
++    GUI_ACTIVE.load(Ordering::Acquire)
++}
++pub fn gui_idle() -> bool {
++    GUI_IDLE.load(Ordering::Acquire)
++}
++
++/// Called by the resident's local panel only after input/Owner stopped.
++pub fn request_settings() {
++    if gui_active() {
++        SETTINGS_REQUESTED.store(true, Ordering::Release);
++    }
++}
++pub fn take_settings_request() -> bool {
++    SETTINGS_REQUESTED.swap(false, Ordering::AcqRel)
++}
++
++pub fn reopen(settings: bool) -> Result<(), &'static str> {
++    let exe = std::env::current_exe().map_err(|_| "Cannot resolve JayFlow.exe.")?;
++    let mut command = std::process::Command::new(exe);
++    if settings {
++        command.arg("--jayflow-settings");
++    }
++    // No key in argv, environment or profile passed across processes.
++    command
++        .spawn()
++        .map(drop)
++        .map_err(|_| "Could not reopen JayFlow.")
++}
++
 +/// Only the exact selected provider/model/destination can resolve this key.
 +/// Route projection may normalize the endpoint; compare canonical access.
 +fn session_matches(bound: &ProviderConfig, provider: &ProviderConfig) -> Result<bool, ModelError> {
@@ -601,6 +675,24 @@ index 0000000..338e1a0
 +        .join("deskdive");
 +    Ok(root.join("jayflow-native.toml"))
 +}
++/// The default launch is a visible, disconnected HUD. It cannot reuse a
++/// hosted profile or resolve a previously entered session-only key.
++pub fn idle_profile() -> Result<PathBuf, &'static str> {
++    let path = profile_path()?.with_file_name("jayflow-idle.toml");
++    let app = idle_config();
++    persist::save_jayflow_profile(&path, &app)
++        .map_err(|_| "Could not create the disconnected JayFlow profile.")?;
++    Ok(path)
++}
++
++fn idle_config() -> AppConfig {
++    let mut app = AppConfig::default();
++    app.ui.onboarding_completed = true;
++    app.control.review_policy = crate::control::ReviewPolicy::Standard;
++    app.control.execution_mode = crate::control::ExecutionMode::Standard;
++    app
++}
++
 +fn last_choice(path: &std::path::Path) -> Option<(Provider, String)> {
 +    // Read only the dedicated, validated, non-secret profile. No credential is loaded.
 +    let app = AppConfig::from_file(path).ok()?;
@@ -637,6 +729,33 @@ index 0000000..338e1a0
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    #[test]
++    fn jayflow_setup_idle_has_no_provider_or_credential_route() {
++        let app = idle_config();
++        assert!(app.providers.is_empty());
++        assert_eq!(app.routing.brain.provider(), "disabled");
++        assert_eq!(app.routing.speech.provider(), "disabled");
++        assert_eq!(
++            app.control.review_policy,
++            crate::control::ReviewPolicy::Standard
++        );
++        assert!(matches!(
++            RoutePlan::resolve(&app, &Catalog::builtin()).unwrap().brain,
++            crate::models::BrainPlan::Disabled
++        ));
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("jayflow-idle.toml");
++        let (hosted, _) = Choice {
++            provider: Provider::Gemini,
++            model: "synthetic-test-model".into(),
++            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
++        }
++        .into_config()
++        .unwrap();
++        assert!(persist::save_jayflow_profile(&path, &hosted).is_err());
++        assert!(!path.exists());
++    }
++
 +    #[test]
 +    fn jayflow_setup_route_and_secret_are_separate() {
 +        for p in Provider::ALL {
@@ -701,7 +820,7 @@ index 0000000..338e1a0
 +}
 diff --git a/src/jayflow_setup/win32.rs b/src/jayflow_setup/win32.rs
 new file mode 100644
-index 0000000..42f1766
+index 0000000..c8f0ed8
 --- /dev/null
 +++ b/src/jayflow_setup/win32.rs
 @@ -0,0 +1,392 @@
@@ -1063,7 +1182,7 @@ index 0000000..42f1766
 +        let hwnd = CreateWindowExW(
 +            WS_EX_APPWINDOW,
 +            CLASS,
-+            w!("JayFlow - Setup"),
++            w!("JayFlow - Settings"),
 +            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
 +            CW_USEDEFAULT,
 +            CW_USEDEFAULT,
@@ -1111,7 +1230,7 @@ index 19f93e5..5b9ed0f 100644
  pub mod mcp;
  pub mod models;
 diff --git a/src/main.rs b/src/main.rs
-index 1454b04..ceb1952 100644
+index 1454b04..3a618b9 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -1,3 +1,7 @@
@@ -1149,7 +1268,7 @@ index 1454b04..ceb1952 100644
      let min_execution_mode = if local {
          configure_host_roles(&mut app, &store, command)?
      } else {
-@@ -1744,7 +1750,37 @@ fn main() -> ExitCode {
+@@ -1744,7 +1750,51 @@ fn main() -> ExitCode {
          );
          ExitStatusCode::Usage.into()
      };
@@ -1158,16 +1277,30 @@ index 1454b04..ceb1952 100644
 +    let (arguments, gui_launch) = {
 +        use std::ffi::OsString;
 +        let original: Vec<OsString> = std::env::args_os().collect();
-+        let gui = original.len() == 1 || (original.len() == 2 && original[1] == "--jayflow-setup");
-+        if gui {
-+            let config = match deskdive::jayflow_setup::show() {
++        let idle = original.len() == 1;
++        let settings = original.len() == 2 && original[1] == "--jayflow-settings";
++        let explicit_setup = original.len() == 2 && original[1] == "--jayflow-setup";
++        if idle || settings || explicit_setup {
++            let selection = if idle {
++                deskdive::jayflow_setup::idle_profile().map(Some)
++            } else {
++                deskdive::jayflow_setup::show()
++            };
++            let config = match selection {
 +                Ok(Some(config)) => config,
-+                Ok(None) => return ExitCode::SUCCESS,
++                Ok(None) => {
++                    if settings && let Err(message) = deskdive::jayflow_setup::reopen(false) {
++                        deskdive::jayflow_setup::alert(message);
++                        return ExitStatusCode::Runtime.into();
++                    }
++                    return ExitCode::SUCCESS;
++                }
 +                Err(message) => {
 +                    deskdive::jayflow_setup::alert(message);
 +                    return ExitStatusCode::Config.into();
 +                }
 +            };
++            deskdive::jayflow_setup::enter_gui(idle);
 +            (
 +                vec![
 +                    original[0].clone(),
@@ -1188,13 +1321,21 @@ index 1454b04..ceb1952 100644
          Ok(cli) => cli,
          Err(error)
              if error.exit_code() == 2
-@@ -1839,6 +1875,15 @@ fn main() -> ExitCode {
+@@ -1839,6 +1889,23 @@ fn main() -> ExitCode {
          }
          Err(error)
      });
 +    #[cfg(all(windows, feature = "jayflow-desktop"))]
 +    if gui_launch {
++        let settings = deskdive::jayflow_setup::take_settings_request();
 +        deskdive::jayflow_setup::clear_session();
++        if settings
++            && result.is_ok()
++            && let Err(message) = deskdive::jayflow_setup::reopen(true)
++        {
++            deskdive::jayflow_setup::alert(message);
++            return ExitStatusCode::Runtime.into();
++        }
 +        if result.is_err() {
 +            deskdive::jayflow_setup::alert(
 +                "JayFlow could not start its native session. Check that another desktop agent is not already running, then try your settings again.",
@@ -1539,7 +1680,7 @@ index c73d7e5..0564591 100644
      fn top_offset_moves_the_pill_below_a_notch() {
          let workspace = Rect {
 diff --git a/src/overlay/native.rs b/src/overlay/native.rs
-index acc33d5..84b9623 100644
+index acc33d5..203b0a8 100644
 --- a/src/overlay/native.rs
 +++ b/src/overlay/native.rs
 @@ -1842,6 +1842,23 @@ impl<S: Surfaces> Hud<S> {
@@ -1587,8 +1728,43 @@ index acc33d5..84b9623 100644
              self.chrome.ensure_panel_view(
                  layout,
                  &self.options,
+@@ -2067,6 +2089,11 @@ impl<S: Surfaces> Hud<S> {
+                 self.events.send(event);
+                 return result.map(drop);
+             }
++            #[cfg(all(windows, feature = "jayflow-desktop"))]
++            OverlayEvent::BeginEdit if crate::jayflow_setup::gui_idle() => {
++                self.shared.actions.send(PanelAction::OpenConsole);
++                return Ok(());
++            }
+             OverlayEvent::BeginEdit if self.desired_editing => return Ok(()),
+             _ => {}
+         }
+diff --git a/src/overlay/panel/render.rs b/src/overlay/panel/render.rs
+index 0846036..5df8850 100644
+--- a/src/overlay/panel/render.rs
++++ b/src/overlay/panel/render.rs
+@@ -408,7 +408,17 @@ impl Sheet<'_> {
+         );
+         let quit_left = self.right - quit.width - 16.;
+         let console = self.label(
+-            self.locale.text(MsgKey::PanelOpenConsole),
++            {
++                let label = self.locale.text(MsgKey::PanelOpenConsole);
++                #[cfg(all(windows, feature = "jayflow-desktop"))]
++                if crate::jayflow_setup::gui_active() {
++                    "AI settings"
++                } else {
++                    label
++                }
++                #[cfg(not(all(windows, feature = "jayflow-desktop")))]
++                label
++            },
+             Type::Value,
+             quit_left - 44.,
+         );
 diff --git a/src/overlay/render.rs b/src/overlay/render.rs
-index 2032d67..5b7f2f1 100644
+index 2032d67..de233ee 100644
 --- a/src/overlay/render.rs
 +++ b/src/overlay/render.rs
 @@ -1223,7 +1223,11 @@ impl Renderer {
@@ -1618,7 +1794,28 @@ index 2032d67..5b7f2f1 100644
              {
                  let target = c.text(foreground::target_key(view.target));
                  let detail = view
-@@ -1306,6 +1316,77 @@ impl Renderer {
+@@ -1299,13 +1309,97 @@ impl Renderer {
+                 self.wrapped(
+                     &mut p,
+                     status,
+-                    c.text(layout.notice.unwrap_or(key)),
++                    {
++                        let label = c.text(layout.notice.unwrap_or(key));
++                        #[cfg(all(windows, feature = "jayflow-desktop"))]
++                        if crate::jayflow_setup::gui_idle()
++                            && *state == PillState::Ready
++                            && layout.notice.is_none()
++                        {
++                            "AI settings"
++                        } else {
++                            label
++                        }
++                        #[cfg(not(all(windows, feature = "jayflow-desktop")))]
++                        label
++                    },
+                     s,
+                     Weight::SEMIBOLD,
+                     Align::Left,
                  );
              }
          }
@@ -1696,7 +1893,7 @@ index 2032d67..5b7f2f1 100644
          if let Some((area, text)) = &layout.review {
              let mut buffer =
                  wrap_text(&mut self.fonts, text, Some(area.width), s, Weight::SEMIBOLD);
-@@ -1620,6 +1701,99 @@ impl Renderer {
+@@ -1620,6 +1714,99 @@ impl Renderer {
  
  #[cfg(test)]
  mod tests {
@@ -1923,6 +2120,29 @@ index c65a277..0c62882 100644
      #[test]
      fn canvas_none_never_uploads_a_blank_desktop() {
          let mut windows = Windows::new().unwrap();
+diff --git a/src/tray/win32.rs b/src/tray/win32.rs
+index d81406c..cb38f2b 100644
+--- a/src/tray/win32.rs
++++ b/src/tray/win32.rs
+@@ -10,7 +10,17 @@ pub(crate) fn labels(panel: &QuickPanel) -> [&'static str; 3] {
+     let catalog = I18nCatalog::new(panel.settings.locale);
+     [
+         catalog.text(MsgKey::PanelTitle),
+-        catalog.text(MsgKey::PanelOpenConsole),
++        {
++            let label = catalog.text(MsgKey::PanelOpenConsole);
++            #[cfg(all(windows, feature = "jayflow-desktop"))]
++            if crate::jayflow_setup::gui_active() {
++                "AI settings"
++            } else {
++                label
++            }
++            #[cfg(not(all(windows, feature = "jayflow-desktop")))]
++            label
++        },
+         catalog.text(MsgKey::PanelQuit),
+     ]
+ }
 diff --git a/src/tui/models.rs b/src/tui/models.rs
 index 5715cde..7633db4 100644
 --- a/src/tui/models.rs

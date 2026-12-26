@@ -47,7 +47,7 @@ def visible_setup(pid):
         if owner.value==pid and api.IsWindowVisible(hwnd):
             title=ctypes.create_unicode_buffer(256)
             api.GetWindowTextW(hwnd,title,len(title))
-            if title.value=="JayFlow - Setup": target=hwnd
+            if title.value=="JayFlow - Settings": target=hwnd
         return True
     api.EnumWindows(collect,0)
     if target is None: return None,None,None
@@ -76,12 +76,12 @@ def terminate(process):
 
 def run(exe, root):
     env=local_env(root)
-    report={"setup_window":False,"setup_controls":False,"cancel_exit":False,"owner_identity_verified":False,"native_hud_visible":False,"standard_review":False,"confirmation_available":False,"owner_stopped":False,"provider_test":"NOT_RUN"}
+    report={"setup_window":False,"setup_controls":False,"cancel_exit":False,"owner_identity_verified":False,"native_hud_visible":False,"standard_review":False,"confirmation_available":False,"owner_stopped":False,"provider_test":"NOT_RUN","noarg_disconnected":False,"noarg_no_modal":False}
     process=None
     fixture=None
     owner_stderr=root/"owner-stderr.txt"
     try:
-        process=subprocess.Popen([str(exe)],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        process=subprocess.Popen([str(exe),"--jayflow-setup"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(30):
             if process.poll() is not None: break
             api,hwnd,seen=visible_setup(process.pid)
@@ -125,10 +125,9 @@ $form.Add_Shown({{$form.Activate()}})
             if fixture.poll() is not None: break
             time.sleep(.5)
         if not report["fixture_foreground"]: raise RuntimeError("No verified disposable foreground")
-        cfg=root/"no-model.toml"
-        cfg.write_text('version = 1\n[routing]\nbrain = "disabled"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
+        # No arguments must launch a disconnected HUD, not a modal dialog.
         with owner_stderr.open("wb") as err:
-            process=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=err)
+            process=subprocess.Popen([str(exe)],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=err)
         for _ in range(30):
             if process.poll() is not None: break
             try:
@@ -142,7 +141,10 @@ $form.Add_Shown({{$form.Activate()}})
                         report["native_hud_visible"]=supervision.get("hud_visible") is True
                         report["standard_review"]=(supervision.get("review") or {}).get("review_policy")=="standard"
                         report["confirmation_available"]=supervision.get("confirmation_available") is True
-                        if report["native_hud_visible"] and report["standard_review"] and report["confirmation_available"]: break
+                        report["noarg_disconnected"]=data.get("active_route") is None
+                        _,settings_hwnd,_=visible_setup(process.pid)
+                        report["noarg_no_modal"]=settings_hwnd is None
+                        if report["native_hud_visible"] and report["standard_review"] and report["confirmation_available"] and report["noarg_disconnected"] and report["noarg_no_modal"]: break
             except (OSError,ValueError,subprocess.TimeoutExpired): pass
             time.sleep(.5)
         if report["owner_identity_verified"]:
@@ -162,7 +164,7 @@ $form.Add_Shown({{$form.Activate()}})
             report["owner_diagnostic_categories"]=[name for name in ("foreground","overlay","capture","mutex","access denied","already running","unavailable","permission","panic","error") if name in diagnostic]
         terminate(process)
         terminate(fixture)
-    required=("setup_window","setup_controls","cancel_exit","owner_identity_verified","native_hud_visible","standard_review","confirmation_available","owner_stopped")
+    required=("setup_window","setup_controls","cancel_exit","owner_identity_verified","native_hud_visible","standard_review","confirmation_available","owner_stopped","noarg_disconnected","noarg_no_modal")
     report["desktop_entry"]="VERIFIED" if all(report[k] for k in required) else "BLOCKED_OR_FAIL"
     print(json.dumps(report,sort_keys=True))
     return report["desktop_entry"]=="VERIFIED"
