@@ -429,11 +429,11 @@ def run(exe,root,keys=False,launch_first=False,named=False,named_negative=False)
             deadline=time.monotonic()+20
             while time.monotonic()<deadline:
                 if calc.hwnd or calc.qualify():
-                    initial=calc.read(None if keys else BUTTONS[0])
+                    initial=calc.read(None if keys or named_negative else BUTTONS[0])
                     if initial and initial["value"]==0:
                         # Make sure all exact expected controls are present before
                         # allowing any input; unsupported localized/legacy UI BLOCKED.
-                        if keys or all(calc.read(button) is not None for button in BUTTONS):
+                        if keys or named_negative or all(calc.read(button) is not None for button in BUTTONS):
                             report["fixture_ready"]=True;break
                 time.sleep(.25)
             if not report["fixture_ready"]:
