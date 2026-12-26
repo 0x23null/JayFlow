@@ -76,6 +76,8 @@ def verify_provider_switch(pid,hwnd):
     u.GetDlgItem.restype=wintypes.HWND
     u.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
     u.IsChild.argtypes=[wintypes.HWND,wintypes.HWND]
+    u.IsWindowEnabled.argtypes=[wintypes.HWND]
+    u.IsWindowEnabled.restype=wintypes.BOOL
     u.SendMessageTimeoutW.argtypes=[wintypes.HWND,wintypes.UINT,wintypes.WPARAM,wintypes.LPARAM,wintypes.UINT,wintypes.UINT,ctypes.POINTER(ctypes.c_size_t)]
     u.SendMessageTimeoutW.restype=ctypes.c_ssize_t
     def owned(control):
@@ -88,7 +90,14 @@ def verify_provider_switch(pid,hwnd):
         if not u.SendMessageTimeoutW(control,msg,wp,lp,0x0002,1000,ctypes.byref(out)):
             raise RuntimeError("settings control timeout")
         return out.value
-    combo,model,key,consent=[u.GetDlgItem(hwnd,i) for i in (103,104,105,106)]
+    combo,model,key,consent,reasoning=[u.GetDlgItem(hwnd,i) for i in (103,104,105,106,107)]
+    def wait_reasoning(enabled,checked):
+        deadline=time.monotonic()+1
+        while time.monotonic()<deadline:
+            if not owned(reasoning):return False
+            if bool(u.IsWindowEnabled(reasoning))==enabled and bool(send(reasoning,0x00F0))==checked:return True
+            time.sleep(.05)
+        return False
     def set_text(control,value):
         buf=ctypes.create_unicode_buffer(value)
         send(control,0x000C,0,ctypes.addressof(buf))
@@ -101,17 +110,24 @@ def verify_provider_switch(pid,hwnd):
         send(hwnd,0x0111,103|(1<<16),combo) # WM_COMMAND/CBN_SELCHANGE
     try:
         if send(combo,0x0146)!=5 or send(combo,0x0147)!=0:return False
-        if model_text()!="gemini-3.5-flash-lite":return False
+        if model_text()!="gemini-3.5-flash-lite" or not wait_reasoning(True,False):return False
+        send(reasoning,0x00F1,1,0) # BM_SETCHECK; not consent
+        if not wait_reasoning(True,True):return False
         set_text(model,"fixture-gemini-model")
+        if not wait_reasoning(False,False):return False
         set_text(key,"fixture-not-a-real-secret")
         select(2) # Anthropic selection, no consent or Start
-        if send(key,0x000E)!=0 or model_text()!="" or send(consent,0x00F0)!=0:return False
+        if send(key,0x000E)!=0 or model_text()!="" or send(consent,0x00F0)!=0 or not wait_reasoning(False,False):return False
         set_text(model,"fixture-claude-model")
         set_text(key,"fixture-not-a-real-secret")
         select(0)
-        if send(key,0x000E)!=0 or model_text()!="fixture-gemini-model" or send(consent,0x00F0)!=0:return False
+        if send(key,0x000E)!=0 or model_text()!="fixture-gemini-model" or send(consent,0x00F0)!=0 or not wait_reasoning(False,False):return False
+        set_text(model,"gemini-3.5-flash-lite")
+        if not wait_reasoning(True,False):return False
+        send(reasoning,0x00F1,1,0)
+        if not wait_reasoning(True,True):return False
         select(2)
-        return send(key,0x000E)==0 and model_text()=="fixture-claude-model" and send(consent,0x00F0)==0
+        return send(key,0x000E)==0 and model_text()=="fixture-claude-model" and send(consent,0x00F0)==0 and wait_reasoning(False,False)
     except (OSError,RuntimeError,ValueError):
         return False
 
