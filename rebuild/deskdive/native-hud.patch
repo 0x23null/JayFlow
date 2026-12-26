@@ -4143,10 +4143,10 @@ index 5715cde..7633db4 100644
          Err(_) => K::ModelsKeyError,
      }
 diff --git a/tests/control_suite.rs b/tests/control_suite.rs
-index a8c8f5d..875d58d 100644
+index a8c8f5d..00c79a1 100644
 --- a/tests/control_suite.rs
 +++ b/tests/control_suite.rs
-@@ -1236,6 +1236,152 @@ async fn changing_the_focus_or_target_pixels_blocks_confirm_and_discards_the_pro
+@@ -1236,6 +1236,155 @@ async fn changing_the_focus_or_target_pixels_blocks_confirm_and_discards_the_pro
      }
  }
  
@@ -4279,10 +4279,13 @@ index a8c8f5d..875d58d 100644
 +                proof.runtime_id[1] = 2;
 +            }
 +        }
-+        let denied = click_confirm(&io, &control, id).await;
-+        assert!(
-+            matches!(denied, Err(ref e) if matches!(e.as_ref(), ControlError::Desktop(DesktopError::Preflight(RefusalCode::StaleTarget)))),
-+            "changed proof must reject after review, before input"
++        let denied = click_confirm(&io, &control, id).await.unwrap();
++        assert_eq!(denied, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
++        let status = control.status().await.unwrap();
++        assert_eq!(status.state, SessionState::Paused);
++        assert_eq!(
++            status.pause_cause,
++            Some(PauseCause::Review(ReviewRejection::TargetChanged))
 +        );
 +        assert_eq!(
 +            desktop.queries.load(Ordering::SeqCst),
