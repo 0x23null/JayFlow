@@ -61,16 +61,59 @@ def browser_window_pid(hwnd):
         k.CloseHandle(proc)
 
 
+def uia_visible_marker(hwnd,marker):
+    """Read-only exact marker in a foreground browser. No raw UI tree,
+    titles, address bar contents or screenshots are returned or logged."""
+    if not all(c.isalnum() or c==" " for c in marker):return False
+    script=f"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new({int(hwnd)}))
+$name=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'{marker}')
+$off=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::IsOffscreenProperty,$false)
+foreach($type in @([System.Windows.Automation.ControlType]::Document,[System.Windows.Automation.ControlType]::Text,[System.Windows.Automation.ControlType]::TabItem)){{
+ $control=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$type)
+ $match=[System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$off,$control))
+ $el=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$match)
+ if($null -eq $el){{continue}}
+ $bounds=$el.Current.BoundingRectangle
+ $rootBounds=$root.Current.BoundingRectangle
+ if($bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0 -or $rootBounds.IsEmpty -or -not $bounds.IntersectsWith($rootBounds)){{continue}}
+ if($type -eq [System.Windows.Automation.ControlType]::TabItem){{
+  $pattern=$null
+  if(-not $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern) -or -not $pattern.Current.IsSelected){{continue}}
+ }}
+ [Console]::Write('1')
+ exit 0
+}}
+[Console]::Write('0')
+"""
+    try:
+        result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
+                              stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                              timeout=3,encoding="utf-8",errors="replace")
+        return result.returncode==0 and result.stdout.strip()=="1"
+    except (OSError,subprocess.TimeoutExpired):
+        return False
+
+
 def browser_pid(nonce,stage=False):
     u=ctypes.WinDLL("user32",use_last_error=True)
     u.GetForegroundWindow.restype=wintypes.HWND
     u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
     hwnd=u.GetForegroundWindow()
     if not hwnd:return None
+    pid=browser_window_pid(hwnd)
+    if not pid:return None
+    marker=("JayFlow Staging Page " if stage else "JayFlow Local Page ")+nonce
     title=ctypes.create_unicode_buffer(512)
     u.GetWindowTextW(hwnd,title,len(title))
-    if ("JayFlow Staging Page " if stage else "JayFlow Local Page ")+nonce not in title.value:return None
-    return browser_window_pid(hwnd)
+    if marker not in title.value and not uia_visible_marker(hwnd,marker):
+        return None
+    # Recheck foreground after bounded read. A background tab is not proof.
+    if u.GetForegroundWindow()!=hwnd or browser_window_pid(hwnd)!=pid:return None
+    return pid
 
 
 def browser_already_visible():
@@ -112,8 +155,16 @@ def target_visibility(nonce):
                 found=True;return False
         return True
     ok=u.EnumWindows(cb,0)
-    return {"marker_any_visible_browser":found if (ok or found) else None,
-            "any_browser_foreground":bool(browser_window_pid(u.GetForegroundWindow()))}
+    fg=u.GetForegroundWindow()
+    categories=[]
+    if fg and browser_window_pid(fg):
+        title=ctypes.create_unicode_buffer(512)
+        u.GetWindowTextW(fg,title,len(title))
+        lower=title.value.lower()
+        categories=[k for k in ("welcome","sign in","new tab","set up","restore","privacy","access denied","can't reach","127.0.0.1","localhost","microsoft edge","chrome") if k in lower]
+    return {"marker_any_visible_browser_title":found if (ok or found) else None,
+            "any_browser_foreground":bool(fg and browser_window_pid(fg)),
+            "foreground_title_categories":categories}
 
 
 def run(exe,root,warm):
@@ -121,7 +172,7 @@ def run(exe,root,warm):
             "start_state":"warm_existing_browser" if warm else "cold_no_visible_browser",
             "real_model_test":"NOT_RUN","browser_registered":browser_registered(),
             "fixture_ready":False,"owner_verified":False,"owner_stopped":False,
-            "page_requested":False,"browser_title_verified":False,"prompt_completed":False}
+            "page_requested":False,"browser_marker_verified":False,"prompt_completed":False}
     env=local_env(root)
     nonce=secrets.token_hex(8);title="JayFlow Browser Fixture "+nonce
     route="/test/"+nonce;staging_route="/staging/"+nonce
@@ -147,7 +198,8 @@ def run(exe,root,warm):
                 self.send_error(400);return
             is_staging=self.path==staging_route
             heading="JayFlow Staging Page " if is_staging else "JayFlow Local Page "
-            data=("<!doctype html><title>"+heading+nonce+"</title><h1>JayFlow navigation fixture</h1>").encode()
+            data=("<!doctype html><html lang='en'><head><meta charset='utf-8'><title>"+heading+nonce+
+                  "</title></head><body><h1>"+heading+nonce+"</h1><p>Disposable navigation fixture.</p></body></html>").encode()
             self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
             self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)))
             self.end_headers();self.wfile.write(data)
@@ -198,11 +250,11 @@ def run(exe,root,warm):
                         while time.monotonic()<deadline:
                             report["page_requested"]=got_page.is_set()
                             pid=browser_pid(nonce)
-                            report["browser_title_verified"]=bool(pid)
+                            report["browser_marker_verified"]=bool(pid)
                             report["reused_browser_pid"]=bool(warm and pid==staging_pid)
-                            if report["page_requested"] and report["browser_title_verified"] and (not warm or report["reused_browser_pid"]):break
+                            if report["page_requested"] and report["browser_marker_verified"] and (not warm or report["reused_browser_pid"]):break
                             time.sleep(.25)
-                        if not (report["page_requested"] and report["browser_title_verified"] and (not warm or report["reused_browser_pid"])):
+                        if not (report["page_requested"] and report["browser_marker_verified"] and (not warm or report["reused_browser_pid"])):
                             self.send_error(409);return
                         stage=2;part={"text":"The local test webpage is open."}
                     else:
@@ -223,15 +275,17 @@ def run(exe,root,warm):
             # A verified warm browser is test setup, not a successful target
             # action. The distinct target route has never been requested.
             os.startfile(endpoint+staging_route)
-            for _ in range(80):
+            deadline=time.monotonic()+20
+            while time.monotonic()<deadline:
                 staging_pid=browser_pid(nonce,stage=True)
                 if staging_pid and got_staging.is_set() and not got_page.is_set():
                     report["fixture_ready"]=True;break
                 time.sleep(.25)
             report["staging_get"]=got_staging.is_set()
-            report["staging_browser_title"]=bool(staging_pid)
+            report["staging_browser_marker"]=bool(staging_pid)
             if not report["fixture_ready"]:
                 report["blocked_reason"]="warm_browser_preflight_unavailable"
+                report.update(target_visibility(nonce))
                 return True
         else:
             prior=browser_already_visible()
@@ -279,7 +333,7 @@ def run(exe,root,warm):
         report["cli_exit_code"]=result.returncode
         report["page_requested"]=got_page.is_set()
         final_pid=browser_pid(nonce)
-        report["browser_title_verified"]=bool(final_pid)
+        report["browser_marker_verified"]=bool(final_pid)
         report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
         report.update(target_visibility(nonce))
         if started_at is not None and page_received_at is not None and page_received_at>=started_at:
@@ -290,7 +344,7 @@ def run(exe,root,warm):
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
-        return all(report[k] for k in ("page_requested","browser_title_verified","prompt_completed","owner_stopped")) and (not warm or report["reused_browser_pid"])
+        return all(report[k] for k in ("page_requested","browser_marker_verified","prompt_completed","owner_stopped")) and (not warm or report["reused_browser_pid"])
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__
         return not report["fixture_ready"]
@@ -300,7 +354,7 @@ def run(exe,root,warm):
         # The browser may use an existing process; never kill/close it by name.
         # The disposable hosted runner itself is discarded after this last test.
         report["browser_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
-            "VERIFIED_WITH_SCRIPTED_STUB" if all(report[k] for k in ("page_requested","browser_title_verified","prompt_completed","owner_stopped")) and (not warm or report.get("reused_browser_pid")) else "FAIL")
+            "VERIFIED_WITH_SCRIPTED_STUB" if all(report[k] for k in ("page_requested","browser_marker_verified","prompt_completed","owner_stopped")) and (not warm or report.get("reused_browser_pid")) else "FAIL")
         print(json.dumps(report,sort_keys=True))
 
 
