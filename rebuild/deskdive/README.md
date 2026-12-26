@@ -138,6 +138,31 @@ with 5/5 exact strokes and independently verified endpoints/ink, no stray ink,
 and clean owner Stop. The model wire was scripted. Actual live-model goal
 completion or improved planning is not verified by this regression.
 
+### Targeted document editing and bounded navigation
+
+Planner guidance now favors the exact user-requested selection or fields
+rather than rewriting an unrelated document. It must preserve other content,
+check its target before typing, and never split a multiline replacement to
+evade review. When the existing optional action-block tool is enabled, the
+planner can group up to three deterministic navigation keys in a known
+focused editor, inspect the selection, then type separately. The tool
+schema, its opt-in default, admission, review, per-step verification, Stop,
+and dispatch logic are unchanged.
+
+In independent disposable Windows tests of a synthetic six-line Notepad
+note, an adversarial mixed block attempting an entire multiline replacement
+under Standard dispatched two actions and withheld the replacement at
+review; the original editor and disk were intact. The targeted correction
+used three navigation blocks of sizes 3, 2, and 3, two independently
+observed exact selections, separate field text, and save. It required 8
+scripted provider exchanges rather than 13 in the ungrouped reference
+test, with 12/12 individually dispatched and confirmed actions, exact
+saved text, a separately qualified reopen, no event gap, and clean Stop.
+Three planner/tool-mode Rust checks and three independent Python file
+oracle checks also passed. These are real native actions with scripted
+local wire, not evidence that the live model itself selects the tools
+or completes the goal. No review is automatically approved.
+
 ## Evidence and limits
 
 Current base evidence is in [PR #33](https://github.com/0x23null/JayFlow/pull/33);
