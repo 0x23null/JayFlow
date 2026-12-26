@@ -684,6 +684,107 @@ index 34e1a81..9454da6 100644
              Err(ControlError::Desktop(DesktopError::Preflight(code))) => {
                  self.refuse(*code);
                  if sent {
+diff --git a/src/daemon/ipc.rs b/src/daemon/ipc.rs
+index 850dd12..e947c9b 100644
+--- a/src/daemon/ipc.rs
++++ b/src/daemon/ipc.rs
+@@ -28,6 +28,10 @@ pub(crate) use transport::Listener;
+ pub(crate) use transport::resolve_endpoint;
+ 
+ pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
++// A prompt RPC waits for the resident agent's *terminal* report, not merely
++// a status/transport acknowledgement. Live models can need several turns.
++// Do not time out the client while the owned prompt remains active at 15s.
++const JAYFLOW_PROMPT_IPC_TIMEOUT: Duration = Duration::from_secs(300);
+ 
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+@@ -381,6 +385,7 @@ pub fn default_ipc_endpoint() -> PathBuf {
+ pub struct LocalIpcClient {
+     endpoint: PathBuf,
+     timeout: Duration,
++    prompt_timeout: Duration,
+ }
+ 
+ impl LocalIpcClient {
+@@ -388,14 +393,27 @@ impl LocalIpcClient {
+         Self {
+             endpoint: endpoint.into(),
+             timeout: IPC_CLIENT_TIMEOUT,
++            prompt_timeout: JAYFLOW_PROMPT_IPC_TIMEOUT,
+         }
+     }
+ 
+     pub fn with_timeout(mut self, timeout: Duration) -> Self {
+         self.timeout = timeout;
++        self.prompt_timeout = timeout;
+         self
+     }
+ 
++    fn request_timeout(&self, request: &IpcRequest) -> Duration {
++        if matches!(
++            request,
++            IpcRequest::Prompt { .. } | IpcRequest::PromptWithReport { .. }
++        ) {
++            self.prompt_timeout
++        } else {
++            self.timeout
++        }
++    }
++
+     pub fn connect_default() -> Self {
+         Self::new(default_ipc_endpoint())
+     }
+@@ -479,7 +497,8 @@ impl DaemonIpc for LocalIpcClient {
+         nonce: Option<Uuid>,
+     ) -> BoxFuture<'_, io::Result<IpcResponse>> {
+         Box::pin(async move {
+-            tokio::time::timeout(self.timeout, async {
++            let timeout = self.request_timeout(&request);
++            tokio::time::timeout(timeout, async {
+                 if !matches!(request, IpcRequest::StatusCurrent) {
+                     let jpeg_bin_v1 = nonce.filter(|_| request.may_return_image());
+                     return self.exchange(request, jpeg_bin_v1).await;
+@@ -775,3 +794,39 @@ async fn serve(
+     }
+     result
+ }
++
++#[cfg(test)]
++mod jayflow_prompt_ipc_tests {
++    use super::*;
++
++    #[test]
++    fn jayflow_prompt_ipc_timeout_only_extends_terminal_prompts() {
++        let client = LocalIpcClient::new("unused");
++        let prompt = IpcRequest::Prompt {
++            text: "test".into(),
++        };
++        let reported = IpcRequest::PromptWithReport {
++            text: "test".into(),
++            nonce: uuid::Uuid::nil(),
++        };
++        assert_eq!(client.request_timeout(&prompt), Duration::from_secs(300));
++        assert_eq!(client.request_timeout(&reported), Duration::from_secs(300));
++        assert_eq!(
++            client.request_timeout(&IpcRequest::StatusCurrent),
++            IPC_CLIENT_TIMEOUT
++        );
++        assert_eq!(
++            client.request_timeout(&IpcRequest::Stop),
++            IPC_CLIENT_TIMEOUT
++        );
++        let overridden = client.with_timeout(Duration::from_millis(80));
++        assert_eq!(
++            overridden.request_timeout(&prompt),
++            Duration::from_millis(80)
++        );
++        assert_eq!(
++            overridden.request_timeout(&IpcRequest::StatusCurrent),
++            Duration::from_millis(80)
++        );
++    }
++}
 diff --git a/src/desktop/driver.rs b/src/desktop/driver.rs
 index b2d6459..332e7b0 100644
 --- a/src/desktop/driver.rs
