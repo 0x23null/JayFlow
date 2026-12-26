@@ -514,16 +514,23 @@ probe();
                 intents=decl.get("parameters",{}).get("properties",{}).get("intent",{}).get("enum",[])
                 names={d.get("name") for d in tools}
                 if nonce not in json.dumps(messages) or (not isolated and "open_url" not in intents) or (gui and not {"key","text"}.issubset(names)) or (link and "click" not in names):
+                    if new_tab:report["new_tab_stub_reject"]="prompt_binding_or_tool_schema"
                     self.send_error(400);return
+                if new_tab:report["new_tab_stub_requests"]=report.get("new_tab_stub_requests",0)+1
                 with lock:
                     if link:
                         if stage==0 and fixture_active() and not got_page.is_set() and browser_surface:
-                            if new_tab and not exact_tab_state(staging_identity,nonce,False):
-                                self.send_error(409);return
+                            # The slower independent tab UIA check belongs
+                            # immediately before the prompt, not between the
+                            # model's frame capture and its click. At dispatch
+                            # retain exact current foreground, fresh marker,
+                            # actual link coordinates and no target GET.
                             point=browser_surface.link_point(staging_identity,nonce)
                             if not point or foreground_browser_identity()!=staging_identity:
+                                if new_tab:report["new_tab_stub_reject"]="link_geometry_or_foreground"
                                 self.send_error(409);return
                             started_at=time.monotonic();stage=1
+                            if new_tab:report["new_tab_click_requested"]=True
                             part={"functionCall":{"id":"link-click","name":"click","args":{"target":point,"button":"left","count":1}}}
                         elif stage==1:
                             receipt={}
@@ -549,6 +556,7 @@ probe();
                                     self.send_error(409);return
                             stage=2;part={"text":"The local link opened in the existing browser."}
                         else:
+                            if new_tab:report["new_tab_stub_reject"]="stage_or_staging_marker"
                             self.send_error(409);return
                     elif gui:
                         # Separate GUI route, no harness input/focus after prompt.
@@ -762,6 +770,11 @@ probe();
         if not report["owner_verified"] or not fixture_active():
             report["blocked_reason"]="owner_or_foreground_unavailable"
             return False
+        if new_tab:
+            report["original_tab_before_prompt_verified"]=exact_tab_state(staging_identity,nonce,False)
+            if not report["original_tab_before_prompt_verified"] or not fixture_active() or got_page.is_set():
+                report["blocked_reason"]="tab_or_foreground_changed_before_prompt"
+                return False
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only",
                                "--prompt",(f"Hãy mở liên kết thử nghiệm trong tab mới và giữ tab hiện tại. Fixture {nonce}." if new_tab else f"Hãy mở liên kết thử nghiệm trên trang đang hiện. Fixture {nonce}." if link else f"Hãy mở trang kiểm thử tại {target}. Fixture {nonce}.")],
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
