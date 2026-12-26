@@ -648,7 +648,7 @@ index 297ea72..55e33a4 100644
                      !expected_effect.trim().is_empty(),
                      "expected_effect must describe the expected change",
 diff --git a/src/control/work.rs b/src/control/work.rs
-index 34e1a81..c96bbdb 100644
+index 34e1a81..f58ed1e 100644
 --- a/src/control/work.rs
 +++ b/src/control/work.rs
 @@ -48,6 +48,7 @@ pub(super) struct Work {
@@ -748,7 +748,7 @@ index 34e1a81..c96bbdb 100644
          Ok(())
      }
  
-@@ -639,6 +698,29 @@ impl Work {
+@@ -639,6 +698,31 @@ impl Work {
                          ResolvedStep::LaunchApp(native::resolve_launch(self, target).await?)
                      }
                      "focus_window" => ResolvedStep::FocusWindow(target.clone()),
@@ -758,14 +758,16 @@ index 34e1a81..c96bbdb 100644
 +                            .point()
 +                            .ok_or(DesktopError::Preflight(RefusalCode::StaleTarget))?;
 +                        let bounds = proof.bounds;
-+                        let attempt = self
-+                            .attempt
-+                            .as_ref()
-+                            .ok_or(DesktopError::Preflight(RefusalCode::StaleContext))?;
-+                        if attempt.named_button.get().is_some_and(|p| p != &proof) {
-+                            return Err(attempt.refuse(RefusalCode::StaleTarget));
++                        if let Some(attempt) = &self.attempt {
++                            if attempt.named_button.get().is_some_and(|p| p != &proof) {
++                                return Err(attempt.refuse(RefusalCode::StaleTarget));
++                            }
++                            let _ = attempt.named_button.set(proof);
++                        } else if self.ctx.execution_mode != ExecutionMode::DryRun {
++                            // DryRun is read-only and never gets an attempt.
++                            // Real actuation still requires a pinned proof.
++                            return Err(DesktopError::Preflight(RefusalCode::StaleContext).into());
 +                        }
-+                        let _ = attempt.named_button.set(proof);
 +                        ResolvedStep::Click {
 +                            target: HudTarget {
 +                                point,
@@ -778,7 +780,7 @@ index 34e1a81..c96bbdb 100644
                      "clipboard_paste" if target.is_empty() => ResolvedStep::Key {
                          chord: self.desktop.paste_chord(),
                      },
-@@ -1131,6 +1213,47 @@ impl Work {
+@@ -1131,6 +1215,47 @@ impl Work {
                          }
                          (receipt, None)
                      }
@@ -826,7 +828,7 @@ index 34e1a81..c96bbdb 100644
                      name if name == "click" || gate::destructive(name) => {
                          let query = if target.trim().is_empty() {
                              intent
-@@ -1192,6 +1315,24 @@ impl Work {
+@@ -1192,6 +1317,24 @@ impl Work {
              Err(failure) => return Ok(failure),
          };
          let observation_id = after.observation_id;
@@ -851,7 +853,7 @@ index 34e1a81..c96bbdb 100644
          let check = Check {
              target_roi,
              before,
-@@ -1200,7 +1341,7 @@ impl Work {
+@@ -1200,7 +1343,7 @@ impl Work {
              predicate,
              stop_condition: None,
          };
@@ -860,7 +862,7 @@ index 34e1a81..c96bbdb 100644
              native::verify_focused_window_id(&check.after, expected_id)
          } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
              && native::focused(&check.after, target)
-@@ -1213,7 +1354,7 @@ impl Work {
+@@ -1213,7 +1356,7 @@ impl Work {
                  deadline: self.deadline(),
                  ..self.ctx.clone()
              };
@@ -869,7 +871,7 @@ index 34e1a81..c96bbdb 100644
                  Ok(verdict) => verdict,
                  Err(error) => {
                      return Ok(ResultMsg::AppliedUnverified {
-@@ -1223,6 +1364,66 @@ impl Work {
+@@ -1223,6 +1366,66 @@ impl Work {
                  }
              }
          };
@@ -936,7 +938,7 @@ index 34e1a81..c96bbdb 100644
          Ok(ResultMsg::Verified(Evidence {
              observation_id,
              verdict,
-@@ -1235,7 +1436,10 @@ impl execution::Attempt {
+@@ -1235,7 +1438,10 @@ impl execution::Attempt {
      fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
          use DispatchDisposition::*;
          match result {
