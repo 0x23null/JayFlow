@@ -1257,7 +1257,7 @@ fn main() -> eframe::Result<()> {
             windows_ui::SingleInstanceGuard::acquire(runtime::app_dir().ok().as_deref()),
             cfg!(windows),
         ) {
-            windows_ui::StartupGuardAction::Launch(guard) => Some(guard),
+            windows_ui::StartupGuardAction::Launch(guard) => guard,
             windows_ui::StartupGuardAction::ExitAlreadyRunning { focused } => {
                 eprintln!(
                     "JayFlow is already running ({}).",

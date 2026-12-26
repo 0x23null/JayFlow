@@ -223,7 +223,7 @@ pub enum InstanceAcquire {
 }
 
 pub enum StartupGuardAction {
-    Launch(SingleInstanceGuard),
+    Launch(Option<SingleInstanceGuard>),
     #[cfg_attr(not(windows), allow(dead_code))]
     ExitAlreadyRunning {
         focused: bool,
@@ -239,21 +239,12 @@ pub fn evaluate_single_instance(
     is_windows: bool,
 ) -> StartupGuardAction {
     match res {
-        Ok(InstanceAcquire::Primary(guard)) => StartupGuardAction::Launch(guard),
+        Ok(InstanceAcquire::Primary(guard)) => StartupGuardAction::Launch(Some(guard)),
         Ok(InstanceAcquire::AlreadyRunning { focused }) => {
             StartupGuardAction::ExitAlreadyRunning { focused }
         }
         Err(err) if is_windows => StartupGuardAction::FailClosed(err),
-        Err(_) => StartupGuardAction::Launch({
-            #[cfg(not(windows))]
-            {
-                SingleInstanceGuard
-            }
-            #[cfg(windows)]
-            {
-                unreachable!("Windows guard errors always fail closed")
-            }
-        }),
+        Err(_) => StartupGuardAction::Launch(None),
     }
 }
 
@@ -945,7 +936,7 @@ mod tests {
         ));
         assert!(matches!(
             evaluate_single_instance(Err("non-win".into()), false),
-            StartupGuardAction::Launch(_)
+            StartupGuardAction::Launch(None)
         ));
     }
 
