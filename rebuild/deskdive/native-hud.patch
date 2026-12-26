@@ -169,6 +169,30 @@ index 321c7f8..5cb134e 100644
              }),
          }
      }
+diff --git a/src/control/gate.rs b/src/control/gate.rs
+index 4ddd946..7cdb377 100644
+--- a/src/control/gate.rs
++++ b/src/control/gate.rs
+@@ -906,6 +906,19 @@ pub(super) fn recheck(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn jayflow_named_button_destructive_labels_preserve_high_impact_review() {
++        let named = |label: &str| Update::SemanticAction {
++            intent: "click_named_button".into(),
++            target: label.into(),
++            expected_effect: String::new(),
++        };
++        assert_eq!(risk_band(&named("Seven")), None);
++        for label in ["Delete", "Remove", "rm", "MKFS"] {
++            assert_eq!(risk_band(&named(label)), Some(RiskBand::HighImpact));
++        }
++    }
++
+     #[test]
+     fn del_depends_on_the_field_but_unambiguous_shell_verbs_always_escalate() {
+         use RiskBand::{HighImpact, RoutineEdit};
 diff --git a/src/control/instant.rs b/src/control/instant.rs
 index 3c2a7bd..b1baac5 100644
 --- a/src/control/instant.rs
@@ -328,10 +352,29 @@ index d456435..eded54f 100644
              base = self.advice(update, work, None).await?;
          }
 diff --git a/src/control/owner/feedback.rs b/src/control/owner/feedback.rs
-index 7971788..2de99e1 100644
+index 7971788..7a7800d 100644
 --- a/src/control/owner/feedback.rs
 +++ b/src/control/owner/feedback.rs
-@@ -401,6 +401,12 @@ impl DesktopBackend for ActionFeedback {
+@@ -278,6 +278,18 @@ impl DesktopBackend for ActionFeedback {
+         self.desktop.text_entry_evidence()
+     }
+ 
++    // The passive HUD wrapper must preserve the read-only native proof path.
++    // Work rechecks the same proof after admission; the normal apply/preflight
++    // path below still enforces the workflow, cancellation and policy checks.
++    fn named_button<'a>(
++        &'a self,
++        expected: &'a crate::desktop::WindowIdentity,
++        label: &'a str,
++        excluded_apps: &'a [String],
++    ) -> BoxFuture<'a, Result<crate::desktop::semantic::NamedButtonProof, DesktopError>> {
++        self.desktop.named_button(expected, label, excluded_apps)
++    }
++
+     fn binding(&self) -> SurfaceBinding {
+         self.desktop.binding()
+     }
+@@ -401,6 +413,12 @@ impl DesktopBackend for ActionFeedback {
          self.desktop.release_all_inputs()
      }
  
@@ -3093,6 +3136,31 @@ index 3d4eb2c..9afc2d4 100644
 +        json!({"target":{"query":"Pencil"}})
 +    );
 +}
+diff --git a/src/models/brain/history.rs b/src/models/brain/history.rs
+index 4bc2302..76eab54 100644
+--- a/src/models/brain/history.rs
++++ b/src/models/brain/history.rs
+@@ -44,6 +44,20 @@ impl UsageMeter {
+     }
+ }
+ 
++#[test]
++fn jayflow_named_button_modes_keep_guide_read_only() {
++    use crate::models::brain::MotorMode;
++    let offered = |mode| {
++        declarations_for_mode(MotorMode::Direct, mode, true, true)
++            .iter()
++            .any(|tool| tool["name"] == "click_named_button")
++    };
++    assert!(!offered(ExecutionMode::Guide));
++    assert!(offered(ExecutionMode::DryRun));
++    assert!(offered(ExecutionMode::StepConfirm));
++    assert!(offered(ExecutionMode::Standard));
++}
++
+ pub(in crate::models) fn declarations_for_mode(
+     motor: super::MotorMode,
+     mode: ExecutionMode,
 diff --git a/src/models/brain/mod.rs b/src/models/brain/mod.rs
 index 587581c..1de3b30 100644
 --- a/src/models/brain/mod.rs
