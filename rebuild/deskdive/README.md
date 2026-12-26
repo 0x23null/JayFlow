@@ -46,6 +46,23 @@ StepConfirm review cancelled with resident Stop. The provider was scripted:
 this is not evidence that Gemini understands a drawing goal or is faster
 over the live service.
 
+### Concise connected stroke paths
+
+The same native direct-coordinate opt-in offers `stroke_path`, taking two
+to four points. Adjacent points become one to three **separately released**
+drag steps in the existing ActionBlock. This is an easier proposal format,
+not a held freehand gesture, new action permission, or goal-verification
+signal. It is not available outside the existing block opt-in or in Guide,
+grounded, external workflow or legacy input. Each step retains ordinary
+review, verification, Stop and unconfirmed tail abort.
+
+The scripted native fixture supports both existing disconnected block cases
+and the connected path alias with the same independent endpoints and ink
+checks. The cold-start wait is bounded before any provider or input; a wrong
+foreground, PID, geometry or blank-state marker still fails. No screenshots
+or provider keys are needed. Natural model use and saved creative output
+remain separate acceptance criteria.
+
 ## Native drag-path feedback
 
 A confirmed native drag now distinguishes sampled visual changes along the
