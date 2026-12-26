@@ -75,6 +75,14 @@ jobs:
       - name: Ensure uncertain native drag retains verdict but reconciles fresh released input
         working-directory: engine
         run: cargo test --locked --lib --features jayflow-desktop jayflow_uncertain_native_drag -- --test-threads=1
+      - name: Verify bounded drag landing probe and in-place release on drift
+        working-directory: engine
+        shell: pwsh
+        run: |
+          cargo test --locked --lib --features jayflow-desktop jayflow_windows_pinned_drop_probe_budget -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Bounded probe budget failed' }
+          cargo test --locked --lib --features jayflow-desktop drag_releases_in_place_on_destination_drift_during_travel_or_before_drop -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Drag drift release failed' }
       - name: Verify thin drag path evidence and negative safety fixtures
         working-directory: engine
         run: cargo test --locked --lib --features jayflow-desktop jayflow_thin_drag_trace -- --test-threads=1
@@ -156,6 +164,19 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed++ }
           }
           if ($failed -ne 0) { throw "$failed of 3 held-out trials incomplete" }
+      - name: Probe 21-segment dog outline in actual Paint (three independent trials)
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($trial in 1..3) {
+            Write-Host "Actual Paint dog trial $trial"
+            python jayflow/rebuild/deskdive/paint_pipeline_smoke.py engine/target/debug/deskdive.exe --dog-outline
+            if ($LASTEXITCODE -ne 0) { $failed++ }
+          }
+          if ($failed -ne 0) { throw "$failed of 3 actual Paint dog trials incomplete" }
       - name: Probe actual Calculator result 25 + 17 = 42 (BLOCKED if native controls unavailable)
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:
