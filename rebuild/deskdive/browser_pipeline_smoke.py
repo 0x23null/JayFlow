@@ -409,6 +409,13 @@ def run(exe,root,warm,gui=False,link=False,new_tab=False):
     target_focus_route="/focus-target/"+nonce;staging_focus_route="/focus-staging/"+nonce
     target_dom_route="/dom-target/"+nonce;staging_dom_route="/dom-staging/"+nonce
     focus_beacons={"target":None,"staging":None}
+    # The original doc holds a unique instance token not present in target
+    # HTML; target receives a fresh challenge only on actual document GET.
+    original_token=secrets.token_hex(16)
+    tab_pair_event=threading.Event()
+    tab_challenge=None
+    staging_document_count=0
+    target_document_count=0
     evidence_lock=threading.Lock()
     got_page=threading.Event();got_staging=threading.Event()
     owner=fixture=server=browser_launcher=None;stage=0;target=None;staging_pid=None;staging_identity=None
@@ -447,17 +454,45 @@ def run(exe,root,warm,gui=False,link=False,new_tab=False):
             return bool(staging_pid and proven_page_pid(staging=True)==staging_pid and got_staging.is_set())
         return bool(fixture and fixture.poll() is None and surface and surface.owned(fixture.pid,nonce))
 
+    def preserved_tab_pair():
+        # The Windows accessibility provider may omit inactive tabs. A
+        # missing original TabItem is not a pass by itself. Require exact
+        # active target TabItem plus a fresh round-trip to the original
+        # hidden, still-live document instance in the isolated profile.
+        exact=exact_tab_state(staging_identity,nonce,True,report)
+        if exact:
+            report["tab_pair_proof"]="native_exact_original_and_target"
+            return True
+        if report.get("tab_selection_oracle")!="missing:ok":return False
+        if not tab_pair_event.wait(5):return False
+        if foreground_browser_identity()!=staging_identity or proven_page_pid()!=staging_pid:return False
+        if staging_document_count!=1 or target_document_count!=1:return False
+        report["tab_pair_proof"]="original_hidden_live_roundtrip_and_native_target_tab"
+        return True
+
     class Local(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_GET(self):
-            nonlocal page_received_at
-            if self.path not in (route,staging_route,target_focus_route,staging_focus_route,target_dom_route,staging_dom_route):
+            nonlocal page_received_at,tab_challenge,staging_document_count,target_document_count
+            ack_prefix="/tab-pair/"+nonce+"/"
+            ack_path=ack_prefix+str(tab_challenge)+"/"+original_token
+            is_tab_ack=new_tab and tab_challenge is not None and self.path==ack_path
+            if not is_tab_ack and self.path not in (route,staging_route,target_focus_route,staging_focus_route,target_dom_route,staging_dom_route):
                 self.send_error(404);return
             # Only the generated page can reach its nonce-bearing local
             # focus route; do not treat a model client as a browser.
             ua=self.headers.get("User-Agent","")
             if not any(s in ua for s in ("Chrome/","Firefox/","Edg/","MSIE","Trident/","Opera/")):
                 self.send_error(400);return
+            if is_tab_ack:
+                if (not got_page.is_set() or not got_staging.is_set()
+                    or foreground_browser_identity()!=staging_identity
+                    or staging_document_count!=1 or target_document_count!=1):
+                    self.send_error(409);return
+                tab_pair_event.set()
+                report["original_hidden_roundtrip_verified"]=True
+                self.send_response(204);self.send_header("Cache-Control","no-store")
+                self.end_headers();return
             if self.path in (target_dom_route,staging_dom_route):
                 label="staging" if self.path==staging_dom_route else "target"
                 report[label+"_dom_loaded"]=True
@@ -484,6 +519,11 @@ def run(exe,root,warm,gui=False,link=False,new_tab=False):
             dest=self.headers.get("Sec-Fetch-Dest","")
             report[label+"_document_request"]=dest=="document"
             report[label+"_prefetch_request"]="prefetch" in (self.headers.get("Sec-Purpose","")+" "+self.headers.get("Purpose","")).lower()
+            if new_tab and dest=="document" and not report[label+"_prefetch_request"]:
+                if is_staging:staging_document_count+=1
+                else:
+                    target_document_count+=1
+                    if target_document_count==1:tab_challenge=secrets.token_hex(16)
             # Test-oracle script only; the model and desktop motor never get
             # a scripting capability. No data beyond the nonce, no external
             # accesses. Beacons stop after 50s, or when the page is not focused.
@@ -509,6 +549,39 @@ const timer=setInterval(probe,300);
 addEventListener('focus',probe);
 addEventListener('visibilitychange',probe);
 probe();
+</script>"""
+            if new_tab and is_staging:
+                script+=f"""<script>
+const pair=new BroadcastChannel({json.dumps("jayflow-tab-"+nonce)});
+let originalLive=true;
+addEventListener('pagehide',()=>{{originalLive=false;pair.close();}});
+pair.onmessage=e=>{{
+ const msg=e.data,h=document.querySelector('h1');
+ if(originalLive && document.visibilityState==='hidden' && !document.hasFocus() &&
+    document.title==={json.dumps(marker)} && h && h.textContent==={json.dumps(marker)} &&
+    msg && msg.kind==='challenge' && typeof msg.challenge==='string' &&
+    /^[0-9a-f]{{32}}$/.test(msg.challenge)){{
+   pair.postMessage({{kind:'original-hidden',challenge:msg.challenge,instance:{json.dumps(original_token)}}});
+ }}
+}};
+</script>"""
+            elif new_tab and tab_challenge is not None:
+                script+=f"""<script>
+const pair=new BroadcastChannel({json.dumps("jayflow-tab-"+nonce)});
+const challenge={json.dumps(tab_challenge)}, untilPair=Date.now()+15000;
+let pairDone=false;
+pair.onmessage=e=>{{
+ const msg=e.data,h=document.querySelector('h1');
+ if(pairDone || Date.now()>untilPair || !msg || msg.kind!=='original-hidden' ||
+    msg.challenge!==challenge || typeof msg.instance!=='string' ||
+    !/^[0-9a-f]{{32}}$/.test(msg.instance) || document.visibilityState!=='visible' ||
+    !document.hasFocus() || document.title!=={json.dumps(marker)} || !h || h.textContent!=={json.dumps(marker)})return;
+ fetch({json.dumps("/tab-pair/"+nonce+"/")}+challenge+'/'+msg.instance,{{cache:'no-store',credentials:'omit'}}).then(r=>{{if(r.ok)pairDone=true;}}).catch(()=>{{}});
+}};
+const intervalPair=setInterval(()=>{{
+ if(pairDone || Date.now()>untilPair){{clearInterval(intervalPair);pair.close();return;}}
+ if(document.visibilityState==='visible' && document.hasFocus())pair.postMessage({{kind:'challenge',challenge}});
+}},300);
 </script>"""
             data=("<!doctype html><html lang='en'><head><meta charset='utf-8'><title>"+marker+
                   "</title></head><body><h1>"+marker+"</h1><p>Disposable navigation fixture.</p>"+marker_html(nonce,label,target if link and is_staging else None,new_tab and is_staging)+script+"</body></html>").encode()
@@ -570,7 +643,7 @@ probe();
                             if not report["browser_marker_verified"]:
                                 self.send_error(409);return
                             if new_tab:
-                                report["new_tab_and_original_preserved"]=exact_tab_state(staging_identity,nonce,True,report)
+                                report["new_tab_and_original_preserved"]=preserved_tab_pair()
                                 if not report["new_tab_and_original_preserved"]:
                                     self.send_error(409);return
                             stage=2;part={"text":"The local link opened in the existing browser."}
@@ -803,7 +876,10 @@ probe();
         report["browser_marker_verified"]=bool(final_pid and (not isolated or foreground_browser_identity()==staging_identity))
         report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
         if new_tab:
-            report["new_tab_and_original_preserved"]=bool(report.get("new_tab_and_original_preserved") and exact_tab_state(staging_identity,nonce,True,report))
+            report["new_tab_and_original_preserved"]=bool(report.get("new_tab_and_original_preserved") and preserved_tab_pair())
+        if new_tab:
+            report["staging_document_count"]=staging_document_count
+            report["target_document_count"]=target_document_count
         report.update(target_visibility(nonce))
         if started_at is not None and page_received_at is not None and page_received_at>=started_at:
             report["first_effect_ms"]=round((page_received_at-started_at)*1000)
