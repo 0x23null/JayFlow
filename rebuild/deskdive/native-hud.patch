@@ -891,27 +891,30 @@ index 3c2a7bd..73536ed 100644
 +    }
 +}
 diff --git a/src/control/owner.rs b/src/control/owner.rs
-index 98a82e6..129333f 100644
+index 98a82e6..fe831c8 100644
 --- a/src/control/owner.rs
 +++ b/src/control/owner.rs
-@@ -407,6 +407,8 @@ pub(super) struct Owner {
+@@ -407,6 +407,10 @@ pub(super) struct Owner {
      still_notice: Option<(StillExportNotice, Instant)>,
      active_command: Option<ToolCall>,
      hud_command: Option<Arc<str>>,
 +    /// Ephemeral foreground response from a native local-text turn only.
 +    hud_local_reply: Option<crate::overlay::AssistantReply>,
++    // Local presentation only. No provider text, credentials or changed authority.
++    hud_error_notice: Option<crate::i18n::MsgKey>,
      hud_seq: Arc<AtomicU64>,
      has_partial: bool,
      voice_revision: u64,
-@@ -623,6 +625,7 @@ impl Owner {
+@@ -623,6 +627,8 @@ impl Owner {
              still_notice: None,
              active_command: None,
              hud_command: None,
 +            hud_local_reply: None,
++            hud_error_notice: None,
              hud_seq: Arc::default(),
              has_partial: false,
              voice_revision: 0,
-@@ -1481,13 +1484,26 @@ impl Owner {
+@@ -1481,13 +1487,26 @@ impl Owner {
  
      fn hud_context(&self) -> HudContext {
          HudContext {
@@ -944,7 +947,24 @@ index 98a82e6..129333f 100644
              review: Some(self.review_status()),
              handoff_stop_failed: self.handoff_stop_failed,
              annotations: self.annotations.clone(),
-@@ -1607,8 +1623,16 @@ impl Owner {
+@@ -1507,9 +1526,13 @@ impl Owner {
+                 InputUse::Pointing(cue) if self.remote.hint.is_none() => cue.point,
+                 _ => None,
+             },
+-            notice: matches!(self.input_use, InputUse::Pointing(_))
+-                .then_some(crate::i18n::MsgKey::PointingActive)
+-                .or_else(|| self.supervision().operational_messages().next()),
++            notice: if self.status.error_pause && self.status.pause_cause.is_none() {
++                self.hud_error_notice
++            } else {
++                matches!(self.input_use, InputUse::Pointing(_))
++                    .then_some(crate::i18n::MsgKey::PointingActive)
++                    .or_else(|| self.supervision().operational_messages().next())
++            },
+             ..Default::default()
+         }
+     }
+@@ -1607,8 +1630,16 @@ impl Owner {
                  Ok(AdmissionDecision::Plan(action)) => {
                      self.attempt = None;
                      let work = self.work_for(&reply);
@@ -963,7 +983,7 @@ index 98a82e6..129333f 100644
                      let mut preview = action.preview();
                      if let Some(preview) = &preview {
                          let (from, to) = match preview.geometry {
-@@ -1886,6 +1910,7 @@ impl Owner {
+@@ -1886,6 +1917,7 @@ impl Owner {
              attempt: self.attempt.clone(),
              binding: self.binding,
              topology: self.topology,
@@ -971,7 +991,7 @@ index 98a82e6..129333f 100644
              semantic: match &self.attempt {
                  Some(attempt) => attempt.semantic.clone(),
                  None => self.remote.semantic.clone(),
-@@ -1902,6 +1927,8 @@ impl Owner {
+@@ -1902,6 +1934,8 @@ impl Owner {
              continuous: self.models.capabilities.continuous_motor,
              marker: None,
              location: None,
@@ -980,7 +1000,7 @@ index 98a82e6..129333f 100644
              desktop: self.desktop.clone(),
              overlay: self.overlay.clone(),
              capture_request: self.capture_request.clone(),
-@@ -2106,6 +2133,19 @@ impl Owner {
+@@ -2106,6 +2140,19 @@ impl Owner {
              self.respond(reply, result);
              return;
          }
@@ -1000,7 +1020,7 @@ index 98a82e6..129333f 100644
          if matches!(update, Update::Block(_))
              && (!self.config.action_block_enabled
                  || self.config.execution_mode == ExecutionMode::Guide)
-@@ -2622,7 +2662,8 @@ impl Owner {
+@@ -2622,7 +2669,8 @@ impl Owner {
                              reply.post_frame = Some(Box::new(after.clone()));
                          }
                          if progress.is_none() {
@@ -1236,10 +1256,10 @@ index c8c7215..dc25b15 100644
      async fn confirmed_release_reconciles_only_its_step_and_preserves_published_receipt() {
          let mut owner = test_owner();
 diff --git a/src/control/owner/session.rs b/src/control/owner/session.rs
-index 6a7beb0..b9bc937 100644
+index 6a7beb0..2561110 100644
 --- a/src/control/owner/session.rs
 +++ b/src/control/owner/session.rs
-@@ -33,6 +33,116 @@ impl<T: std::fmt::Display> From<T> for ErrorReport<'_> {
+@@ -33,6 +33,165 @@ impl<T: std::fmt::Display> From<T> for ErrorReport<'_> {
      }
  }
  
@@ -1292,6 +1312,55 @@ index 6a7beb0..b9bc937 100644
 +            assert_eq!(local_hud_outcome(other, &[input]), other);
 +        }
 +    }
++}
++
++/// Fixed local UI category from closed numeric diagnostics only.
++/// Never echo the provider response, and never grant or retry input.
++fn provider_pause_notice(detail: FailureDetail) -> Option<crate::i18n::MsgKey> {
++    use crate::i18n::MsgKey::*;
++    if detail.stage != FailureStage::Brain {
++        return None;
++    }
++    match detail.http_status {
++        Some(401 | 403) => Some(StatusAiAccessDenied),
++        Some(429) => Some(StatusAiRateLimited),
++        Some(500..=599) => Some(StatusAiServiceUnavailable),
++        _ if detail.kind == FailureKind::Deadline => Some(StatusAiTimedOut),
++        _ => None,
++    }
++}
++
++#[test]
++fn jayflow_provider_pause_notice_is_closed_and_stage_scoped() {
++    use crate::i18n::MsgKey::*;
++    for (status, expected) in [
++        (401, Some(StatusAiAccessDenied)),
++        (403, Some(StatusAiAccessDenied)),
++        (429, Some(StatusAiRateLimited)),
++        (502, Some(StatusAiServiceUnavailable)),
++        (503, Some(StatusAiServiceUnavailable)),
++        (400, None),
++    ] {
++        let mut d = FailureDetail::new(FailureStage::Brain, FailureKind::Transport);
++        d.http_status = Some(status);
++        assert_eq!(provider_pause_notice(d), expected);
++        d.stage = FailureStage::Control;
++        assert_eq!(provider_pause_notice(d), None);
++    }
++    assert_eq!(
++        provider_pause_notice(FailureDetail::new(
++            FailureStage::Brain,
++            FailureKind::Deadline
++        )),
++        Some(StatusAiTimedOut)
++    );
++    assert_eq!(
++        provider_pause_notice(FailureDetail::new(
++            FailureStage::Desktop,
++            FailureKind::Deadline
++        )),
++        None
++    );
 +}
 +
 +// The local UI must acknowledge Stop even after partial work. Protocol
@@ -1356,7 +1425,7 @@ index 6a7beb0..b9bc937 100644
  impl Owner {
      pub(super) fn provisional_origin(&self) -> ProvisionalOrigin {
          ProvisionalOrigin {
-@@ -117,6 +227,34 @@ impl Owner {
+@@ -117,6 +276,34 @@ impl Owner {
          if self.draining_audio() {
              return true;
          }
@@ -1391,7 +1460,7 @@ index 6a7beb0..b9bc937 100644
          self.retire_dialogue();
          let was_running = self.status.state == Running;
          if was_running {
-@@ -128,6 +266,13 @@ impl Owner {
+@@ -128,6 +315,13 @@ impl Owner {
              }
          }
          self.finish_command();
@@ -1405,7 +1474,23 @@ index 6a7beb0..b9bc937 100644
          if was_running
              && let Err(error) = self
                  .overlay
-@@ -294,6 +439,7 @@ impl Owner {
+@@ -157,6 +351,7 @@ impl Owner {
+         };
+         let takeover = self.takeover_until;
+         self.status.error_pause = false;
++        self.hud_error_notice = None;
+         let drained = self.interrupt(next_state).await;
+         self.takeover_until = takeover;
+         drained?;
+@@ -202,6 +397,7 @@ impl Owner {
+         self.refresh_capabilities();
+         self.status.pause_cause = None;
+         self.status.error_pause = false;
++        self.hud_error_notice = None;
+         self.client_observation = None;
+         self.capture_request = self.config.capture.clone();
+         if next_state == Ready {
+@@ -294,6 +490,7 @@ impl Owner {
          self.status.observation_id = None;
          self.review_observation = None;
          self.hud_command = None;
@@ -1413,7 +1498,15 @@ index 6a7beb0..b9bc937 100644
          self.release_hold();
      }
  
-@@ -409,6 +555,7 @@ impl Owner {
+@@ -327,6 +524,7 @@ impl Owner {
+             self.status.state = Ready;
+             self.status.pause_cause = None;
+             self.status.error_pause = false;
++            self.hud_error_notice = None;
+             self.listen();
+             self.present().await?;
+         }
+@@ -409,6 +607,7 @@ impl Owner {
          self.audio_queue.clear();
          self.clear_playback();
          self.hud_command = None;
@@ -1421,7 +1514,44 @@ index 6a7beb0..b9bc937 100644
          self.instant_turn = false;
          self.takeover_until = None;
          self.remote.semantic = None;
-@@ -779,18 +926,7 @@ impl Owner {
+@@ -450,6 +649,11 @@ impl Owner {
+         detail: FailureDetail,
+     ) {
+         self.status.error_pause = self.status.pause_cause.is_none();
++        self.hud_error_notice = if self.status.error_pause && !self.protected_input {
++            provider_pause_notice(detail)
++        } else {
++            None
++        };
+         self.record_outcome(CommandOutcome::Failed);
+         self.report.failure = Some(detail);
+         let _ = self.interrupt(Paused).await;
+@@ -467,6 +671,7 @@ impl Owner {
+     pub(super) async fn pause_for(&mut self, cause: PauseCause) -> Result<(), ControlError> {
+         self.status.pause_cause = Some(cause);
+         self.status.error_pause = false;
++        self.hud_error_notice = None;
+         self.interrupt(Paused).await
+     }
+ 
+@@ -580,6 +785,7 @@ impl Owner {
+         if state != Paused {
+             self.status.pause_cause = None;
+             self.status.error_pause = false;
++            self.hud_error_notice = None;
+         }
+         self.status.review_id = None;
+         self.still_notice = None;
+@@ -641,6 +847,8 @@ impl Owner {
+             self.status.state = Paused;
+             if drained.is_err() {
+                 self.status.error_pause = self.status.pause_cause.is_none();
++                // Release/cleanup failure is distinct from a provider failure.
++                self.hud_error_notice = None;
+             }
+         }
+         self.schedule_handoff();
+@@ -779,18 +987,7 @@ impl Owner {
  
      // Successful stream completion cannot upgrade a failed or unverified action.
      pub(super) fn record_outcome(&mut self, outcome: CommandOutcome) {
@@ -1441,7 +1571,7 @@ index 6a7beb0..b9bc937 100644
      }
  
      pub(super) fn begin_turn(&mut self) {
-@@ -808,6 +944,7 @@ impl Owner {
+@@ -808,6 +1005,7 @@ impl Owner {
  
      pub(super) fn begin_turn_until(&mut self, deadline: Instant) {
          if self.turn.is_none() {
@@ -1449,7 +1579,7 @@ index 6a7beb0..b9bc937 100644
              self.motion.clear();
              self.still_notice = None;
              self.turn_id += 1;
-@@ -904,6 +1041,12 @@ impl Owner {
+@@ -904,6 +1102,12 @@ impl Owner {
          self.release_voice_grant();
          let shell = self.finish_shell();
          let turn = self.turn.take();
@@ -1462,7 +1592,7 @@ index 6a7beb0..b9bc937 100644
          self.motion.clear();
          self.authority.retire();
          if self.report.outcome == CommandOutcome::Failed
-@@ -1003,7 +1146,7 @@ impl Owner {
+@@ -1003,7 +1207,7 @@ impl Owner {
          let had_command = self.command_origin.take().is_some();
          let report = std::mem::take(&mut self.report);
          if had_command || self.terminal.is_some() {
@@ -1471,7 +1601,7 @@ index 6a7beb0..b9bc937 100644
          }
          if let Some(reply) = self.terminal.take() {
              let _ = reply.send(Ok(report));
-@@ -1101,6 +1244,7 @@ impl Step {
+@@ -1101,6 +1305,7 @@ impl Step {
                  "open_url" | "launch_app" => A::Launch,
                  "focus_window" => A::Focus,
                  "clipboard_paste" => A::Text,
@@ -1479,7 +1609,7 @@ index 6a7beb0..b9bc937 100644
                  name if name == "click" || gate::destructive(name) => A::Click,
                  _ => return None,
              },
-@@ -1114,6 +1258,22 @@ impl Step {
+@@ -1114,6 +1319,22 @@ impl Step {
      }
  }
  
@@ -3112,6 +3242,128 @@ index 44a1536..8e791cf 100644
 +    }];
 +    assert!(normalize_steps(&mut strokes).is_err());
 +}
+diff --git a/src/i18n/catalog.rs b/src/i18n/catalog.rs
+index c1cb493..c75bb29 100644
+--- a/src/i18n/catalog.rs
++++ b/src/i18n/catalog.rs
+@@ -4208,6 +4208,46 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
+             "Пауза ошибки",
+             "Fehlerpause",
+         ],
++        StatusAiAccessDenied => [
++            "AI access denied; check settings",
++            "AI 访问被拒绝，请检查设置",
++            "AIアクセス拒否、設定を確認",
++            "AI 접근 거부, 설정 확인",
++            "Acceso a IA denegado; revisa ajustes",
++            "Acesso à IA negado; verifique as configurações",
++            "Доступ к ИИ запрещён; проверьте настройки",
++            "KI-Zugriff verweigert; Einstellungen prüfen",
++        ],
++        StatusAiRateLimited => [
++            "AI rate limit; check app",
++            "AI 请求受限，请检查应用",
++            "AI利用制限、アプリを確認",
++            "AI 호출 제한, 앱 확인",
++            "Límite de IA; revisa la app",
++            "Limite da IA; verifique o app",
++            "Лимит ИИ; проверьте приложение",
++            "KI-Limit; App prüfen",
++        ],
++        StatusAiServiceUnavailable => [
++            "AI unavailable; check app",
++            "AI 服务不可用，请检查应用",
++            "AI利用不可、アプリを確認",
++            "AI 서비스 불가, 앱 확인",
++            "IA no disponible; revisa la app",
++            "IA indisponível; verifique o app",
++            "ИИ недоступен; проверьте приложение",
++            "KI nicht verfügbar; App prüfen",
++        ],
++        StatusAiTimedOut => [
++            "AI timed out; check app",
++            "AI 响应超时，请检查应用",
++            "AI応答タイムアウト、アプリを確認",
++            "AI 응답 시간 초과, 앱 확인",
++            "La IA agotó el tiempo; revisa la app",
++            "Tempo da IA esgotado; verifique o app",
++            "ИИ не ответил вовремя; проверьте приложение",
++            "KI-Zeitüberschreitung; App prüfen",
++        ],
+         DoctorCheckRoutedReachability => [
+             "Routed reachability",
+             "路由连通性",
+@@ -8690,6 +8730,46 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
+             "Pauza oshibki",
+             "Fehlerpause",
+         ],
++        StatusAiAccessDenied => [
++            "AI access denied; check settings",
++            "AI fangwen bei jujue, qing jiancha shezhi",
++            "AI akusesu kyohi, settei kakunin",
++            "AI jeopgeun geobu, seoljeong hwagin",
++            "Acceso a IA denegado; revisa ajustes",
++            "Acesso a IA negado; verifique as configuracoes",
++            "Dostup k II zapreshchen; prover'te nastroiki",
++            "KI-Zugriff verweigert; Einstellungen pruefen",
++        ],
++        StatusAiRateLimited => [
++            "AI rate limit; check app",
++            "AI qingqiu shouxian, qing jiancha yingyong",
++            "AI riyou seigen, apuri kakunin",
++            "AI hochul jehan, aep hwagin",
++            "Limite de IA; revisa la app",
++            "Limite da IA; verifique o app",
++            "Limit II; prover'te prilozhenie",
++            "KI-Limit; App pruefen",
++        ],
++        StatusAiServiceUnavailable => [
++            "AI unavailable; check app",
++            "AI fuwu buke yong, qing jiancha yingyong",
++            "AI riyou fuka, apuri kakunin",
++            "AI seobiseu bulga, aep hwagin",
++            "IA no disponible; revisa la app",
++            "IA indisponivel; verifique o app",
++            "II nedostupen; prover'te prilozhenie",
++            "KI nicht verfuegbar; App pruefen",
++        ],
++        StatusAiTimedOut => [
++            "AI timed out; check app",
++            "AI xiangying chaoshi, qing jiancha yingyong",
++            "AI outou taimua uto, apuri kakunin",
++            "AI eungdap sigan chogwa, aep hwagin",
++            "La IA agoto el tiempo; revisa la app",
++            "Tempo da IA esgotado; verifique o app",
++            "II ne otvetil vovremya; prover'te prilozhenie",
++            "KI-Zeitueberschreitung; App pruefen",
++        ],
+         DoctorCheckRoutedReachability => [
+             "Routed reachability",
+             "Luyou liantongxing",
+diff --git a/src/i18n/mod.rs b/src/i18n/mod.rs
+index d41359a..a79d13d 100644
+--- a/src/i18n/mod.rs
++++ b/src/i18n/mod.rs
+@@ -567,6 +567,10 @@ msg_keys! {
+     LogClientOverrideNotice,
+     StatusPausedError,
+     StatusPausedErrorShort,
++    StatusAiAccessDenied,
++    StatusAiRateLimited,
++    StatusAiServiceUnavailable,
++    StatusAiTimedOut,
+     // Doctor routed checks & local microphone labels (19)
+     DoctorCheckRoutedReachability,
+     DoctorCheckHttpAuth,
+@@ -677,7 +681,7 @@ mod tests {
+     #[test]
+     fn all_485_keys_have_clean_translations_and_ascii_fallbacks() {
+         assert_eq!(Locale::ALL.len(), 8);
+-        assert_eq!(MsgKey::ALL.len(), 476);
++        assert_eq!(MsgKey::ALL.len(), 480);
+         for &key in MsgKey::ALL {
+             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
+             for locale in Locale::ALL {
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
 index 0000000..fcc0068
@@ -6040,10 +6292,25 @@ index c73d7e5..9a0e08d 100644
      fn top_offset_moves_the_pill_below_a_notch() {
          let workspace = Rect {
 diff --git a/src/overlay/native.rs b/src/overlay/native.rs
-index acc33d5..203b0a8 100644
+index acc33d5..aaac9c0 100644
 --- a/src/overlay/native.rs
 +++ b/src/overlay/native.rs
-@@ -1842,6 +1842,23 @@ impl<S: Surfaces> Hud<S> {
+@@ -1525,9 +1525,11 @@ impl<S: Surfaces> Hud<S> {
+                 .pause_cause
+                 .map(crate::control::PauseCause::message_key)
+                 .or_else(|| {
+-                    self.context
+-                        .error_pause
+-                        .then_some(crate::i18n::MsgKey::StatusPausedError)
++                    self.context.error_pause.then_some(
++                        self.context
++                            .notice
++                            .unwrap_or(crate::i18n::MsgKey::StatusPausedError),
++                    )
+                 }),
+             PillState::Running => self.context.notice,
+             _ => None,
+@@ -1842,6 +1844,23 @@ impl<S: Surfaces> Hud<S> {
          }
          if repaint && !compact {
              layout.muted = self.chrome.model.settings.muted;
@@ -6067,7 +6334,7 @@ index acc33d5..203b0a8 100644
              let reflow = matches!(
                  state,
                  PillState::Ready | PillState::Running | PillState::Listening
-@@ -1854,7 +1871,9 @@ impl<S: Surfaces> Hud<S> {
+@@ -1854,7 +1873,9 @@ impl<S: Surfaces> Hud<S> {
              }
              self.chrome.place_pill(layout, &self.options);
              if reflow {
@@ -6078,7 +6345,7 @@ index acc33d5..203b0a8 100644
                      0.
                  } else if let Some(start) = self.expanding_since {
                      let t = now.saturating_duration_since(start).as_secs_f32()
-@@ -1867,6 +1886,9 @@ impl<S: Surfaces> Hud<S> {
+@@ -1867,6 +1888,9 @@ impl<S: Surfaces> Hud<S> {
                      self.expanding_since = None;
                  }
              }
@@ -6088,7 +6355,7 @@ index acc33d5..203b0a8 100644
              self.chrome.ensure_panel_view(
                  layout,
                  &self.options,
-@@ -2067,6 +2089,11 @@ impl<S: Surfaces> Hud<S> {
+@@ -2067,6 +2091,11 @@ impl<S: Surfaces> Hud<S> {
                  self.events.send(event);
                  return result.map(drop);
              }
@@ -6100,6 +6367,62 @@ index acc33d5..203b0a8 100644
              OverlayEvent::BeginEdit if self.desired_editing => return Ok(()),
              _ => {}
          }
+diff --git a/src/overlay/native/tests.rs b/src/overlay/native/tests.rs
+index 388ca20..f96b5a0 100644
+--- a/src/overlay/native/tests.rs
++++ b/src/overlay/native/tests.rs
+@@ -2492,6 +2492,51 @@ fn passive_marks_change_the_local_sheet_without_replacing_the_pill_or_rec() {
+     assert!(sheet.data() == hud.chrome.view.as_ref().unwrap().pixels.data());
+ }
+ 
++#[test]
++fn jayflow_provider_pause_notice_preserves_stop_and_resume() {
++    use crate::i18n::MsgKey;
++    for width in [320, 960] {
++        let mut hud = live_on(width, 96);
++        hud.options.locale = Locale::En;
++        for key in [
++            MsgKey::StatusAiAccessDenied,
++            MsgKey::StatusAiRateLimited,
++            MsgKey::StatusAiServiceUnavailable,
++            MsgKey::StatusAiTimedOut,
++        ] {
++            hud.present_context(
++                scene(PillState::Paused),
++                Some(HudContext {
++                    generation_id: 7,
++                    error_pause: true,
++                    notice: Some(key),
++                    ..Default::default()
++                }),
++            )
++            .unwrap();
++            let layout = hud.layout.as_ref().unwrap();
++            assert!(layout.stop.is_some() && layout.resume.is_some());
++            if width == 960 {
++                assert_eq!(layout.notice, Some(key));
++            }
++        }
++        hud.present_context(
++            scene(PillState::Paused),
++            Some(HudContext {
++                generation_id: 8,
++                pause_cause: Some(crate::control::PauseCause::PhysicalTakeover),
++                error_pause: true,
++                notice: Some(MsgKey::StatusAiServiceUnavailable),
++                ..Default::default()
++            }),
++        )
++        .unwrap();
++        let layout = hud.layout.as_ref().unwrap();
++        assert_ne!(layout.notice, Some(MsgKey::StatusAiServiceUnavailable));
++        assert!(layout.stop.is_some() && layout.resume.is_some());
++    }
++}
++
+ #[test]
+ fn paused_sheet_replaces_the_reason_without_displacing_narrow_controls() {
+     use crate::control::{PauseCause, ReviewRejection};
 diff --git a/src/overlay/panel/mod.rs b/src/overlay/panel/mod.rs
 index 47549e2..439ef43 100644
 --- a/src/overlay/panel/mod.rs

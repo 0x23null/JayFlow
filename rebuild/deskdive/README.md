@@ -80,6 +80,24 @@ goal completion. No live-provider call or saved drawing acceptance was
 demonstrated. The next milestone remains a natural model-generated drawing
 and independently verified saved file, without a scripted action sequence.
 
+## Local provider error clarity
+
+The native pause status shows a short local notice for the configured
+model's access denial, rate limit, service unavailability or time-out.
+The notice comes only from a closed failure category or numeric status.
+No provider text, credential, action permission, or automatic model switch
+is added. Existing higher-priority safety causes override this notice,
+and narrow layout falls back rather than losing Stop or Resume. Checking
+the app before resuming matters because earlier actions may have landed.
+
+Scoped Windows tests on the isolated patch passed closed category and
+offscreen layout checks, all 480 localization keys with ASCII fallback,
+native compilation, and an actual owner pause on a loopback 503: two
+identical requests, zero native dispatches, untouched synthetic canvas,
+terminal failed and clean Stop. The layout check uses a synthetic surface;
+the actual Windows test verifies pause/Stop and HUD visibility, not
+rendered text pixels. No live provider, saved creative result or release.
+
 ## Evidence and limits
 
 Current base evidence is in [PR #33](https://github.com/0x23null/JayFlow/pull/33);
