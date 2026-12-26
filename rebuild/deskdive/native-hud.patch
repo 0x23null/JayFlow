@@ -144,7 +144,7 @@ index 321c7f8..f5cd6df 100644
          }
      }
 diff --git a/src/control/owner.rs b/src/control/owner.rs
-index 98a82e6..cbeb5e6 100644
+index 98a82e6..893c192 100644
 --- a/src/control/owner.rs
 +++ b/src/control/owner.rs
 @@ -407,6 +407,8 @@ pub(super) struct Owner {
@@ -197,6 +197,25 @@ index 98a82e6..cbeb5e6 100644
              review: Some(self.review_status()),
              handoff_stop_failed: self.handoff_stop_failed,
              annotations: self.annotations.clone(),
+@@ -1902,6 +1918,8 @@ impl Owner {
+             continuous: self.models.capabilities.continuous_motor,
+             marker: None,
+             location: None,
++            drag_path: None,
++            drag_trace_verified: false,
+             desktop: self.desktop.clone(),
+             overlay: self.overlay.clone(),
+             capture_request: self.capture_request.clone(),
+@@ -2622,7 +2640,8 @@ impl Owner {
+                             reply.post_frame = Some(Box::new(after.clone()));
+                         }
+                         if progress.is_none() {
+-                            let made_progress = gate::progressed_for(is_move, &before, after);
++                            let made_progress = work.drag_trace_verified
++                                || gate::progressed_for(is_move, &before, after);
+                             progress = Some(gate::ActionProgress::Compared(made_progress));
+                         }
+                     }
 diff --git a/src/control/owner/ledger.rs b/src/control/owner/ledger.rs
 index c8c7215..c490d24 100644
 --- a/src/control/owner/ledger.rs
@@ -395,11 +414,94 @@ index c43122a..59b9356 100644
                  self.shell.hud_request = None;
                  self.shell.generation += 1;
                  self.shell.resume = None;
+diff --git a/src/control/policy/tests.rs b/src/control/policy/tests.rs
+index de124dc..42aa8e5 100644
+--- a/src/control/policy/tests.rs
++++ b/src/control/policy/tests.rs
+@@ -884,6 +884,8 @@ async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
+         continuous: false,
+         marker: None,
+         location: None,
++        drag_path: None,
++        drag_trace_verified: false,
+         overlay: Arc::new(FakeOverlay::new()),
+         capture_request: Default::default(),
+         client_frame: false,
 diff --git a/src/control/work.rs b/src/control/work.rs
-index 34e1a81..d4af872 100644
+index 34e1a81..bdcb145 100644
 --- a/src/control/work.rs
 +++ b/src/control/work.rs
-@@ -1235,7 +1235,10 @@ impl execution::Attempt {
+@@ -63,6 +63,8 @@ pub(super) struct Work {
+     pub continuous: bool,
+     pub marker: Option<OverlayShape>,
+     pub location: Option<Location>,
++    pub drag_path: Option<((i32, i32), (i32, i32))>,
++    pub drag_trace_verified: bool,
+     pub overlay: Arc<dyn Overlay>,
+     pub capture_request: CaptureRequest,
+     /// Client captures return to their own slot and never become Brain feedback.
+@@ -561,11 +563,12 @@ impl Work {
+         from: Option<NormPoint>,
+         to: NormPoint,
+     ) -> Result<(), DesktopError> {
+-        self.location = Some(Location::new(
+-            frame,
+-            from.map(|point| point.to_pixel(frame.bounds)).transpose()?,
+-            to.to_pixel(frame.bounds)?,
+-        )?);
++        let from = from.map(|point| point.to_pixel(frame.bounds)).transpose()?;
++        let to = to.to_pixel(frame.bounds)?;
++        self.location = Some(Location::new(frame, from, to)?);
++        if let Some(from) = from {
++            self.drag_path = Some((from, to));
++        }
+         Ok(())
+     }
+ 
+@@ -1192,6 +1195,18 @@ impl Work {
+             Err(failure) => return Ok(failure),
+         };
+         let observation_id = after.observation_id;
++        let local_drag_evidence = self.binding.kind == SurfaceKind::Native
++            && self.desktop.binding() == self.binding
++            && self.desktop.held_inputs().is_some_and(|held| held.clear())
++            && self.attempt.as_ref().is_some_and(|attempt| {
++                let p = attempt.progress.lock().unwrap();
++                p.dispatch == DispatchDisposition::Dispatched
++                    && p.last_completed_at
++                        .is_some_and(|at| after.captured_at >= at)
++            })
++            && self
++                .drag_path
++                .is_some_and(|(from, to)| crate::frame::thin_drag_trace(&before, &after, from, to));
+         let check = Check {
+             target_roi,
+             before,
+@@ -1200,7 +1215,7 @@ impl Work {
+             predicate,
+             stop_condition: None,
+         };
+-        let verdict = if let Some(expected_id) = resolved_window_id.as_deref() {
++        let mut verdict = if let Some(expected_id) = resolved_window_id.as_deref() {
+             native::verify_focused_window_id(&check.after, expected_id)
+         } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
+             && native::focused(&check.after, target)
+@@ -1223,6 +1238,14 @@ impl Work {
+                 }
+             }
+         };
++        if local_drag_evidence && !matches!(verdict, Verdict::Contradicted { .. }) {
++            self.drag_trace_verified = true;
++            if matches!(verdict, Verdict::Uncertain { .. }) {
++                verdict = Verdict::Confirmed {
++                    reason: "Observed pixel change along the dispatched drag path".into(),
++                };
++            }
++        }
+         Ok(ResultMsg::Verified(Evidence {
+             observation_id,
+             verdict,
+@@ -1235,7 +1258,10 @@ impl execution::Attempt {
      fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
          use DispatchDisposition::*;
          match result {
@@ -411,6 +513,140 @@ index 34e1a81..d4af872 100644
              Err(ControlError::Desktop(DesktopError::Preflight(code))) => {
                  self.refuse(*code);
                  if sent {
+diff --git a/src/frame.rs b/src/frame.rs
+index d81c933..b90937d 100644
+--- a/src/frame.rs
++++ b/src/frame.rs
+@@ -498,6 +498,80 @@ pub(crate) fn compare_roi(
+     }
+ }
+ 
++/// A thin mark can look exactly like a blinking caret to the generic frame
++/// comparison. Only accept the mark as local drag-path evidence if it follows
++/// the actual dispatched segment in an unchanged, non-editable foreground.
++/// This describes observed pixels, not the semantic success of the user goal.
++pub(crate) fn thin_drag_trace(
++    before: &Observation,
++    after: &Observation,
++    from: (i32, i32),
++    to: (i32, i32),
++) -> bool {
++    let (Some(a), Some(b)) = (&before.active_window, &after.active_window) else {
++        return false;
++    };
++    let Some(bounds) = a.bounds else { return false };
++    if a.id.is_empty()
++        || a.id != b.id
++        || a.app.is_none()
++        || a.app != b.app
++        || a.bounds != b.bounds
++        || a.editable == Some(true)
++        || b.editable == Some(true)
++        || a.title != b.title
++        || !bounds.contains(from.0, from.1)
++        || !bounds.contains(to.0, to.1)
++        || before.observation_id == after.observation_id
++        || compare_roi(before, after, before.bounds, CaretContext::Public)
++            != RoiComparison::CursorFlickerOnly
++    {
++        return false;
++    }
++    let point = |(x, y)| {
++        frame_roi(
++            before,
++            Rect {
++                x,
++                y,
++                width: 1,
++                height: 1,
++            },
++        )
++        .map(|(x, y, _, _)| (f64::from(x), f64::from(y)))
++    };
++    let (Some((ax, ay)), Some((bx, by))) = (point(from), point(to)) else {
++        return false;
++    };
++    // A small caret or pointer-sized change cannot establish a long path.
++    if (bx - ax).hypot(by - ay) < 18. {
++        return false;
++    }
++    let mut hits = [false; 9];
++    let size = before.frame.dimensions();
++    for (i, hit) in hits.iter_mut().enumerate() {
++        let t = (i as f64 + 1.) / 10.;
++        let x = (ax + (bx - ax) * t).round() as i32;
++        let y = (ay + (by - ay) * t).round() as i32;
++        // At most 1 raster pixel tolerance for rounding/downscaling, with
++        // independent samples along the entire segment, not merely endpoint.
++        *hit = (-1..=1).any(|dy| {
++            (-1..=1).any(|dx| {
++                let (px, py) = (x + dx, y + dy);
++                if px < 0 || py < 0 || px as u32 >= size.0 || py as u32 >= size.1 {
++                    return false;
++                }
++                let p = before.frame.get_pixel(px as u32, py as u32);
++                let q = after.frame.get_pixel(px as u32, py as u32);
++                (0..3).any(|c| p[c].abs_diff(q[c]) >= 20)
++            })
++        });
++    }
++    hits.iter().filter(|&&hit| hit).count() >= 7
++        && hits[..2].iter().any(|&hit| hit)
++        && hits[7..].iter().any(|&hit| hit)
++}
++
+ /// Map inclusive source pixel endpoints into a possibly reduced capture.
+ pub(crate) fn frame_roi(obs: &Observation, roi: Rect) -> Option<(u32, u32, u32, u32)> {
+     fn axis(origin: i32, length: u32, start: i32, size: u32, pixels: u32) -> Option<(u32, u32)> {
+@@ -566,6 +640,48 @@ mod tests {
+         FrameGate::default().compare_roi(before, after, ROI)
+     }
+ 
++    #[test]
++    fn jayflow_thin_drag_trace_requires_aligned_pixels_and_same_native_target() {
++        let mut before = observation(1, &[]);
++        let window = WindowInfo {
++            id: "synthetic-canvas".into(),
++            title: "Canvas".into(),
++            app: Some("fixture.exe".into()),
++            editable: Some(false),
++            bounds: Some(before.bounds),
++        };
++        before.active_window = Some(window.clone());
++        let mut aligned = observation(2, &[(50, 50, 1, 30)]);
++        aligned.active_window = Some(window.clone());
++        assert!(thin_drag_trace(&before, &aligned, (50, 50), (50, 79)));
++        let mut off_path = observation(2, &[(55, 50, 1, 30)]);
++        off_path.active_window = Some(window.clone());
++        assert!(!thin_drag_trace(&before, &off_path, (50, 50), (50, 79)));
++        let mut blot = observation(2, &[(50, 65, 1, 8)]);
++        blot.active_window = Some(window.clone());
++        assert!(!thin_drag_trace(&before, &blot, (50, 50), (50, 79)));
++        let mut blank = observation(2, &[]);
++        blank.active_window = Some(window.clone());
++        assert!(!thin_drag_trace(&before, &blank, (50, 50), (50, 79)));
++        let mut wrong = aligned.clone();
++        wrong.active_window.as_mut().unwrap().id = "different-window".into();
++        assert!(!thin_drag_trace(&before, &wrong, (50, 50), (50, 79)));
++        let mut changed = aligned.clone();
++        changed.bounds.width = 201;
++        assert!(!thin_drag_trace(&before, &changed, (50, 50), (50, 79)));
++        let mut edit_before = before.clone();
++        edit_before.active_window.as_mut().unwrap().editable = Some(true);
++        let mut edit_after = aligned.clone();
++        edit_after.active_window.as_mut().unwrap().editable = Some(true);
++        assert!(!thin_drag_trace(
++            &edit_before,
++            &edit_after,
++            (50, 50),
++            (50, 79)
++        ));
++        assert!(!thin_drag_trace(&before, &aligned, (50, 50), (50, 61)));
++    }
++
+     #[test]
+     fn identical_frames_are_unchanged() {
+         let before = observation(1, &[]);
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
 index 0000000..338e1a0
