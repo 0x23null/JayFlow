@@ -1,8 +1,9 @@
 """Pure-stdlib static .blend and PNG preview verifier for JayFlow creative QA (#24).
 
-Inspects local artifact bytes only. Never launches Blender, never calls an AI
-model, and never claims interactive GUI, rendering quality, scene provenance,
-or live-model proof.
+Inspects local artifact bytes only (classic pre-Blender-5 uncompressed or gzip
+.blend files and strict 8-bit non-interlaced PNGs). Never launches Blender,
+never calls an AI model, and never claims interactive GUI, scene semantics,
+rendering quality, execution provenance, or live-model proof.
 """
 from __future__ import annotations
 
@@ -39,8 +40,14 @@ _SECRET_PATTERNS = (
     re.compile(r"sk-[0-9A-Za-z_-]{16,}"),
     re.compile(r"gh[pousr]_[0-9A-Za-z]{20,}"),
 )
+_INCONCLUSIVE_BLEND_STATUSES = frozenset(
+    {"unsupported_zstd_compression", "unsupported_blender5_format"}
+)
+SUPPORTED_BLEND_SCOPE = "classic_4x_or_earlier_uncompressed_or_gzip_only"
 NOT_VERIFIED_ITEMS = [
     "jayflow_execution_provenance",
+    "independent_blender_reopen_autoexec_disabled",
+    "independent_blender_render_or_playback",
     "preview_rendered_from_blend",
     "scene_semantic_validity",
     "interactive_blender_gui",
@@ -130,26 +137,50 @@ def _walk_bheads(data: bytes, *, ptr_size: int, endian: str) -> tuple[dict[str, 
     return counts, has_endb, has_sdna, trailing_bytes
 
 
+def _inconclusive_blend(
+    path: Path,
+    digest: str,
+    size_bytes: int,
+    *,
+    compression: str,
+    status: str,
+    format_family: str,
+    version: str | None = None,
+) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "path": path.name,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "compression": compression,
+        "format_family": format_family,
+        "status": status,
+        "valid": False,
+        "blocks_inspected": False,
+        "has_endb": False,
+        "has_sdna": False,
+        "trailing_bytes": 0,
+        "block_counts": {},
+    }
+    if version is not None:
+        info["version"] = version
+    return info
+
+
 def inspect_blend_file(path: Path) -> dict[str, Any]:
-    """Inspect .blend magic header, compression, SHA-256, and classic BHead/SDNA/ENDB structure."""
+    """Inspect .blend magic header, compression, SHA-256, and classic pre-5.0 BHead/SDNA/ENDB structure."""
     raw, digest, _ = _read_bounded_file(path, MAX_FILE_BYTES, label=".blend file")
     if len(raw) < 4:
         raise BlenderQaError(".blend file is too small")
 
     if raw.startswith(_ZSTD_MAGIC):
-        return {
-            "path": path.name,
-            "sha256": digest,
-            "size_bytes": len(raw),
-            "compression": "zstd",
-            "status": "unsupported_zstd_compression",
-            "valid": False,
-            "blocks_inspected": False,
-            "has_endb": False,
-            "has_sdna": False,
-            "trailing_bytes": 0,
-            "block_counts": {},
-        }
+        return _inconclusive_blend(
+            path,
+            digest,
+            len(raw),
+            compression="zstd",
+            status="unsupported_zstd_compression",
+            format_family="zstd_compressed",
+        )
 
     if raw.startswith(_GZIP_MAGIC):
         compression = "gzip"
@@ -163,11 +194,35 @@ def inspect_blend_file(path: Path) -> dict[str, Any]:
 
     if len(data) < 12 or data[0:7] != b"BLENDER":
         raise BlenderQaError("unrecognized .blend magic header")
+
+    # Blender 5.0+ extended headers begin with header-size digits (e.g. BLENDER17-01v0500).
+    if data[7:9].isdigit():
+        return _inconclusive_blend(
+            path,
+            digest,
+            len(raw),
+            compression=compression,
+            status="unsupported_blender5_format",
+            format_family="blender5_extended_header",
+        )
+
     ptr_char = data[7:8]
     endian_char = data[8:9]
     version = data[9:12]
     if ptr_char not in (b"_", b"-") or endian_char not in (b"v", b"V") or not version.isdigit():
         raise BlenderQaError("unsupported or malformed classic 12-byte .blend header")
+
+    version_str = version.decode("ascii")
+    if int(version_str) >= 500:
+        return _inconclusive_blend(
+            path,
+            digest,
+            len(raw),
+            compression=compression,
+            status="unsupported_blender5_format",
+            format_family="classic_header_blender5_version",
+            version=version_str,
+        )
 
     ptr_size = 4 if ptr_char == b"_" else 8
     endian = "little" if endian_char == b"v" else "big"
@@ -185,12 +240,13 @@ def inspect_blend_file(path: Path) -> dict[str, Any]:
         "sha256": digest,
         "size_bytes": len(raw),
         "compression": compression,
+        "format_family": "classic_pre_blender5",
         "status": status,
         "valid": status == "ok",
         "blocks_inspected": True,
         "pointer_bits": ptr_size * 8,
         "endianness": endian,
-        "version": version.decode("ascii"),
+        "version": version_str,
         "has_endb": has_endb,
         "has_sdna": has_sdna,
         "trailing_bytes": trailing_bytes,
@@ -449,7 +505,7 @@ def _load_and_check_manifest(
     manifest_path: Path | None,
     *,
     scenario: str,
-    bindings: dict[str, str],
+    bindings: dict[str, str | list[str]],
 ) -> tuple[bool, list[str], dict[str, Any] | None]:
     if manifest_path is None:
         return (False, [], None)
@@ -466,8 +522,13 @@ def _load_and_check_manifest(
     fixture_id = parsed.get("fixture_id")
     if not isinstance(fixture_id, str) or not fixture_id.strip():
         reasons.append("manifest_binding_mismatch")
-    for field, actual_sha in bindings.items():
-        if parsed.get(field) != actual_sha:
+    for field, expected in bindings.items():
+        actual = parsed.get(field)
+        if isinstance(expected, list):
+            if not isinstance(actual, list) or actual != expected:
+                reasons.append("manifest_binding_mismatch")
+                break
+        elif actual != expected:
             reasons.append("manifest_binding_mismatch")
             break
     deduped = sorted(set(reasons))
@@ -475,6 +536,7 @@ def _load_and_check_manifest(
         "path": manifest_path.name,
         "sha256": digest,
         "fixture_id": fixture_id.strip() if isinstance(fixture_id, str) and fixture_id.strip() else None,
+        "bound_fields": sorted(bindings.keys()),
         "matched": not deduped,
     }
     return (not deduped, deduped, info)
@@ -499,6 +561,8 @@ def _base_report(
     report: dict[str, Any] = {
         "schema": "jayflow-blender-qa-v1",
         "scope": "offline_static_artifact_check_only",
+        "supported_blend_scope": SUPPORTED_BLEND_SCOPE,
+        "requires_independent_blender_verification": True,
         "acceptance_sufficient": False,
         "scenario": scenario,
         "verdict": verdict,
@@ -515,97 +579,116 @@ def _base_report(
     return report
 
 
+def _check_blend_blocks(
+    blend: dict[str, Any],
+    required_codes: Sequence[str],
+    reasons: list[str],
+) -> bool:
+    """Append blend structural/block issues; return True when format is unsupported/inconclusive."""
+    status = blend["status"]
+    if status in _INCONCLUSIVE_BLEND_STATUSES:
+        if status not in reasons:
+            reasons.append(status)
+        return True
+    if not blend["blocks_inspected"] or not blend["valid"]:
+        reasons.append(status)
+        return False
+    counts = blend["block_counts"]
+    for code in required_codes:
+        if counts.get(code, 0) < 1:
+            reasons.append(f"blend_missing_{code.lower()}_block")
+    return False
+
+
 def evaluate_bld1(
+    blend_path: Path,
+    *,
+    preview_path: Path | None = None,
+    manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Issue #24 BLD1: wooden table with four legs, editable .blend, reopen succeeds."""
+    blend = inspect_blend_file(blend_path)
+    bindings: dict[str, str | list[str]] = {"blend_sha256": blend["sha256"]}
+    preview: dict[str, Any] | None = None
+    if preview_path is not None:
+        preview = inspect_png_preview(preview_path)
+        bindings["preview_sha256"] = preview["sha256"]
+    bound, m_reasons, m_info = _load_and_check_manifest(
+        manifest_path,
+        scenario="BLD1",
+        bindings=bindings,
+    )
+    reasons: list[str] = list(m_reasons)
+    inconclusive = _check_blend_blocks(blend, ("SC", "OB", "ME"), reasons)
+    if preview is not None and not preview["non_blank"]:
+        reasons.append("preview_is_blank")
+    evidence: dict[str, Any] = {"blend": blend}
+    if preview is not None:
+        evidence["preview"] = preview
+    if m_info is not None:
+        evidence["manifest"] = m_info
+    other_fail = any(r not in _INCONCLUSIVE_BLEND_STATUSES for r in reasons)
+    verdict = "INCONCLUSIVE" if inconclusive and not other_fail else ("PASS" if not reasons else "FAIL")
+    return _base_report(
+        "BLD1",
+        verdict,
+        reasons,
+        evidence,
+        provenance_bound=bound,
+        extra_not_verified=("table_four_legs_geometry", "plausible_dimensions_and_wood_material"),
+    )
+
+
+def evaluate_bld2(
     blend_path: Path,
     preview_path: Path,
     *,
     manifest_path: Path | None = None,
 ) -> dict[str, Any]:
+    """Issue #24 BLD2: low-poly house/tree scene with camera, light, and local preview render."""
     blend = inspect_blend_file(blend_path)
     preview = inspect_png_preview(preview_path)
-    bound, m_reasons, m_info = _load_and_check_manifest(
-        manifest_path,
-        scenario="BLD1",
-        bindings={"blend_sha256": blend["sha256"], "preview_sha256": preview["sha256"]},
-    )
-    reasons: list[str] = list(m_reasons)
-    inconclusive = blend["status"] == "unsupported_zstd_compression"
-    if inconclusive:
-        reasons.append("unsupported_zstd_compression")
-    elif not blend["blocks_inspected"] or not blend["valid"]:
-        reasons.append(blend["status"])
-    counts = blend["block_counts"]
-    if not inconclusive:
-        for code in ("SC", "OB", "ME"):
-            if counts.get(code, 0) < 1:
-                reasons.append(f"blend_missing_{code.lower()}_block")
-    if not preview["non_blank"]:
-        reasons.append("preview_is_blank")
-    evidence: dict[str, Any] = {"blend": blend, "preview": preview}
-    if m_info is not None:
-        evidence["manifest"] = m_info
-    verdict = "INCONCLUSIVE" if inconclusive and not m_reasons and preview["non_blank"] else ("PASS" if not reasons else "FAIL")
-    return _base_report("BLD1", verdict, reasons, evidence, provenance_bound=bound)
-
-
-def evaluate_bld2(
-    blend_path: Path,
-    preview_a: Path,
-    preview_b: Path,
-    *,
-    manifest_path: Path | None = None,
-) -> dict[str, Any]:
-    blend = inspect_blend_file(blend_path)
-    prev_a_info = inspect_png_preview(preview_a)
-    prev_b_info = inspect_png_preview(preview_b)
-    diff = compare_png_previews(preview_a, preview_b)
     bound, m_reasons, m_info = _load_and_check_manifest(
         manifest_path,
         scenario="BLD2",
         bindings={
             "blend_sha256": blend["sha256"],
-            "preview_sha256": prev_a_info["sha256"],
-            "preview_b_sha256": prev_b_info["sha256"],
+            "preview_sha256": preview["sha256"],
         },
     )
     reasons: list[str] = list(m_reasons)
-    inconclusive = blend["status"] == "unsupported_zstd_compression"
-    if inconclusive:
-        reasons.append("unsupported_zstd_compression")
-    elif not blend["blocks_inspected"] or not blend["valid"]:
-        reasons.append(blend["status"])
-    if not inconclusive:
-        for code in ("SC", "OB", "ME"):
-            if blend["block_counts"].get(code, 0) < 1:
-                reasons.append(f"blend_missing_{code.lower()}_block")
-        if blend["block_counts"].get("AC", 0) < 1:
-            reasons.append("blend_missing_ac_action_block")
-    if not prev_a_info["non_blank"]:
+    inconclusive = _check_blend_blocks(blend, ("SC", "OB", "ME", "CA", "LA"), reasons)
+    if not preview["non_blank"]:
         reasons.append("preview_is_blank")
-    if not prev_b_info["non_blank"]:
-        reasons.append("preview_b_is_blank")
-    if not diff["distinct_frames"]:
-        reasons.append("preview_frames_not_distinct")
-    evidence: dict[str, Any] = {
-        "blend": blend,
-        "preview_a": prev_a_info,
-        "preview_b": prev_b_info,
-        "frame_diff": diff,
-    }
+    evidence: dict[str, Any] = {"blend": blend, "preview": preview}
     if m_info is not None:
         evidence["manifest"] = m_info
-    other_fail = any(r != "unsupported_zstd_compression" for r in reasons)
+    other_fail = any(r not in _INCONCLUSIVE_BLEND_STATUSES for r in reasons)
     verdict = "INCONCLUSIVE" if inconclusive and not other_fail else ("PASS" if not reasons else "FAIL")
-    return _base_report("BLD2", verdict, reasons, evidence, provenance_bound=bound)
+    return _base_report(
+        "BLD2",
+        verdict,
+        reasons,
+        evidence,
+        provenance_bound=bound,
+        extra_not_verified=(
+            "house_and_tree_geometry_semantics",
+            "materials_and_aesthetic_coherence",
+            "camera_framing_and_lighting_quality",
+        ),
+    )
 
 
 def evaluate_bld3(
     original_path: Path,
     expected_original_sha256: str,
     saved_as_path: Path,
+    preview_path: Path,
     *,
+    original_preview_path: Path | None = None,
     manifest_path: Path | None = None,
 ) -> dict[str, Any]:
+    """Issue #24 BLD3: night/style edit of prior fixture copy with preview; not SHA alone."""
     if not _SHA256_RE.fullmatch(expected_original_sha256) or expected_original_sha256 == "0" * 64:
         raise BlenderQaError("expected-original-sha256 must be 64 non-zero lowercase hex characters")
     assert_no_reparse_ancestors(original_path, label="original .blend")
@@ -614,45 +697,158 @@ def evaluate_bld3(
     saved_st = os.lstat(saved_as_path)
     orig = inspect_blend_file(original_path)
     saved = inspect_blend_file(saved_as_path)
+    preview = inspect_png_preview(preview_path)
+    bindings: dict[str, str | list[str]] = {
+        "original_sha256": orig["sha256"],
+        "saved_as_sha256": saved["sha256"],
+        "preview_sha256": preview["sha256"],
+    }
+    orig_preview: dict[str, Any] | None = None
+    preview_diff: dict[str, Any] | None = None
+    if original_preview_path is not None:
+        orig_preview = inspect_png_preview(original_preview_path)
+        preview_diff = compare_png_previews(original_preview_path, preview_path)
+        bindings["original_preview_sha256"] = orig_preview["sha256"]
+
     bound, m_reasons, m_info = _load_and_check_manifest(
         manifest_path,
         scenario="BLD3",
-        bindings={"original_sha256": orig["sha256"]},
+        bindings=bindings,
     )
     reasons: list[str] = list(m_reasons)
-    inconclusive = (
-        orig["status"] == "unsupported_zstd_compression"
-        or saved["status"] == "unsupported_zstd_compression"
-    )
+    inconclusive = False
+    for label_prefix, info in (("original", orig), ("saved_as", saved)):
+        st = info["status"]
+        if st in _INCONCLUSIVE_BLEND_STATUSES:
+            inconclusive = True
+            if st not in reasons:
+                reasons.append(st)
+        elif not info["blocks_inspected"] or not info["valid"]:
+            reasons.append(f"{label_prefix}_blend_invalid_structure")
+
     if orig["sha256"] != expected_original_sha256:
         reasons.append("original_sha256_mismatch")
     if original_path.resolve(strict=True) == saved_as_path.resolve(strict=True):
         reasons.append("saved_as_same_path_as_original")
     if (orig_st.st_dev, orig_st.st_ino) == (saved_st.st_dev, saved_st.st_ino):
         reasons.append("saved_as_same_inode_as_original")
-    if orig["status"] == "unsupported_zstd_compression" or saved["status"] == "unsupported_zstd_compression":
-        reasons.append("unsupported_zstd_compression")
-    if orig["status"] != "unsupported_zstd_compression" and (not orig["blocks_inspected"] or not orig["valid"]):
-        reasons.append("original_blend_invalid_structure")
-    if saved["status"] != "unsupported_zstd_compression" and (not saved["blocks_inspected"] or not saved["valid"]):
-        reasons.append("saved_as_blend_invalid_structure")
     if saved["sha256"] == orig["sha256"]:
         reasons.append("saved_as_sha256_unchanged")
-    evidence: dict[str, Any] = {"original": orig, "saved_as": saved}
+    if not preview["non_blank"]:
+        reasons.append("preview_is_blank")
+    if orig_preview is not None and not orig_preview["non_blank"]:
+        reasons.append("original_preview_is_blank")
+    if preview_diff is not None and not preview_diff["distinct_frames"]:
+        reasons.append("style_preview_not_distinct_from_original")
+
+    evidence: dict[str, Any] = {"original": orig, "saved_as": saved, "preview": preview}
+    if orig_preview is not None:
+        evidence["original_preview"] = orig_preview
+    if preview_diff is not None:
+        evidence["preview_diff"] = preview_diff
     if m_info is not None:
         evidence["manifest"] = m_info
-    other_fail = any(r != "unsupported_zstd_compression" for r in reasons)
+    other_fail = any(r not in _INCONCLUSIVE_BLEND_STATUSES for r in reasons)
     verdict = "INCONCLUSIVE" if inconclusive and not other_fail else ("PASS" if not reasons else "FAIL")
-    return _base_report("BLD3", verdict, reasons, evidence, provenance_bound=bound)
+    return _base_report(
+        "BLD3",
+        verdict,
+        reasons,
+        evidence,
+        provenance_bound=bound,
+        extra_not_verified=(
+            "meaningful_night_style_scene_changes",
+            "lighting_and_color_palette_semantics",
+        ),
+        extra_fields={"sha_diff_is_not_semantic_edit_proof": True},
+    )
 
 
-def evaluate_xapp1(note_path: Path, *, required_terms: Sequence[str]) -> dict[str, Any]:
+def evaluate_bld4(
+    blend_path: Path,
+    frame_paths: Sequence[Path],
+    *,
+    manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Issue #24 BLD4: 2-second 3D animation with Action block and >= 3 distinct preview frames."""
+    if len(frame_paths) < 3:
+        raise BlenderQaError("BLD4 requires at least 3 preview frames")
+    blend = inspect_blend_file(blend_path)
+    frames = [inspect_png_preview(p) for p in frame_paths]
+    frame_shas = [f["sha256"] for f in frames]
+    bound, m_reasons, m_info = _load_and_check_manifest(
+        manifest_path,
+        scenario="BLD4",
+        bindings={
+            "blend_sha256": blend["sha256"],
+            "frame_sha256s": frame_shas,
+        },
+    )
+    reasons: list[str] = list(m_reasons)
+    inconclusive = _check_blend_blocks(blend, ("SC", "OB", "ME", "CA", "AC"), reasons)
+    for idx, frame in enumerate(frames):
+        if not frame["non_blank"]:
+            reasons.append(f"frame_{idx}_is_blank")
+    if len(set(frame_shas)) != len(frame_shas):
+        reasons.append("duplicate_frame_digest")
+    pairwise_diffs: list[dict[str, Any]] = []
+    pairs = [(i, i + 1) for i in range(len(frame_paths) - 1)]
+    if len(frame_paths) >= 3:
+        pairs.append((0, len(frame_paths) - 1))
+    for i, j in pairs:
+        diff = compare_png_previews(frame_paths[i], frame_paths[j])
+        pairwise_diffs.append({"pair": [i, j], **diff})
+        if not diff["distinct_frames"]:
+            reasons.append("preview_frames_not_distinct")
+    deduped_reasons = list(dict.fromkeys(reasons))
+    evidence: dict[str, Any] = {
+        "blend": blend,
+        "frames": frames,
+        "frame_diffs": pairwise_diffs,
+    }
+    if m_info is not None:
+        evidence["manifest"] = m_info
+    other_fail = any(r not in _INCONCLUSIVE_BLEND_STATUSES for r in deduped_reasons)
+    verdict = "INCONCLUSIVE" if inconclusive and not other_fail else ("PASS" if not deduped_reasons else "FAIL")
+    return _base_report(
+        "BLD4",
+        verdict,
+        deduped_reasons,
+        evidence,
+        provenance_bound=bound,
+        extra_not_verified=(
+            "keyframed_object_action_fcurves",
+            "three_distinct_keyed_poses_in_blend",
+            "evaluated_transforms_and_timeline_playback",
+            "smooth_motion_and_camera_framing",
+        ),
+    )
+
+
+def evaluate_xapp1(
+    blend_path: Path,
+    note_path: Path,
+    *,
+    required_terms: Sequence[str],
+    manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Issue #24 XAPP1: small Blender scene plus project note describing what was created."""
+    blend = inspect_blend_file(blend_path)
     raw, digest, _ = _read_bounded_file(note_path, MAX_NOTE_BYTES, label="summary note")
     try:
         text = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise BlenderQaError("summary note must be valid UTF-8") from exc
-    reasons: list[str] = []
+    bound, m_reasons, m_info = _load_and_check_manifest(
+        manifest_path,
+        scenario="XAPP1",
+        bindings={
+            "blend_sha256": blend["sha256"],
+            "note_sha256": digest,
+        },
+    )
+    reasons: list[str] = list(m_reasons)
+    inconclusive = _check_blend_blocks(blend, ("SC", "OB", "ME"), reasons)
     for pat in _SECRET_PATTERNS:
         if pat.search(text):
             reasons.append("secret_pattern_detected")
@@ -661,19 +857,30 @@ def evaluate_xapp1(note_path: Path, *, required_terms: Sequence[str]) -> dict[st
     missing_terms = [t for t in required_terms if t.strip() and t.strip().lower() not in lower]
     if missing_terms:
         reasons.append("missing_required_terms")
-    evidence = {
-        "path": note_path.name,
-        "sha256": digest,
-        "length_chars": len(text),
-        "missing_terms": missing_terms,
+    evidence: dict[str, Any] = {
+        "blend": blend,
+        "note": {
+            "path": note_path.name,
+            "sha256": digest,
+            "length_chars": len(text),
+            "missing_terms": missing_terms,
+        },
     }
+    if m_info is not None:
+        evidence["manifest"] = m_info
+    other_fail = any(r not in _INCONCLUSIVE_BLEND_STATUSES for r in reasons)
+    verdict = "INCONCLUSIVE" if inconclusive and not other_fail else ("PASS" if not reasons else "FAIL")
     return _base_report(
         "XAPP1",
-        "PASS" if not reasons else "FAIL",
+        verdict,
         reasons,
         evidence,
-        provenance_bound=False,
-        extra_not_verified=("exhaustive_secret_absence", "cross_app_transfer_provenance"),
+        provenance_bound=bound,
+        extra_not_verified=(
+            "note_accurately_describes_scene",
+            "exhaustive_secret_absence",
+            "cross_app_transfer_provenance",
+        ),
         extra_fields={"secret_scan_scope": "heuristic_prefix_patterns_only_not_exhaustive"},
     )
 
@@ -722,26 +929,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", default=None, help="Optional atomic JSON output path")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p1 = sub.add_parser("bld1", help="Verify BLD1 .blend blocks and visible non-blank PNG preview")
+    p1 = sub.add_parser("bld1", help="BLD1: table scene .blend structure and optional PNG preview")
     p1.add_argument("--blend", type=Path, required=True)
-    p1.add_argument("--preview", type=Path, required=True)
+    p1.add_argument("--preview", type=Path, default=None)
     p1.add_argument("--manifest", type=Path, default=None)
 
-    p2 = sub.add_parser("bld2", help="Verify BLD2 Action block and distinct visible preview frames")
+    p2 = sub.add_parser("bld2", help="BLD2: house/tree scene (SC/OB/ME/CA/LA) and PNG preview")
     p2.add_argument("--blend", type=Path, required=True)
-    p2.add_argument("--preview-a", type=Path, required=True)
-    p2.add_argument("--preview-b", type=Path, required=True)
+    p2.add_argument("--preview", type=Path, required=True)
     p2.add_argument("--manifest", type=Path, default=None)
 
-    p3 = sub.add_parser("bld3", help="Verify BLD3 original SHA preservation and valid distinct saved-as file")
+    p3 = sub.add_parser("bld3", help="BLD3: night/style copy preservation, structure, and preview")
     p3.add_argument("--original", type=Path, required=True)
     p3.add_argument("--expected-original-sha256", required=True)
     p3.add_argument("--saved-as", type=Path, required=True)
+    p3.add_argument("--preview", type=Path, required=True)
+    p3.add_argument("--original-preview", type=Path, default=None)
     p3.add_argument("--manifest", type=Path, default=None)
 
-    px = sub.add_parser("xapp1", help="Verify XAPP1 UTF-8 summary note terms and heuristic prefix scan")
+    p4 = sub.add_parser("bld4", help="BLD4: 2s animation (SC/OB/ME/CA/AC) and >=3 distinct frames")
+    p4.add_argument("--blend", type=Path, required=True)
+    p4.add_argument("--frame", type=Path, action="append", required=True, dest="frames")
+    p4.add_argument("--manifest", type=Path, default=None)
+
+    px = sub.add_parser("xapp1", help="XAPP1: small .blend scene plus UTF-8 summary note")
+    px.add_argument("--blend", type=Path, required=True)
     px.add_argument("--note", type=Path, required=True)
     px.add_argument("--require", action="append", default=[], dest="required_terms")
+    px.add_argument("--manifest", type=Path, default=None)
     return parser
 
 
@@ -751,22 +966,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         input_paths: list[Path] = []
         if args.command == "bld1":
-            input_paths = [args.blend, args.preview] + ([args.manifest] if args.manifest else [])
-            report = evaluate_bld1(args.blend, args.preview, manifest_path=args.manifest)
+            input_paths = [args.blend]
+            if args.preview is not None:
+                input_paths.append(args.preview)
+            if args.manifest is not None:
+                input_paths.append(args.manifest)
+            report = evaluate_bld1(args.blend, preview_path=args.preview, manifest_path=args.manifest)
         elif args.command == "bld2":
-            input_paths = [args.blend, args.preview_a, args.preview_b] + ([args.manifest] if args.manifest else [])
-            report = evaluate_bld2(args.blend, args.preview_a, args.preview_b, manifest_path=args.manifest)
+            input_paths = [args.blend, args.preview] + ([args.manifest] if args.manifest else [])
+            report = evaluate_bld2(args.blend, args.preview, manifest_path=args.manifest)
         elif args.command == "bld3":
-            input_paths = [args.original, args.saved_as] + ([args.manifest] if args.manifest else [])
+            input_paths = [args.original, args.saved_as, args.preview]
+            if args.original_preview is not None:
+                input_paths.append(args.original_preview)
+            if args.manifest is not None:
+                input_paths.append(args.manifest)
             report = evaluate_bld3(
                 args.original,
                 args.expected_original_sha256,
                 args.saved_as,
+                args.preview,
+                original_preview_path=args.original_preview,
                 manifest_path=args.manifest,
             )
+        elif args.command == "bld4":
+            input_paths = [args.blend, *args.frames] + ([args.manifest] if args.manifest else [])
+            report = evaluate_bld4(args.blend, args.frames, manifest_path=args.manifest)
         else:
-            input_paths = [args.note]
-            report = evaluate_xapp1(args.note, required_terms=args.required_terms)
+            input_paths = [args.blend, args.note] + ([args.manifest] if args.manifest else [])
+            report = evaluate_xapp1(
+                args.blend,
+                args.note,
+                required_terms=args.required_terms,
+                manifest_path=args.manifest,
+            )
         if args.out:
             _write_atomic_report(Path(args.out), report, input_paths=input_paths)
         print(json.dumps(report, sort_keys=True))

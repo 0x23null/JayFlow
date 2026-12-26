@@ -1,4 +1,4 @@
-"""Offline unit tests for tools/blender_qa static .blend and PNG preview verifier."""
+"""Offline unit tests for tools/blender_qa static .blend and PNG preview verifier (#24)."""
 from __future__ import annotations
 
 import gzip
@@ -15,11 +15,13 @@ import zlib
 
 from tools.blender_qa.inspect_blend import (
     MAX_DECOMPRESSED_BYTES,
+    SUPPORTED_BLEND_SCOPE,
     BlenderQaError,
     compare_png_previews,
     evaluate_bld1,
     evaluate_bld2,
     evaluate_bld3,
+    evaluate_bld4,
     evaluate_xapp1,
     inspect_blend_file,
     inspect_png_preview,
@@ -123,6 +125,10 @@ def _sample_rgb_rows(width: int, height: int, *, shift: int = 0) -> list[bytes]:
     return rows
 
 
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 class BlendInspectorTests(unittest.TestCase):
     def test_classic_32_and_64_bit_little_and_big_endian(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-blend-") as tmp:
@@ -139,13 +145,14 @@ class BlendInspectorTests(unittest.TestCase):
                 info = inspect_blend_file(p)
                 self.assertTrue(info["valid"])
                 self.assertTrue(info["blocks_inspected"])
+                self.assertEqual(info["format_family"], "classic_pre_blender5")
                 self.assertTrue(info["has_endb"])
                 self.assertTrue(info["has_sdna"])
                 self.assertEqual(info["trailing_bytes"], 0)
                 self.assertEqual(info["pointer_bits"], ptr_size * 8)
                 self.assertEqual(info["endianness"], endian)
 
-    def test_gzip_blend_bomb_cap_zstd_unsupported_and_structural_failures(self) -> None:
+    def test_gzip_bomb_zstd_blender5_and_structural_failures(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-blend-comp-") as tmp:
             root = Path(tmp)
             gz = root / "scene.blend"
@@ -165,6 +172,22 @@ class BlendInspectorTests(unittest.TestCase):
             self.assertEqual(zinfo["status"], "unsupported_zstd_compression")
             self.assertFalse(zinfo["valid"])
             self.assertFalse(zinfo["blocks_inspected"])
+
+            b5_ext = root / "blender5_ext.blend"
+            b5_ext.write_bytes(b"BLENDER17-01v0500" + b"\x00" * 32)
+            b5_ext_info = inspect_blend_file(b5_ext)
+            self.assertEqual(b5_ext_info["status"], "unsupported_blender5_format")
+            self.assertEqual(b5_ext_info["format_family"], "blender5_extended_header")
+            self.assertFalse(b5_ext_info["valid"])
+            self.assertFalse(b5_ext_info["blocks_inspected"])
+
+            b5_classic = root / "blender5_classic.blend"
+            b5_classic.write_bytes(_make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3")], version=b"500"))
+            b5_classic_info = inspect_blend_file(b5_classic)
+            self.assertEqual(b5_classic_info["status"], "unsupported_blender5_format")
+            self.assertEqual(b5_classic_info["format_family"], "classic_header_blender5_version")
+            self.assertFalse(b5_classic_info["valid"])
+            self.assertFalse(b5_classic_info["blocks_inspected"])
 
             no_endb = root / "noend.blend"
             no_endb.write_bytes(_make_blend([(b"SC", b"s")], include_endb=False))
@@ -201,9 +224,14 @@ class BlendInspectorTests(unittest.TestCase):
             blank.write_bytes(_make_png([bytes((30, 30, 30)) * 10 for _ in range(8)], width=10, height=8))
             self.assertFalse(inspect_png_preview(blank)["non_blank"])
 
-            # Fully transparent RGB noise must NEVER count as visible or distinct frames.
-            noise_a = [b"".join(bytes(((x * 17) % 256, (y * 31) % 256, ((x + y) * 19) % 256, 0)) for x in range(10)) for y in range(8)]
-            noise_b = [b"".join(bytes((255 - (x * 17) % 256, 0, 200, 0)) for x in range(10)) for _ in range(8)]
+            noise_a = [
+                b"".join(bytes(((x * 17) % 256, (y * 31) % 256, ((x + y) * 19) % 256, 0)) for x in range(10))
+                for y in range(8)
+            ]
+            noise_b = [
+                b"".join(bytes((255 - (x * 17) % 256, 0, 200, 0)) for x in range(10))
+                for _ in range(8)
+            ]
             pa = root / "alpha_a.png"
             pb = root / "alpha_b.png"
             pa.write_bytes(_make_png(noise_a, width=10, height=8, color_type=6))
@@ -215,7 +243,6 @@ class BlendInspectorTests(unittest.TestCase):
             self.assertEqual(diff["changed_pixel_count"], 0)
             self.assertFalse(diff["distinct_frames"])
 
-            # Adversarial PNG container/zlib corruption checks.
             valid_raw = zlib.compress(b"".join(b"\x00" + r for r in rows))
             trunc_zlib = root / "trunc.png"
             trunc_zlib.write_bytes(_make_png(rows, width=16, height=10, idat_payload=valid_raw[:-3]))
@@ -273,105 +300,196 @@ class BlendInspectorTests(unittest.TestCase):
             with self.assertRaises(BlenderQaError):
                 inspect_png_preview(bad_crc)
 
-    def test_bld1_bld2_bld3_manifest_xapp1_and_symlink_rejection(self) -> None:
+    def test_bld1_bld2_bld3_bld4_xapp1_manifest_and_symlink_rejection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jayflow-scenarios-") as tmp:
             root = Path(tmp)
-            blend = root / "scene.blend"
-            blend.write_bytes(_make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3"), (b"AC", b"4")]))
-            orig_sha = hashlib.sha256(blend.read_bytes()).hexdigest()
+            table = root / "table.blend"
+            table.write_bytes(_make_blend([(b"SC", b"1"), (b"OB", b"table"), (b"ME", b"wood")]))
+            house = root / "house.blend"
+            house.write_bytes(
+                _make_blend([(b"SC", b"1"), (b"OB", b"house"), (b"ME", b"mesh"), (b"CA", b"cam"), (b"LA", b"sun")])
+            )
+            house_sha = _sha256(house)
+            night = root / "house_night.blend"
+            night.write_bytes(
+                _make_blend([(b"SC", b"1"), (b"OB", b"house"), (b"ME", b"mesh"), (b"CA", b"cam"), (b"LA", b"moon")])
+            )
+            night_sha = _sha256(night)
+            anim = root / "anim.blend"
+            anim.write_bytes(
+                _make_blend([(b"SC", b"1"), (b"OB", b"cube"), (b"ME", b"mesh"), (b"CA", b"cam"), (b"AC", b"act")])
+            )
+            anim_sha = _sha256(anim)
 
-            prev_a = root / "a.png"
-            prev_a.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=1), width=16, height=10))
-            prev_a_sha = hashlib.sha256(prev_a.read_bytes()).hexdigest()
-            prev_b = root / "b.png"
-            prev_b.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=8), width=16, height=10))
+            f1 = root / "f1.png"
+            f2 = root / "f2.png"
+            f3 = root / "f3.png"
+            f1.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=1), width=16, height=10))
+            f2.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=5), width=16, height=10))
+            f3.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=10), width=16, height=10))
+            f1_sha, f2_sha, f3_sha = _sha256(f1), _sha256(f2), _sha256(f3)
 
-            r1 = evaluate_bld1(blend, prev_a)
-            self.assertEqual(r1["verdict"], "PASS")
-            self.assertEqual(r1["scope"], "offline_static_artifact_check_only")
-            self.assertFalse(r1["acceptance_sufficient"])
-            self.assertFalse(r1["provenance_bound"])
-            self.assertIn("artifact_provenance_unbound", r1["not_verified"])
-            self.assertIn("jayflow_execution_provenance", r1["not_verified"])
+            # BLD1: table .blend with and without preview, honest scope fields.
+            r1_no_prev = evaluate_bld1(table)
+            self.assertEqual(r1_no_prev["verdict"], "PASS")
+            self.assertEqual(r1_no_prev["supported_blend_scope"], SUPPORTED_BLEND_SCOPE)
+            self.assertTrue(r1_no_prev["requires_independent_blender_verification"])
+            self.assertFalse(r1_no_prev["acceptance_sufficient"])
+            self.assertIn("independent_blender_reopen_autoexec_disabled", r1_no_prev["not_verified"])
+            self.assertIn("table_four_legs_geometry", r1_no_prev["not_verified"])
+            self.assertIn("artifact_provenance_unbound", r1_no_prev["not_verified"])
 
-            manifest_ok = root / "manifest_ok.json"
-            manifest_ok.write_text(
-                json.dumps(
-                    {
-                        "scenario": "BLD1",
-                        "fixture_id": "fx-1",
-                        "blend_sha256": orig_sha,
-                        "preview_sha256": prev_a_sha,
-                    }
-                ),
+            r1_prev = evaluate_bld1(table, preview_path=f1)
+            self.assertEqual(r1_prev["verdict"], "PASS")
+
+            # BLD2: house/tree scene requires CA and LA + non-blank preview (NOT animation).
+            r2_missing_cam_light = evaluate_bld2(table, f1)
+            self.assertEqual(r2_missing_cam_light["verdict"], "FAIL")
+            self.assertIn("blend_missing_ca_block", r2_missing_cam_light["reasons"])
+            self.assertIn("blend_missing_la_block", r2_missing_cam_light["reasons"])
+
+            r2_manifest = root / "m2.json"
+            r2_manifest.write_text(
+                json.dumps({"scenario": "BLD2", "fixture_id": "fx-2", "blend_sha256": house_sha, "preview_sha256": f1_sha}),
                 encoding="utf-8",
             )
-            r1_bound = evaluate_bld1(blend, prev_a, manifest_path=manifest_ok)
-            self.assertEqual(r1_bound["verdict"], "PASS")
-            self.assertTrue(r1_bound["provenance_bound"])
-
-            manifest_bad = root / "manifest_bad.json"
-            manifest_bad.write_text(
-                json.dumps(
-                    {
-                        "scenario": "BLD1",
-                        "fixture_id": "fx-1",
-                        "blend_sha256": "a" * 64,
-                        "preview_sha256": prev_a_sha,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            r1_bad = evaluate_bld1(blend, prev_a, manifest_path=manifest_bad)
-            self.assertEqual(r1_bad["verdict"], "FAIL")
-            self.assertIn("manifest_binding_mismatch", r1_bad["reasons"])
-
-            r2_ok = evaluate_bld2(blend, prev_a, prev_b)
+            r2_ok = evaluate_bld2(house, f1, manifest_path=r2_manifest)
             self.assertEqual(r2_ok["verdict"], "PASS")
-            r2_same = evaluate_bld2(blend, prev_a, prev_a)
-            self.assertEqual(r2_same["verdict"], "FAIL")
-            self.assertIn("preview_frames_not_distinct", r2_same["reasons"])
+            self.assertTrue(r2_ok["provenance_bound"])
+            self.assertIn("house_and_tree_geometry_semantics", r2_ok["not_verified"])
 
-            # BLD3 must reject zstd magic (INCONCLUSIVE, exit 1) and invalid structure.
+            # BLD3: night/style edit requires preview and MUST bind saved_as_sha256 in manifest.
+            r3_ok = evaluate_bld3(house, house_sha, night, f2, original_preview_path=f1)
+            self.assertEqual(r3_ok["verdict"], "PASS")
+            self.assertTrue(r3_ok["sha_diff_is_not_semantic_edit_proof"])
+            self.assertIn("meaningful_night_style_scene_changes", r3_ok["not_verified"])
+
+            r3_same_prev = evaluate_bld3(house, house_sha, night, f1, original_preview_path=f1)
+            self.assertEqual(r3_same_prev["verdict"], "FAIL")
+            self.assertIn("style_preview_not_distinct_from_original", r3_same_prev["reasons"])
+
+            r3_m_missing_saved = root / "m3_missing_saved.json"
+            r3_m_missing_saved.write_text(
+                json.dumps({"scenario": "BLD3", "fixture_id": "fx-3", "original_sha256": house_sha, "preview_sha256": f2_sha}),
+                encoding="utf-8",
+            )
+            r3_unbound = evaluate_bld3(house, house_sha, night, f2, manifest_path=r3_m_missing_saved)
+            self.assertEqual(r3_unbound["verdict"], "FAIL")
+            self.assertFalse(r3_unbound["provenance_bound"])
+            self.assertIn("manifest_binding_mismatch", r3_unbound["reasons"])
+
+            r3_m_ok = root / "m3_ok.json"
+            r3_m_ok.write_text(
+                json.dumps(
+                    {
+                        "scenario": "BLD3",
+                        "fixture_id": "fx-3",
+                        "original_sha256": house_sha,
+                        "saved_as_sha256": night_sha,
+                        "preview_sha256": f2_sha,
+                        "original_preview_sha256": f1_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r3_bound = evaluate_bld3(house, house_sha, night, f2, original_preview_path=f1, manifest_path=r3_m_ok)
+            self.assertEqual(r3_bound["verdict"], "PASS")
+            self.assertTrue(r3_bound["provenance_bound"])
+
+            # Blender 5 and zstd must yield INCONCLUSIVE (exit 1), never PASS.
             zstd_a = root / "za.blend"
             zstd_b = root / "zb.blend"
             zstd_a.write_bytes(b"\x28\xb5\x2f\xfd" + b"1" * 16)
             zstd_b.write_bytes(b"\x28\xb5\x2f\xfd" + b"2" * 16)
-            za_sha = hashlib.sha256(zstd_a.read_bytes()).hexdigest()
-            self.assertEqual(evaluate_bld3(zstd_a, za_sha, zstd_b)["verdict"], "INCONCLUSIVE")
+            za_sha = _sha256(zstd_a)
+            self.assertEqual(evaluate_bld3(zstd_a, za_sha, zstd_b, f2)["verdict"], "INCONCLUSIVE")
             self.assertEqual(
-                cli_main(["bld3", "--original", str(zstd_a), "--expected-original-sha256", za_sha, "--saved-as", str(zstd_b)]),
+                cli_main(
+                    ["bld3", "--original", str(zstd_a), "--expected-original-sha256", za_sha, "--saved-as", str(zstd_b), "--preview", str(f2)]
+                ),
                 1,
             )
+            b5_ext = root / "b5.blend"
+            b5_ext.write_bytes(b"BLENDER17-01v0500" + b"\x00" * 32)
+            self.assertEqual(evaluate_bld1(b5_ext)["verdict"], "INCONCLUSIVE")
+            self.assertEqual(cli_main(["bld1", "--blend", str(b5_ext)]), 1)
 
             bad_saved = root / "bad_saved.blend"
             bad_saved.write_bytes(_make_blend([(b"SC", b"1")], include_sdna=False))
-            self.assertIn("saved_as_blend_invalid_structure", evaluate_bld3(blend, orig_sha, bad_saved)["reasons"])
+            self.assertIn("saved_as_blend_invalid_structure", evaluate_bld3(house, house_sha, bad_saved, f2)["reasons"])
 
             bad_orig = root / "bad_orig.blend"
             bad_orig.write_bytes(_make_blend([(b"SC", b"1")], trailing=b"x"))
-            bad_orig_sha = hashlib.sha256(bad_orig.read_bytes()).hexdigest()
-            saved_ok = root / "scene_copy.blend"
-            saved_ok.write_bytes(_make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3"), (b"AC", b"edited")]))
-            self.assertIn("original_blend_invalid_structure", evaluate_bld3(bad_orig, bad_orig_sha, saved_ok)["reasons"])
-            self.assertEqual(evaluate_bld3(blend, orig_sha, saved_ok)["verdict"], "PASS")
-            self.assertIn("saved_as_same_path_as_original", evaluate_bld3(blend, orig_sha, blend)["reasons"])
+            bad_orig_sha = _sha256(bad_orig)
+            self.assertIn("original_blend_invalid_structure", evaluate_bld3(bad_orig, bad_orig_sha, night, f2)["reasons"])
+            self.assertIn("saved_as_same_path_as_original", evaluate_bld3(house, house_sha, house, f2)["reasons"])
 
+            # BLD4: animation requires SC/OB/ME/CA/AC and >=3 distinct frames + manifest binding.
+            with self.assertRaises(BlenderQaError):
+                evaluate_bld4(anim, [f1, f2])
+            r4_no_ac = evaluate_bld4(house, [f1, f2, f3])
+            self.assertEqual(r4_no_ac["verdict"], "FAIL")
+            self.assertIn("blend_missing_ac_block", r4_no_ac["reasons"])
+            r4_dup = evaluate_bld4(anim, [f1, f1, f3])
+            self.assertEqual(r4_dup["verdict"], "FAIL")
+            self.assertIn("duplicate_frame_digest", r4_dup["reasons"])
+            r4_m_ok = root / "m4.json"
+            r4_m_ok.write_text(
+                json.dumps(
+                    {
+                        "scenario": "BLD4",
+                        "fixture_id": "fx-4",
+                        "blend_sha256": anim_sha,
+                        "frame_sha256s": [f1_sha, f2_sha, f3_sha],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r4_ok = evaluate_bld4(anim, [f1, f2, f3], manifest_path=r4_m_ok)
+            self.assertEqual(r4_ok["verdict"], "PASS")
+            self.assertTrue(r4_ok["provenance_bound"])
+            self.assertIn("three_distinct_keyed_poses_in_blend", r4_ok["not_verified"])
+
+            r4_m_wrong = root / "m4_wrong.json"
+            r4_m_wrong.write_text(
+                json.dumps(
+                    {
+                        "scenario": "BLD4",
+                        "fixture_id": "fx-4",
+                        "blend_sha256": anim_sha,
+                        "frame_sha256s": [f1_sha, f3_sha, f2_sha],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r4_bad_m = evaluate_bld4(anim, [f1, f2, f3], manifest_path=r4_m_wrong)
+            self.assertEqual(r4_bad_m["verdict"], "FAIL")
+            self.assertIn("manifest_binding_mismatch", r4_bad_m["reasons"])
+
+            # XAPP1: requires valid .blend + UTF-8 note + required terms + heuristic secret scan + manifest.
             note_ok = root / "note.txt"
-            note_ok.write_text("Blender scene.blend saved cleanly; frame diff verified.", encoding="utf-8")
-            nx = evaluate_xapp1(note_ok, required_terms=["scene.blend", "saved"])
+            note_ok.write_text("Blender table.blend saved cleanly with four legs.", encoding="utf-8")
+            note_sha = _sha256(note_ok)
+            mx = root / "mx.json"
+            mx.write_text(
+                json.dumps({"scenario": "XAPP1", "fixture_id": "fx-x", "blend_sha256": _sha256(table), "note_sha256": note_sha}),
+                encoding="utf-8",
+            )
+            nx = evaluate_xapp1(table, note_ok, required_terms=["table.blend", "saved"], manifest_path=mx)
             self.assertEqual(nx["verdict"], "PASS")
+            self.assertTrue(nx["provenance_bound"])
             self.assertEqual(nx["secret_scan_scope"], "heuristic_prefix_patterns_only_not_exhaustive")
+            self.assertIn("note_accurately_describes_scene", nx["not_verified"])
             self.assertIn("exhaustive_secret_absence", nx["not_verified"])
             self.assertIn("cross_app_transfer_provenance", nx["not_verified"])
 
             note_secret = root / "secret.txt"
-            note_secret.write_text("scene.blend AIzaSyCanaryNotARealKeyValue1234567890", encoding="utf-8")
-            self.assertIn("secret_pattern_detected", evaluate_xapp1(note_secret, required_terms=["scene.blend"])["reasons"])
+            note_secret.write_text("table.blend AIzaSyCanaryNotARealKeyValue1234567890", encoding="utf-8")
+            self.assertIn("secret_pattern_detected", evaluate_xapp1(table, note_secret, required_terms=["table.blend"])["reasons"])
 
             link = root / "link.blend"
             try:
-                link.symlink_to(blend)
+                link.symlink_to(table)
             except (OSError, NotImplementedError):
                 return
             with self.assertRaises(BlenderQaError):
@@ -381,21 +499,33 @@ class BlendInspectorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="jayflow-cli-") as tmp:
             root = Path(tmp)
             blend = root / "s.blend"
-            orig_bytes = _make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3")])
+            orig_bytes = _make_blend([(b"SC", b"1"), (b"OB", b"2"), (b"ME", b"3"), (b"CA", b"c"), (b"AC", b"a")])
             blend.write_bytes(orig_bytes)
-            prev = root / "p.png"
-            prev.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=2), width=16, height=10))
+            f1 = root / "p1.png"
+            f2 = root / "p2.png"
+            f3 = root / "p3.png"
+            f1.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=1), width=16, height=10))
+            f2.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=5), width=16, height=10))
+            f3.write_bytes(_make_png(_sample_rgb_rows(16, 10, shift=10), width=16, height=10))
             out = root / "out.json"
-            self.assertEqual(cli_main(["--out", str(out), "bld1", "--blend", str(blend), "--preview", str(prev)]), 0)
+            self.assertEqual(cli_main(["--out", str(out), "bld1", "--blend", str(blend), "--preview", str(f1)]), 0)
             self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["verdict"], "PASS")
+            self.assertEqual(
+                cli_main(["bld4", "--blend", str(blend), "--frame", str(f1), "--frame", str(f2), "--frame", str(f3)]),
+                0,
+            )
 
-            # Must refuse overwriting an input path directly or via hardlink.
-            self.assertEqual(cli_main(["--out", str(blend), "bld1", "--blend", str(blend), "--preview", str(prev)]), 2)
+            # Must refuse overwriting an input frame, blend, or hardlink.
+            self.assertEqual(cli_main(["--out", str(blend), "bld1", "--blend", str(blend), "--preview", str(f1)]), 2)
+            self.assertEqual(
+                cli_main(["--out", str(f2), "bld4", "--blend", str(blend), "--frame", str(f1), "--frame", str(f2), "--frame", str(f3)]),
+                2,
+            )
             self.assertEqual(blend.read_bytes(), orig_bytes)
             hl = root / "blend_hl.blend"
             try:
                 os.link(blend, hl)
-                self.assertEqual(cli_main(["--out", str(hl), "bld1", "--blend", str(blend), "--preview", str(prev)]), 2)
+                self.assertEqual(cli_main(["--out", str(hl), "bld1", "--blend", str(blend), "--preview", str(f1)]), 2)
                 self.assertEqual(blend.read_bytes(), orig_bytes)
             except (OSError, NotImplementedError):
                 pass
@@ -405,7 +535,7 @@ class BlendInspectorTests(unittest.TestCase):
             self.assertEqual(cli_main(["bld1", "--blend", str(blend), "--preview", str(blank)]), 1)
 
             proc = subprocess.run(
-                [sys.executable, str(INSPECTOR), "bld1", "--blend", str(root / "missing.blend"), "--preview", str(prev)],
+                [sys.executable, str(INSPECTOR), "bld1", "--blend", str(root / "missing.blend"), "--preview", str(f1)],
                 capture_output=True,
                 text=True,
                 timeout=10,
