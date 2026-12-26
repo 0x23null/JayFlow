@@ -74,6 +74,102 @@ def terminate(process):
         except subprocess.TimeoutExpired: process.kill();process.wait(timeout=5)
 
 
+
+def owned_settings_child(parent_pid,child_pid,exe):
+    """Verify the child came directly from our Settings process and is the
+    exact executable, before waiting on or stopping it. Never borrow another
+    daemon's PID or use process-name-only matching."""
+    class Entry(ctypes.Structure):
+        _fields_=[("size",wintypes.DWORD),("usage",wintypes.DWORD),
+                  ("pid",wintypes.DWORD),("heap",ctypes.c_size_t),
+                  ("module",wintypes.DWORD),("threads",wintypes.DWORD),
+                  ("parent",wintypes.DWORD),("priority",wintypes.LONG),
+                  ("flags",wintypes.DWORD),("name",wintypes.WCHAR*260)]
+    api=ctypes.WinDLL("kernel32",use_last_error=True)
+    api.CreateToolhelp32Snapshot.argtypes=[wintypes.DWORD,wintypes.DWORD]
+    api.CreateToolhelp32Snapshot.restype=wintypes.HANDLE
+    api.Process32FirstW.argtypes=[wintypes.HANDLE,ctypes.POINTER(Entry)]
+    api.Process32FirstW.restype=wintypes.BOOL
+    api.Process32NextW.argtypes=[wintypes.HANDLE,ctypes.POINTER(Entry)]
+    api.Process32NextW.restype=wintypes.BOOL
+    api.CloseHandle.argtypes=[wintypes.HANDLE]
+    api.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+    api.OpenProcess.restype=wintypes.HANDLE
+    api.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+    api.QueryFullProcessImageNameW.restype=wintypes.BOOL
+    api.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
+    api.WaitForSingleObject.restype=wintypes.DWORD
+    api.TerminateProcess.argtypes=[wintypes.HANDLE,wintypes.UINT]
+    api.TerminateProcess.restype=wintypes.BOOL
+    if not isinstance(child_pid,int) or child_pid<=0 or child_pid==parent_pid:return None,None
+    snap=api.CreateToolhelp32Snapshot(2,0)
+    if not snap or snap==ctypes.c_void_p(-1).value:return None,None
+    matched=False
+    try:
+        entry=Entry();entry.size=ctypes.sizeof(Entry)
+        ok=api.Process32FirstW(snap,ctypes.byref(entry))
+        while ok:
+            if entry.pid==child_pid:
+                matched=entry.parent==parent_pid;break
+            ok=api.Process32NextW(snap,ctypes.byref(entry))
+    finally:
+        api.CloseHandle(snap)
+    if not matched:return None,None
+    handle=api.OpenProcess(0x101001,False,child_pid) # query, synchronize, terminate owned fixture
+    if not handle:return None,None
+    buffer=ctypes.create_unicode_buffer(32768);length=wintypes.DWORD(len(buffer))
+    if not api.QueryFullProcessImageNameW(handle,0,buffer,ctypes.byref(length)) or os.path.normcase(os.path.abspath(buffer.value))!=os.path.normcase(os.path.abspath(str(exe))):
+        api.CloseHandle(handle);return None,None
+    return api,handle
+
+
+def settings_cancel_roundtrip(exe,root,env):
+    report={"settings_cancel_reopens":False,"settings_child_owned":False,
+            "settings_child_disconnected":False,"settings_child_stopped":False}
+    parent=None;api=handle=None;child_pid=None
+    def status():
+        result=subprocess.run([str(exe),"daemon","status","--json"],cwd=root,env=env,
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,encoding="utf-8",errors="replace")
+        return json.loads(result.stdout).get("status",{}) if result.returncode==0 else {}
+    try:
+        parent=subprocess.Popen([str(exe),"--jayflow-settings"],cwd=root,env=env,
+            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(30):
+            if parent.poll() is not None:break
+            win,hwnd,seen=visible_setup(parent.pid)
+            if hwnd and seen["password_edit"]==1:
+                win.PostMessageW(hwnd,0x10,0,0)
+                report["settings_cancel_reopens"]=parent.wait(timeout=10)==0
+                break
+            time.sleep(.5)
+        if not report["settings_cancel_reopens"]:return report
+        for _ in range(40):
+            data=status()
+            pid=(data.get("instance") or {}).get("pid")
+            if pid:
+                api,handle=owned_settings_child(parent.pid,pid,exe)
+                if not handle:break
+                child_pid=pid
+                report["settings_child_owned"]=True
+                sup=(data.get("session") or {}).get("supervision") or {}
+                _,modal,_=visible_setup(pid)
+                report["settings_child_disconnected"]=data.get("active_route") is None and sup.get("hud_visible") is True and (sup.get("review") or {}).get("review_policy")=="standard" and modal is None
+                if report["settings_child_disconnected"]:break
+                api.CloseHandle(handle);api=handle=None
+            time.sleep(.5)
+        if handle and report["settings_child_disconnected"] and (status().get("instance") or {}).get("pid")==child_pid:
+            stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+            report["settings_child_stopped"]=stop.returncode==0 and api.WaitForSingleObject(handle,10000)==0
+    except (OSError,ValueError,subprocess.TimeoutExpired):
+        pass
+    finally:
+        terminate(parent)
+        if handle:
+            if api.WaitForSingleObject(handle,0)!=0:api.TerminateProcess(handle,1)
+            api.CloseHandle(handle)
+    return report
+
 def run(exe, root):
     env=local_env(root)
     report={"setup_window":False,"setup_controls":False,"cancel_exit":False,"owner_identity_verified":False,"native_hud_visible":False,"standard_review":False,"confirmation_available":False,"owner_stopped":False,"provider_test":"NOT_RUN","noarg_disconnected":False,"noarg_no_modal":False}
@@ -153,6 +249,8 @@ $form.Add_Shown({{$form.Activate()}})
             if st.returncode==0 and (json.loads(st.stdout).get("status",{}).get("instance") or {}).get("pid")==process.pid:
                 stopped=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
                 if stopped.returncode==0: report["owner_stopped"]=process.wait(timeout=10)==0
+        if report["owner_stopped"]:
+            report.update(settings_cancel_roundtrip(exe,root,env))
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__
     finally:
@@ -164,8 +262,8 @@ $form.Add_Shown({{$form.Activate()}})
             report["owner_diagnostic_categories"]=[name for name in ("foreground","overlay","capture","mutex","access denied","already running","unavailable","permission","panic","error") if name in diagnostic]
         terminate(process)
         terminate(fixture)
-    required=("setup_window","setup_controls","cancel_exit","owner_identity_verified","native_hud_visible","standard_review","confirmation_available","owner_stopped","noarg_disconnected","noarg_no_modal")
-    report["desktop_entry"]="VERIFIED" if all(report[k] for k in required) else "BLOCKED_OR_FAIL"
+    required=("setup_window","setup_controls","cancel_exit","owner_identity_verified","native_hud_visible","standard_review","confirmation_available","owner_stopped","noarg_disconnected","noarg_no_modal","settings_cancel_reopens","settings_child_owned","settings_child_disconnected","settings_child_stopped")
+    report["desktop_entry"]="VERIFIED" if all(report.get(k) for k in required) else "BLOCKED_OR_FAIL"
     print(json.dumps(report,sort_keys=True))
     return report["desktop_entry"]=="VERIFIED"
 
