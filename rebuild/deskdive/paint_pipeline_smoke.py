@@ -225,6 +225,7 @@ def run(exe,root,dog=False):
             "owner_verified":False,"owner_stopped":False,"steps":[]}
     paint=owner=server=None;stage=0;geometry=None;surface=None
     dog_baseline=None;baseline_candidate=None;baseline_geometry=None
+    recovery_stage=None;recovery_observation=None
     lock=threading.Lock()
 
     def observe(n):
@@ -268,7 +269,7 @@ def run(exe,root,dog=False):
     class Model(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_POST(self):
-            nonlocal stage
+            nonlocal stage,recovery_stage,recovery_observation
             try:
                 size=int(self.headers.get("Content-Length","0"))
                 if self.path!="/v1beta/models/fixture-model:generateContent" or not 0<size<=12*1024*1024:
@@ -278,18 +279,48 @@ def run(exe,root,dog=False):
                 if nonce not in json.dumps(messages) or not any(d.get("name")=="drag" for d in declarations):
                     self.send_error(400);return
                 with lock:
-                    if stage:
-                        status=None
+                    def result_for(ident):
                         for msg in messages:
                             for part in msg.get("parts",[]):
                                 fr=part.get("functionResponse",{})
-                                if fr.get("id")==f"paint-{stage}":
-                                    status=fr.get("response",{}).get("result",{}).get("status")
+                                if fr.get("id")==ident:
+                                    return fr.get("response",{}).get("result",{})
+                        return {}
+                    if dog and recovery_stage==stage:
+                        result=result_for(f"recover-{stage}")
+                        fresh=result.get("observation_id")
+                        entry=report["steps"][-1]
+                        entry["fresh_inspect_reconciled"]=(result.get("status") in {"executed","verified"} and
+                            isinstance(fresh,int) and fresh>0 and fresh!=recovery_observation and observe(stage))
+                        if not entry["fresh_inspect_reconciled"]:
+                            self.send_error(409);return
+                        recovery_stage=None;recovery_observation=None
+                    elif stage:
+                        result=result_for(f"paint-{stage}")
+                        status=result.get("status")
                         actual=observe(stage)
-                        report["steps"].append({"step":stage,"ink_verified":actual,
-                            "engine_receipt":status if status in ("verified","executed","applied_unverified","failed","nack") else "unknown"})
+                        verdict=result.get("verdict")
+                        entry={"step":stage,"ink_verified":actual,
+                            "engine_receipt":status if status in ("verified","executed","applied_unverified","failed","nack") else "unknown",
+                            "engine_reason":str(result.get("reason",""))[:100],
+                            "engine_verdict":next(iter(verdict),None) if isinstance(verdict,dict) else None}
+                        report["steps"].append(entry)
                         if not actual or status not in ("verified","executed","applied_unverified"):
                             self.send_error(409);return
+                        if dog and status=="applied_unverified":
+                            observation=result.get("observation_id")
+                            if not any(d.get("name")=="inspect" for d in declarations) or not isinstance(observation,int) or observation<=0:
+                                self.send_error(409);return
+                            # Never replay ink already observed. Ask one
+                            # fresh read-only inspect; the engine decides
+                            # whether a later, different action is admitted.
+                            recovery_stage=stage;recovery_observation=observation
+                            entry["inspect_requested"]=True
+                            part={"functionCall":{"id":f"recover-{stage}","name":"inspect","args":{}}}
+                            data=json.dumps({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]}).encode()
+                            self.send_response(200);self.send_header("Content-Type","application/json")
+                            self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+                            return
                     if not observe(stage):
                         self.send_error(409);return
                     if stage==len(strokes):
@@ -345,6 +376,8 @@ def run(exe,root,dog=False):
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=180 if dog else 90)
         report["cli_exit_code"]=result.returncode
         report["all_ink_verified"]=observe(len(strokes))
+        if dog and stage<=len(strokes):
+            report["observed_prefix"]={"stage":stage,"complete":observe(stage)}
         report["prompt_completed"]=result.returncode==0 and stage==len(strokes)+1
         status=daemon_status(exe,root,env)
         if (status.get("instance") or {}).get("pid")==owner.pid:

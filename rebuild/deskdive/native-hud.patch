@@ -684,6 +684,90 @@ index 34e1a81..9454da6 100644
              Err(ControlError::Desktop(DesktopError::Preflight(code))) => {
                  self.refuse(*code);
                  if sent {
+diff --git a/src/desktop/driver.rs b/src/desktop/driver.rs
+index b2d6459..332e7b0 100644
+--- a/src/desktop/driver.rs
++++ b/src/desktop/driver.rs
+@@ -611,6 +611,47 @@ impl<D: Driver> Drop for Action<'_, D> {
+     }
+ }
+ 
++// Windows often wakes timers on a ~16 ms quantum. For a pinned direct
++// Standard drag, the old one-tick landing probe can expire after the ink
++// already landed. Keep the travel/arrival schedule intact, allow a bounded
++// landing-probe window planned before travel, and never exceed the action
++// deadline. A fast probe still releases at the original scheduled time.
++fn pinned_drop_probe_deadline(
++    arrival: Instant,
++    scheduled: Instant,
++    windows_standard: bool,
++    action_deadline: Option<Instant>,
++) -> Instant {
++    if !windows_standard {
++        return scheduled;
++    }
++    let cap = scheduled.max(arrival + Duration::from_millis(45));
++    action_deadline.map_or(cap, |deadline| cap.min(deadline))
++}
++
++#[test]
++fn jayflow_windows_pinned_drop_probe_budget() {
++    let arrival = Instant::now();
++    let scheduled = arrival + Duration::from_millis(16);
++    assert_eq!(
++        pinned_drop_probe_deadline(arrival, scheduled, true, None),
++        arrival + Duration::from_millis(45)
++    );
++    assert_eq!(
++        pinned_drop_probe_deadline(
++            arrival,
++            scheduled,
++            true,
++            Some(arrival + Duration::from_millis(28))
++        ),
++        arrival + Duration::from_millis(28)
++    );
++    assert_eq!(
++        pinned_drop_probe_deadline(arrival, scheduled, false, None),
++        scheduled
++    );
++}
++
+ impl<D: Driver> Action<'_, D> {
+     pub(crate) fn check(&self) -> Result<(), DesktopError> {
+         if self.token.is_cancelled()
+@@ -791,6 +832,12 @@ impl<D: Driver> Action<'_, D> {
+         let steps = ticks - u32::from(destination.is_some());
+         let arrival = started + duration * steps / ticks;
+         let release = started + duration;
++        let drop_probe_cap = pinned_drop_probe_deadline(
++            arrival,
++            release,
++            cfg!(windows) && destination.is_some() && self.pacing == ActionPacing::Standard,
++            EDGE.try_with(|edge| edge.deadline).ok(),
++        );
+         let stale = DesktopError::Preflight(crate::control::RefusalCode::StaleTarget);
+         // Keep a single monitor alive across ticks, including skipped samples.
+         let mut lost = std::pin::pin!(async {
+@@ -845,9 +892,16 @@ impl<D: Driver> Action<'_, D> {
+             biased;
+             result = self.preflight_for(pin) => {
+                 result?;
+-                self.wait_until(release).await
++                if Instant::now() >= drop_probe_cap {
++                    return Err(stale);
++                }
++                // Preserve normal spacing but do not wait out the extra
++                // budget after an early successful check. If the original
++                // release tick passed, lift immediately. Cancellation and
++                // the final pinned check remain mandatory.
++                self.wait_until(release.min(drop_probe_cap)).await
+             }
+-            result = self.wait_until(release) => {
++            result = self.wait_until(drop_probe_cap) => {
+                 result?;
+                 Err(stale)
+             }
 diff --git a/src/frame.rs b/src/frame.rs
 index d81c933..4bab939 100644
 --- a/src/frame.rs
