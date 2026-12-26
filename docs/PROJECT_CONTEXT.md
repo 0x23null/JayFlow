@@ -159,3 +159,14 @@ The earlier positive fixture was blocked before any input; the corrected
 bounded startup probe verified all three cases. No real model call or
 saved creative output has been demonstrated. The public workflow now
 covers both original block fixtures and the new path format.
+
+## Experimental rebuild lane: local provider error status (26 Dec 2026)
+
+The fixed local HUD message maps only closed Brain failure categories
+and numerical HTTP status. No provider message or credential is exposed;
+no existing gate, Stop, resume or retry behavior changes. Narrow surface
+and higher-priority safety cause remain tested. The isolated Windows
+regression passed category/layout/localization, native build and actual
+owner pause with a local scripted 503 (two identical requests, zero
+dispatch, untouched canvas and clean Stop). This is not a live AI
+acceptance or an assertion of physical screen text pixels.
