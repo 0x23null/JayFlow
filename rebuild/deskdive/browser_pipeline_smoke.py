@@ -76,6 +76,16 @@ def run(exe,root):
     got_page=threading.Event()
     owner=fixture=server=None;stage=0;target=None
     lock=threading.Lock()
+    fixture_err=root/"fixture-stderr.txt"
+
+    def fixture_active():
+        if fixture is None or fixture.poll() is not None or not active_title(title):return False
+        u=ctypes.WinDLL("user32",use_last_error=True)
+        u.GetForegroundWindow.restype=wintypes.HWND
+        u.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
+        pid=wintypes.DWORD()
+        hwnd=u.GetForegroundWindow()
+        return bool(hwnd and u.GetWindowThreadProcessId(hwnd,ctypes.byref(pid)) and pid.value==fixture.pid)
 
     class Local(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
@@ -104,7 +114,7 @@ def run(exe,root):
                 if nonce not in json.dumps(messages) or "open_url" not in intents:
                     self.send_error(400);return
                 with lock:
-                    if stage==0 and active_title(title):
+                    if stage==0 and fixture_active():
                         # The dedicated fixture starts topmost to establish
                         # Windows foreground; release topmost before dispatch
                         # (not while the browser is loading). Require its own
@@ -113,7 +123,7 @@ def run(exe,root):
                         for _ in range(20):
                             if released.exists():break
                             time.sleep(.1)
-                        report["fixture_released_topmost"]=released.exists() and active_title(title)
+                        report["fixture_released_topmost"]=released.exists() and fixture_active()
                         if not report["fixture_released_topmost"]:
                             self.send_error(409);return
                         stage=1
@@ -168,14 +178,23 @@ $form.Add_Shown({{$form.Activate();$timer.Start()}})
 [void]$form.ShowDialog()
 $timer.Dispose()
 """,encoding="utf-8")
-        fixture=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(ps)],cwd=root,env=env,
-                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        # Match the already verified synthetic WinForms fixture launch:
+        # the disposable public runner has no provider key. PowerShell needs
+        # its normal Windows/CLR module paths. Engine gets the isolated env.
+        with fixture_err.open("wb") as err:
+            fixture=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(ps)],cwd=root,
+                                      stdout=subprocess.DEVNULL,stderr=err)
         for _ in range(30):
-            if active_title(title):report["fixture_ready"]=True;break
+            if fixture_active():report["fixture_ready"]=True;break
             if fixture.poll() is not None:break
             time.sleep(.5)
         if not report["fixture_ready"]:
             report["blocked_reason"]="fixture_foreground_unavailable"
+            report["fixture_process_alive"]=fixture.poll() is None
+            report["fixture_exit_code"]=fixture.poll()
+            if fixture_err.exists():
+                diagnostic=fixture_err.read_text(encoding="utf-8",errors="replace")[:8192].lower()
+                report["fixture_error_categories"]=[k for k in ("parsererror","cannot","exception","assembly","access denied","not recognized","type","parameter","method","error") if k in diagnostic]
             return False
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Local)
         threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -193,7 +212,7 @@ $timer.Dispose()
                 if report["owner_verified"]:break
             except (OSError,ValueError,subprocess.TimeoutExpired):pass
             time.sleep(.5)
-        if not report["owner_verified"] or not active_title(title):
+        if not report["owner_verified"] or not fixture_active():
             report["blocked_reason"]="owner_or_foreground_unavailable"
             return False
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only",
@@ -217,7 +236,7 @@ $timer.Dispose()
         if server:server.shutdown();server.server_close()
         # The browser may use an existing process; never kill/close it by name.
         # The disposable hosted runner itself is discarded after this last test.
-        report["browser_pipeline"]=("BLOCKED" if not report["browser_registered"] else
+        report["browser_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
             "VERIFIED_WITH_SCRIPTED_STUB" if all(report[k] for k in ("page_requested","browser_title_verified","prompt_completed","owner_stopped")) else "FAIL")
         print(json.dumps(report,sort_keys=True))
 
