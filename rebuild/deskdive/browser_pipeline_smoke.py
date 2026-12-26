@@ -40,7 +40,7 @@ def browser_registered():
 BROWSER_NAMES={"msedge.exe","chrome.exe","firefox.exe","iexplore.exe","brave.exe","opera.exe","vivaldi.exe"}
 
 
-def browser_window_pid(hwnd):
+def browser_window_image(hwnd):
     u=ctypes.WinDLL("user32",use_last_error=True)
     k=ctypes.WinDLL("kernel32",use_last_error=True)
     u.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
@@ -56,9 +56,36 @@ def browser_window_pid(hwnd):
     try:
         path=ctypes.create_unicode_buffer(32768);length=wintypes.DWORD(len(path))
         if not k.QueryFullProcessImageNameW(proc,0,path,ctypes.byref(length)):return None
-        return pid.value if Path(path.value).name.lower() in BROWSER_NAMES else None
+        return (pid.value, Path(path.value)) if Path(path.value).name.lower() in BROWSER_NAMES else None
     finally:
         k.CloseHandle(proc)
+
+
+def browser_window_pid(hwnd):
+    image=browser_window_image(hwnd)
+    return image[0] if image else None
+
+
+def warm_chromium_preflight(url,root):
+    """Only in the disposable CI warm setup, retry the existing registered
+    browser if its exact image is a conventional installed Edge/Chrome.
+    No profile changes or browser launch after sending the actual prompt."""
+    current=foreground_browser_identity()
+    if not current:return False
+    image=browser_window_image(current[0])
+    if not image or image[0]!=current[1]:return False
+    names=(("Microsoft","Edge","Application","msedge.exe"),
+           ("Google","Chrome","Application","chrome.exe"))
+    allowed={os.path.normcase(os.path.normpath(os.path.join(os.environ[k],*parts)))
+             for k in ("ProgramFiles","ProgramFiles(x86)") if k in os.environ
+             for parts in names}
+    path=image[1]
+    if os.path.normcase(os.path.normpath(str(path))) not in allowed or not path.is_file():return False
+    try:
+        subprocess.Popen([str(path),"--no-first-run","--no-default-browser-check","--new-window",url],
+                         cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        return True
+    except OSError:return False
 
 
 def uia_visible_marker(hwnd,marker):
@@ -171,15 +198,25 @@ def target_visibility(nonce):
     u.GetForegroundWindow.restype=wintypes.HWND
     u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
     fg=u.GetForegroundWindow()
-    categories=[]
+    categories=[];facts={}
     if fg and browser_window_pid(fg):
         title=ctypes.create_unicode_buffer(512)
         u.GetWindowTextW(fg,title,len(title))
         lower=title.value.lower()
+        image=browser_window_image(fg)
+        wclass=ctypes.create_unicode_buffer(256)
+        u.GetClassNameW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+        u.IsWindowVisible.argtypes=[wintypes.HWND]
+        u.GetClassNameW(fg,wclass,len(wclass))
+        facts={"browser_foreground_image": image[1].name.lower() if image else "unknown",
+               "browser_foreground_title_empty":not bool(title.value),
+               "browser_foreground_visible":bool(u.IsWindowVisible(fg)),
+               "browser_foreground_class":wclass.value if wclass.value in
+                   {"Chrome_WidgetWin_1","Chrome_WidgetWin_0","MozillaWindowClass","IEFrame"} else "other"}
         categories=[k for k in ("welcome","sign in","new tab","set up","restore","privacy","access denied","can't reach","127.0.0.1","localhost","microsoft edge","chrome") if k in lower]
     return {"marker_any_visible_browser_title":bool(visible_marker_windows(nonce)),
             "any_browser_foreground":bool(fg and browser_window_pid(fg)),
-            "foreground_title_categories":categories}
+            "foreground_title_categories":categories,**facts}
 
 
 def prepare_warm_focus(nonce):
@@ -205,6 +242,7 @@ def run(exe,root,warm):
     nonce=secrets.token_hex(8);title="JayFlow Browser Fixture "+nonce
     route="/test/"+nonce;staging_route="/staging/"+nonce
     target_focus_route="/focus-target/"+nonce;staging_focus_route="/focus-staging/"+nonce
+    target_dom_route="/dom-target/"+nonce;staging_dom_route="/dom-staging/"+nonce
     focus_beacons={"target":None,"staging":None}
     evidence_lock=threading.Lock()
     got_page=threading.Event();got_staging=threading.Event()
@@ -239,17 +277,23 @@ def run(exe,root,warm):
         def log_message(self,*_):pass
         def do_GET(self):
             nonlocal page_received_at
-            if self.path not in (route,staging_route,target_focus_route,staging_focus_route):
+            if self.path not in (route,staging_route,target_focus_route,staging_focus_route,target_dom_route,staging_dom_route):
                 self.send_error(404);return
             # Only the generated page can reach its nonce-bearing local
             # focus route; do not treat a model client as a browser.
             ua=self.headers.get("User-Agent","")
             if not any(s in ua for s in ("Chrome/","Firefox/","Edg/","MSIE","Trident/","Opera/")):
                 self.send_error(400);return
+            if self.path in (target_dom_route,staging_dom_route):
+                label="staging" if self.path==staging_dom_route else "target"
+                report[label+"_dom_loaded"]=True
+                self.send_response(204);self.send_header("Cache-Control","no-store")
+                self.end_headers();return
             if self.path in (target_focus_route,staging_focus_route):
                 label="staging" if self.path==staging_focus_route else "target"
                 delivered=got_staging.is_set() if label=="staging" else got_page.is_set()
                 current=foreground_browser_identity()
+                report[label+"_focus_beacon_received"]=True
                 if delivered and current:
                     with evidence_lock:
                         focus_beacons[label]=(time.monotonic(),current)
@@ -261,12 +305,24 @@ def run(exe,root,warm):
             heading="JayFlow Staging Page " if is_staging else "JayFlow Local Page "
             marker=heading+nonce
             evidence_route=staging_focus_route if is_staging else target_focus_route
+            dom_route=staging_dom_route if is_staging else target_dom_route
+            label="staging" if is_staging else "target"
+            dest=self.headers.get("Sec-Fetch-Dest","")
+            report[label+"_document_request"]=dest=="document"
+            report[label+"_prefetch_request"]="prefetch" in (self.headers.get("Sec-Purpose","")+" "+self.headers.get("Purpose","")).lower()
             # Test-oracle script only; the model and desktop motor never get
             # a scripting capability. No data beyond the nonce, no external
             # accesses. Beacons stop after 50s, or when the page is not focused.
             script=f"""<script>
 const expected={json.dumps(marker)}, path={json.dumps(evidence_route)};
 const until=Date.now()+50000;
+const loaded=()=>{{
+ const h=document.querySelector('h1');
+ if(document.title===expected && h && h.textContent===expected){{
+  fetch({json.dumps(dom_route)},{{cache:'no-store',credentials:'omit'}}).catch(()=>{{}});
+ }}
+}};
+addEventListener('load',loaded);
 function probe(){{
  if(Date.now()>until){{clearInterval(timer);return;}}
  const h=document.querySelector('h1');
@@ -397,13 +453,16 @@ probe();
             # A verified warm browser is test setup, not a successful target
             # action. The distinct target route has never been requested.
             os.startfile(endpoint+staging_route)
-            deadline=time.monotonic()+20;activation_attempted=False
+            deadline=time.monotonic()+30;activation_attempted=False;retry_attempted=False;retry_at=time.monotonic()+8
             while time.monotonic()<deadline:
                 staging_pid=proven_page_pid(staging=True)
                 if not staging_pid and got_staging.is_set() and not activation_attempted and visible_marker_windows(nonce,stage=True):
                     activation_attempted=True
                     report["staging_focus_attempted"]=True
                     report["staging_focus_ack"]=prepare_warm_focus(nonce)
+                if not staging_pid and not retry_attempted and time.monotonic()>=retry_at:
+                    retry_attempted=True
+                    report["warm_direct_preflight_retried"]=warm_chromium_preflight(endpoint+staging_route,root)
                 if staging_pid and got_staging.is_set() and not got_page.is_set():
                     report["fixture_ready"]=True;break
                 time.sleep(.25)

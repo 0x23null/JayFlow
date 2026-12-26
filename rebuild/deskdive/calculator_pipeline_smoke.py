@@ -188,6 +188,14 @@ def run(exe,root):
         if not report["fixture_ready"]:
             report["blocked_reason"]="owned_calculator_or_native_controls_unavailable"
             report["launcher_exit_code"]=app.poll();report["qualified_app"]=bool(calc.hwnd)
+            # Bound preflight diagnostics to categories, no window titles.
+            report.update(native.preflight_facts(before,nonce))
+            fg=native.u.GetForegroundWindow()
+            if fg:
+                text=c.create_unicode_buffer(256)
+                native.u.GetWindowTextW(fg,text,len(text))
+                report["foreground_calculator_title"]=("calculator" in text.value.lower())
+                report["foreground_title_empty"]=not bool(text.value)
             return True
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
