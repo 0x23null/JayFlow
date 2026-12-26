@@ -30,7 +30,7 @@ EXPECTED=[2,25,25,1,17,42]
 class Calculator:
     def __init__(self,native,before):
         self.native=native;self.before=before
-        self.pid=None;self.handle=None;self.hwnd=None
+        self.pid=None;self.handle=None;self.hwnd=None;self.qualification_reason="not_ready"
 
     def qualify(self):
         u=self.native.u;k=self.native.k
@@ -41,24 +41,42 @@ class Calculator:
         if "calculator" not in title.value.lower():return False
         pid=w.DWORD()
         if not u.GetWindowThreadProcessId(hwnd,c.byref(pid)) or pid.value in self.before:return False
-        handle=k.OpenProcess(0x101001,False,pid.value)
-        if not handle:return False
-        path=c.create_unicode_buffer(32768);length=w.DWORD(len(path))
-        if not k.QueryFullProcessImageNameW(handle,0,path,c.byref(length)):
-            k.CloseHandle(handle);return False
-        actual=os.path.normcase(os.path.normpath(path.value))
-        system={os.path.normcase(os.path.join(os.environ["SystemRoot"],"System32","calc.exe")),
-                os.path.normcase(os.path.join(os.environ["SystemRoot"],"calc.exe"))}
+        # First query-only handle to diagnose the actual app without
+        # assuming that a newly foreground title identifies an owned process.
+        query=k.OpenProcess(0x1000,False,pid.value)
+        if not query:
+            self.qualification_reason="query_process_denied";return False
+        try:
+            path=c.create_unicode_buffer(32768);length=w.DWORD(len(path))
+            if not k.QueryFullProcessImageNameW(query,0,path,c.byref(length)):
+                self.qualification_reason="query_image_unavailable";return False
+            actual=os.path.normcase(os.path.normpath(path.value))
+        finally:
+            k.CloseHandle(query)
+        root=os.environ["SystemRoot"]
+        system={os.path.normcase(os.path.join(root,folder,name))
+                for folder in ("System32","") for name in ("calc.exe","win32calc.exe")}
         apps=os.path.normcase(os.path.join(os.environ.get("ProgramFiles",r"C:\Program Files"),"WindowsApps"))
+        name=Path(actual).name
         try:
             package=Path(actual).relative_to(apps).parts[0]
-            official=package.startswith("microsoft.windowscalculator_") and package.endswith("__8wekyb3d8bbwe") and Path(actual).name=="calculatorapp.exe"
+            official=package.startswith("microsoft.windowscalculator_") and package.endswith("__8wekyb3d8bbwe") and name in {"calculatorapp.exe","calculator.exe"}
         except (ValueError,IndexError):official=False
-        if actual not in system and not official:
-            k.CloseHandle(handle);return False
+        self.image_category=(name if name in {"calc.exe","win32calc.exe","calculatorapp.exe","calculator.exe","applicationframehost.exe"} else "other")
+        self.official_image=actual in system or official
+        if not self.official_image:
+            self.qualification_reason="unrecognized_image";return False
+        handle=k.OpenProcess(0x101001,False,pid.value)
+        if not handle:
+            self.qualification_reason="owned_cleanup_handle_denied";return False
         check=w.DWORD()
         if u.GetForegroundWindow()!=hwnd or not u.GetWindowThreadProcessId(hwnd,c.byref(check)) or check.value!=pid.value:
-            k.CloseHandle(handle);return False
+            k.CloseHandle(handle);self.qualification_reason="foreground_changed";return False
+        # Revalidate the exact process image using the lifetime handle.
+        path=c.create_unicode_buffer(32768);length=w.DWORD(len(path))
+        if not k.QueryFullProcessImageNameW(handle,0,path,c.byref(length)) or os.path.normcase(os.path.normpath(path.value))!=actual:
+            k.CloseHandle(handle);self.qualification_reason="image_changed";return False
+        self.qualification_reason="qualified"
         self.pid=pid.value;self.handle=handle;self.hwnd=hwnd
         return True
 
@@ -196,6 +214,9 @@ def run(exe,root):
                 native.u.GetWindowTextW(fg,text,len(text))
                 report["foreground_calculator_title"]=("calculator" in text.value.lower())
                 report["foreground_title_empty"]=not bool(text.value)
+            report["qualification_reason"]=calc.qualification_reason
+            report["foreground_image_category"]=getattr(calc,"image_category","unknown")
+            report["official_image_verified"]=getattr(calc,"official_image",False)
             return True
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()

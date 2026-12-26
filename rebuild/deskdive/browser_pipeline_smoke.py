@@ -1,12 +1,13 @@
 """Real Windows browser navigation via a scripted Gemini native intent.
 
 Only a loopback URL with a generated nonce, no external website or real key.
-Success needs the actual HTTP request AND visible browser title containing the
-nonce on an independently verified browser process, plus clean owned Stop.
+Success needs the actual HTTP request AND independent evidence the exact
+nonce page is visible in the foreground browser, plus clean owned Stop.
 A registered browser but failed navigation is a failure, not a stub success.
 """
 import ctypes
 from ctypes import wintypes
+import hashlib
 import http.server
 import json
 import os
@@ -21,7 +22,7 @@ import winreg
 
 from desktop_smoke import local_env, terminate
 from model_pipeline_smoke import daemon_status
-from paint_pipeline_smoke import bitmap, Surface, locate, ink
+from paint_pipeline_smoke import bitmap, Surface, locate, ink, project
 
 
 def browser_registered():
@@ -231,6 +232,52 @@ def prepare_warm_focus(nonce):
     u.SetForegroundWindow.restype=wintypes.BOOL
     return bool(u.SetForegroundWindow(hwnd))
 
+def page_anchors(nonce,label):
+    # Distinct nonce-derived RGB squares, with separated red bands.
+    digest=hashlib.sha256((nonce+":"+label).encode()).digest()
+    return [(x,y,(35+i*55,40+digest[i*2]%175,40+digest[i*2+1]%175))
+            for i,(x,y) in enumerate(((15,15),(345,15),(15,225),(345,225)))]
+
+
+def marker_html(nonce,label):
+    squares="".join(f'<div style="position:absolute;left:{x-4}px;top:{y-4}px;'
+                    f'width:9px;height:9px;background:rgb({r},{g},{b})"></div>'
+                    for x,y,(r,g,b) in page_anchors(nonce,label))
+    return '<div aria-hidden="true" style="position:fixed;left:20px;top:70px;width:360px;height:240px">'+squares+'</div>'
+
+
+class BrowserSurface(Surface):
+    """Independently sample actual onscreen pixels, not offscreen DOM or
+    browser-process existence. All pixels stay in memory, never uploaded."""
+    def owned(self,pid,nonce):
+        current=foreground_browser_identity()
+        if not current or current[1]!=pid:return None
+        hwnd=current[0]
+        rect=wintypes.RECT()
+        if not self.u.GetWindowRect(hwnd,ctypes.byref(rect)):return None
+        vx,vy,vw,vh=self.virtual
+        x0,y0=max(vx,rect.left),max(vy,rect.top)
+        x1,y1=min(vx+vw,rect.right),min(vy+vh,rect.bottom)
+        if not (0<x1-x0<=4096 and 0<y1-y0<=4096):return None
+        return hwnd,(x0,y0,x1-x0,y1-y0)
+
+    def page_visible(self,current,nonce,label):
+        frame=self.capture(current[1],nonce)
+        if not frame:return False
+        anchors=page_anchors(nonce,label)
+        geometry=locate(frame,anchors)
+        if not geometry or current!=foreground_browser_identity():return False
+        # Every marker must physically belong to the same foreground root,
+        # not a different visible or transparent-through window.
+        u=self.u
+        self.bind(u,"WindowFromPoint",[wintypes.POINT],wintypes.HWND)
+        self.bind(u,"GetAncestor",[wintypes.HWND,wintypes.UINT],wintypes.HWND)
+        for x,y,_ in anchors:
+            px,py=project(geometry,(x,y))
+            hit=u.WindowFromPoint(wintypes.POINT(px,py))
+            if not hit or u.GetAncestor(hit,2)!=current[0]:return False
+        return foreground_browser_identity()==current
+
 
 def run(exe,root,warm):
     report={"scope":"actual_windows_browser_loopback_with_scripted_native_intent",
@@ -247,7 +294,7 @@ def run(exe,root,warm):
     evidence_lock=threading.Lock()
     got_page=threading.Event();got_staging=threading.Event()
     owner=fixture=server=None;stage=0;target=None;staging_pid=None
-    started_at=None;page_received_at=None;surface=None;focus_pid=None
+    started_at=None;page_received_at=None;surface=None;focus_pid=None;browser_surface=None
     lock=threading.Lock()
 
     def proven_page_pid(staging=False):
@@ -262,6 +309,13 @@ def run(exe,root,warm):
         current=foreground_browser_identity()
         if evidence and current==evidence[1] and time.monotonic()-evidence[0]<=1.5:
             report[label+"_marker_proof"]="document_focus_beacon_and_os_foreground"
+            return current[1]
+        # DOM load alone is not sufficient; all four nonce-derived
+        # squares must be visible on the *same* actual foreground HWND.
+        if (current and browser_surface and report.get(label+"_dom_loaded") and
+            (got_staging if staging else got_page).is_set() and
+            browser_surface.page_visible(current,nonce,label)):
+            report[label+"_marker_proof"]="nonce_pixel_geometry_and_os_foreground"
             return current[1]
         pid=browser_pid(nonce,stage=staging)
         if pid:
@@ -337,7 +391,7 @@ addEventListener('visibilitychange',probe);
 probe();
 </script>"""
             data=("<!doctype html><html lang='en'><head><meta charset='utf-8'><title>"+marker+
-                  "</title></head><body><h1>"+marker+"</h1><p>Disposable navigation fixture.</p>"+script+"</body></html>").encode()
+                  "</title></head><body><h1>"+marker+"</h1><p>Disposable navigation fixture.</p>"+marker_html(nonce,label)+script+"</body></html>").encode()
             self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
             self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)))
             self.end_headers();self.wfile.write(data)
@@ -449,6 +503,8 @@ probe();
         threading.Thread(target=server.serve_forever,daemon=True).start()
         endpoint=f"http://127.0.0.1:{server.server_address[1]}"
         target=endpoint+route
+        try:browser_surface=BrowserSurface()
+        except RuntimeError:report["pixel_oracle_unavailable"]=True
         if warm:
             # A verified warm browser is test setup, not a successful target
             # action. The distinct target route has never been requested.
