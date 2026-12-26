@@ -10,6 +10,7 @@ from ctypes import wintypes
 import json
 import os
 import pathlib
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,8 @@ def run(exe, root):
     env=local_env(root)
     report={"setup_window":False,"setup_controls":False,"cancel_exit":False,"owner_identity_verified":False,"native_hud_visible":False,"standard_review":False,"confirmation_available":False,"owner_stopped":False,"provider_test":"NOT_RUN"}
     process=None
+    fixture=None
+    owner_stderr=root/"owner-stderr.txt"
     try:
         process=subprocess.Popen([str(exe)],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(30):
@@ -95,9 +98,37 @@ def run(exe, root):
         process=None
         if not (report["setup_window"] and report["setup_controls"] and report["cancel_exit"]):
             raise RuntimeError("setup check failed")
+        # A newly provisioned runner may have no foreground window after
+        # Cancel. Establish an independent disposable real editor first.
+        title="JayFlow Startup Fixture "+secrets.token_hex(6)
+        fixture_path=root/"startup-fixture.ps1"
+        fixture_path.write_text(f"""
+Add-Type -AssemblyName System.Windows.Forms
+$form=New-Object Windows.Forms.Form
+$form.Text='{title}'
+$form.TopMost=$true
+$form.Add_Shown({{$form.Activate()}})
+[void]$form.ShowDialog()
+""", encoding="utf-8")
+        fixture=subprocess.Popen(["powershell.exe","-NoProfile","-NonInteractive","-STA","-File",str(fixture_path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        user32=ctypes.WinDLL("user32",use_last_error=True)
+        user32.GetForegroundWindow.restype=wintypes.HWND
+        user32.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+        report["fixture_foreground"]=False
+        for _ in range(30):
+            hwnd=user32.GetForegroundWindow()
+            buf=ctypes.create_unicode_buffer(256)
+            if hwnd:user32.GetWindowTextW(hwnd,buf,len(buf))
+            if buf.value==title:
+                report["fixture_foreground"]=True
+                break
+            if fixture.poll() is not None: break
+            time.sleep(.5)
+        if not report["fixture_foreground"]: raise RuntimeError("No verified disposable foreground")
         cfg=root/"no-model.toml"
         cfg.write_text('version = 1\n[routing]\nbrain = "disabled"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
-        process=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        with owner_stderr.open("wb") as err:
+            process=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=err)
         for _ in range(30):
             if process.poll() is not None: break
             try:
@@ -122,7 +153,15 @@ def run(exe, root):
                 if stopped.returncode==0: report["owner_stopped"]=process.wait(timeout=10)==0
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__
-    finally: terminate(process)
+    finally:
+        report["owner_exit_code"]=process.poll() if process else None
+        # This fixture has no secrets/provider or personal data. Record only
+        # bounded diagnostic presence and known categories, not raw content.
+        if owner_stderr.exists():
+            diagnostic=owner_stderr.read_text(encoding="utf-8",errors="replace").lower()
+            report["owner_diagnostic_categories"]=[name for name in ("foreground","overlay","capture","mutex","access denied","already running","unavailable","permission","panic","error") if name in diagnostic]
+        terminate(process)
+        terminate(fixture)
     required=("setup_window","setup_controls","cancel_exit","owner_identity_verified","native_hud_visible","standard_review","confirmation_available","owner_stopped")
     report["desktop_entry"]="VERIFIED" if all(report[k] for k in required) else "BLOCKED_OR_FAIL"
     print(json.dumps(report,sort_keys=True))
