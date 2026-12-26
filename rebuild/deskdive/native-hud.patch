@@ -704,3 +704,130 @@ index 2032d67..5b7f2f1 100644
      use super::*;
  
      fn cards(summary: &str) -> [(PillState, HudPresentation); 1] {
+diff --git a/src/overlay/win32.rs b/src/overlay/win32.rs
+index c65a277..0c62882 100644
+--- a/src/overlay/win32.rs
++++ b/src/overlay/win32.rs
+@@ -1065,6 +1065,122 @@ impl Drop for Windows {
+ mod tests {
+     use super::*;
+ 
++    // This is a real Windows HWND presentation test, not a screenshot of
++    // the desktop. Only synthetic text is shown; capture protection stays on.
++    #[tokio::test]
++    async fn jayflow_reply_native_window_expands_without_stealing_focus() {
++        use crate::control::{AppScope, CommandOutcome, ReviewPolicy, ReviewStatus};
++
++        fn visible_pill() -> (HWND, RECT) {
++            unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
++                let mut pid = 0;
++                unsafe {
++                    GetWindowThreadProcessId(hwnd, &mut pid);
++                    if pid == std::process::id()
++                        && IsWindowVisible(hwnd) != 0
++                        && GetPropW(hwnd, PILL_PROPERTY) == hwnd
++                    {
++                        let mut rect = RECT::default();
++                        if GetWindowRect(hwnd, &mut rect) != 0 {
++                            let windows = &mut *(data as *mut Vec<(HWND, RECT)>);
++                            windows.push((hwnd, rect));
++                        }
++                    }
++                }
++                1
++            }
++            let mut windows = Vec::new();
++            unsafe {
++                EnumWindows(
++                    Some(collect),
++                    (&mut windows as *mut Vec<(HWND, RECT)>) as LPARAM,
++                );
++            }
++            assert_eq!(windows.len(), 1, "one visible local HUD pill must exist");
++            windows.pop().unwrap()
++        }
++        let previous = unsafe { GetForegroundWindow() };
++        assert!(
++            !previous.is_null(),
++            "native focus proof requires an interactive desktop"
++        );
++        let hud = NativeOverlay::with_options(HudOptions {
++            share_annotations: false,
++            ..Default::default()
++        })
++        .unwrap();
++        let scene = Scene {
++            revision: 1,
++            bounds: Rect {
++                x: 0,
++                y: 0,
++                width: 640,
++                height: 480,
++            },
++            pill: PillState::Ready,
++            shapes: vec![],
++        };
++        let posture = ReviewStatus {
++            review_policy: ReviewPolicy::Standard,
++            app_scope: AppScope::Unrestricted,
++            require_verified_non_protected_entry: false,
++            local_resume_required: false,
++            handoff_ready: None,
++        };
++        let context = HudContext {
++            review: Some(posture),
++            ..Default::default()
++        };
++        hud.present_hud(scene.clone(), context.clone())
++            .await
++            .unwrap();
++        let (hwnd, idle) = visible_pill();
++        assert_eq!(unsafe { GetForegroundWindow() }, previous);
++        assert_ne!(
++            unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE,
++            0
++        );
++        let reply = AssistantReply::from_text(
++            CommandOutcome::Completed,
++            "This is synthetic UI proof.\nAnother line shows the response card.",
++        )
++        .unwrap();
++        let (select, _) = tokio::sync::mpsc::channel(1);
++        let context = HudContext {
++            foreground: Some(Foreground::local_reply(select, reply)),
++            ..context
++        };
++        hud.present_hud(scene.clone(), context).await.unwrap();
++        let (same, expanded) = visible_pill();
++        assert_eq!(same, hwnd);
++        assert!(
++            expanded.bottom - expanded.top > idle.bottom - idle.top,
++            "physical HWND should expand with the answer"
++        );
++        assert_eq!(unsafe { GetForegroundWindow() }, previous);
++        hud.hide_for_capture().await.unwrap();
++        let strategy = hud.hud_diagnostics().unwrap().1;
++        match strategy {
++            CaptureStrategy::Native => assert!(capture_excluded(hwnd)),
++            CaptureStrategy::Hide => assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0),
++            CaptureStrategy::Reconstruct => panic!("unexpected Windows capture strategy"),
++        }
++        hud.restore_after_capture().await.unwrap();
++        assert_eq!(visible_pill().0, hwnd);
++        assert_eq!(unsafe { GetForegroundWindow() }, previous);
++        hud.present_hud(
++            scene,
++            HudContext {
++                review: Some(posture),
++                ..Default::default()
++            },
++        )
++        .await
++        .unwrap();
++        let (_, cleared) = visible_pill();
++        assert_eq!(cleared.bottom - cleared.top, idle.bottom - idle.top);
++    }
++
+     #[test]
+     fn canvas_none_never_uploads_a_blank_desktop() {
+         let mut windows = Windows::new().unwrap();

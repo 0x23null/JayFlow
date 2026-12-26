@@ -34,3 +34,10 @@ Apply in a separate checkout at the exact upstream commit and run
 `cargo test --locked --lib jayflow_reply` followed by a Windows executable
 build. CI tests the patch in a disposable runner, no model keys or user
 personal desktop. No public binary or automatic release.
+
+The Windows CI now also exercises a real native overlay HWND: display idle,
+apply a synthetic terminal answer, assert same visible native window grows
+without stealing foreground focus, verify the existing capture strategy
+(native exclusion or hidden fallback), restore, and remove reply. This is
+actual window presentation evidence, not a claim that a model ran or that
+the captured desktop was shown; screenshots are deliberately not taken.

@@ -46,7 +46,26 @@ jobs:
         working-directory: engine
         env:
           JAYFLOW_HUD_PREVIEW_DIR: ${{ github.workspace }}/hud-previews
-        run: cargo test --locked --lib jayflow_reply
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'jayflow-hud-fixture.ps1'
+          @'
+          Add-Type -AssemblyName System.Windows.Forms
+          $form = New-Object Windows.Forms.Form
+          $form.Text = 'JayFlow Synthetic HUD Foreground'
+          $form.TopMost = $true
+          $form.Add_Shown({$form.Activate()})
+          [void]$form.ShowDialog()
+          '@ | Set-Content -LiteralPath $fixture
+          $process = Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-STA','-File',('"' + $fixture + '"')) -WindowStyle Hidden -PassThru
+          try {
+            Start-Sleep -Seconds 3
+            cargo test --locked --lib jayflow_reply -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw 'Native HUD or renderer test failed' }
+          } finally {
+            if (!$process.HasExited) { Stop-Process -Id $process.Id }
+            Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-renderer-synthetic-previews
