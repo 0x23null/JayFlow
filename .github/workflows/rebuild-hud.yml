@@ -140,7 +140,7 @@ jobs:
         shell: pwsh
         run: |
           $failed = $false
-          foreach($case in @('unique','duplicate','disabled','hidden','missing')) {
+          foreach($case in @('unique','duplicate','disabled','hidden','missing','dry_run','guide','destructive_stop')) {
             python jayflow/rebuild/deskdive/named_button_fixture_smoke.py engine/target/debug/deskdive.exe $case
             if($LASTEXITCODE -ne 0) { $failed = $true }
           }

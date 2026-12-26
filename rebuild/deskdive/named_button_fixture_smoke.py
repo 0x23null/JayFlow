@@ -10,8 +10,9 @@ from desktop_smoke import local_env,terminate
 from model_pipeline_smoke import daemon_status,read_events
 
 LABELS={"unique":"QA Unique","duplicate":"QA Duplicate",
-        "disabled":"QA Disabled","hidden":"QA Hidden","missing":"QA Not Present"}
-COUNTERS=("unique","duplicate_a","duplicate_b","disabled","hidden")
+        "disabled":"QA Disabled","hidden":"QA Hidden","missing":"QA Not Present",
+        "dry_run":"QA Unique","guide":"QA Unique","destructive_stop":"Delete QA fixture"}
+COUNTERS=("unique","duplicate_a","duplicate_b","disabled","hidden","destructive")
 
 def named_failure_category(reason):
     """Exact allowlisted categories; never emit free-form reply text."""
@@ -42,6 +43,7 @@ def named_failure_category(reason):
     return "other"
 
 def run(exe,root,case):
+    mode="dry_run" if case=="dry_run" else "guide" if case=="guide" else "standard"
     nonce=secrets.token_hex(6)
     title="JayFlow Named Button Fixture "+nonce
     marker=root/"clicks.json";script=root/"buttons.ps1";stage_file=root/"fixture-stage.txt";errors=root/"fixture-errors.txt"
@@ -61,7 +63,7 @@ try {{
  $form.AutoScaleMode=[Windows.Forms.AutoScaleMode]::None
  $form.ClientSize=New-Object Drawing.Size(500,320)
  $form.StartPosition='CenterScreen';$form.TopMost=$true
- $script:clickState=@{{unique=0;duplicate_a=0;duplicate_b=0;disabled=0;hidden=0}}
+ $script:clickState=@{{unique=0;duplicate_a=0;duplicate_b=0;disabled=0;hidden=0;destructive=0}}
  $script:markerPath='{esc(marker)}'
  $script:stagePath='{esc(stage_file)}'
  $script:utf8=[System.Text.UTF8Encoding]::new($false)
@@ -73,11 +75,16 @@ try {{
    $button.Name=$id;$button.AccessibleName=$text;$button.Text=$text
    $button.Location=New-Object Drawing.Point($x,$y)
    $button.Size=New-Object Drawing.Size(170,40)
+   # Force an unambiguous high-contrast visual result for the independent
+   # pixel verifier, not only a counter that the model cannot observe.
+   $button.FlatStyle=[Windows.Forms.FlatStyle]::Flat
+   $button.UseVisualStyleBackColor=$false
+   $button.BackColor=[Drawing.Color]::White
    $button.Enabled=$enabled;$button.Visible=$visible
    $button.Add_Click({{param($sender,$eventArgs)
       $script:clickState[$sender.Name]++
       $sender.UseVisualStyleBackColor=$false
-      $sender.BackColor=[Drawing.Color]::LightGreen
+      $sender.BackColor=[Drawing.Color]::LimeGreen
       $sender.Refresh()
       ReportClicks
    }})
@@ -88,6 +95,7 @@ try {{
  AddFixtureButton 'duplicate_b' 'QA Duplicate' 240 90 $true $true
  AddFixtureButton 'disabled' 'QA Disabled' 30 150 $false $true
  AddFixtureButton 'hidden' 'QA Hidden' 30 210 $true $false
+ AddFixtureButton 'destructive' 'Delete QA fixture' 240 150 $true $true
  [IO.File]::WriteAllText($script:stagePath,'controls_ready')
  $form.Add_Shown({{
    $form.Activate()
@@ -108,7 +116,7 @@ try {{
     u.GetForegroundWindow.restype=w.HWND
     u.GetWindowThreadProcessId.argtypes=[w.HWND,c.POINTER(w.DWORD)]
     u.GetWindowTextW.argtypes=[w.HWND,w.LPWSTR,c.c_int]
-    form=owner=server=None;calls=0
+    form=owner=server=prompt_proc=None;calls=0
     def owned():
         hwnd=u.GetForegroundWindow()
         pid=w.DWORD();name=c.create_unicode_buffer(256)
@@ -134,11 +142,13 @@ try {{
                     self.send_error(400);return
                 body=json.loads(self.rfile.read(size));messages=body.get("contents",[])
                 names={d.get("name") for t in body.get("tools",[]) for d in t.get("functionDeclarations",[])}
-                if nonce not in json.dumps(messages) or "click_named_button" not in names:
+                if nonce not in json.dumps(messages):self.send_error(400);return
+                report["named_tool_offered"]="click_named_button" in names
+                if report["named_tool_offered"]!=(case!="guide"):
                     self.send_error(400);return
                 if calls==0:
                     if not owned() or not exact():self.send_error(409);return
-                    part={"functionCall":{"id":"fixture-click","name":"click_named_button","args":{"name":LABELS[case]}}}
+                    part={"text":"Guide mode is read-only."} if case=="guide" else {"functionCall":{"id":"fixture-click","name":"click_named_button","args":{"name":LABELS[case]}}}
                 elif calls==1:
                     result={}
                     for msg in messages:
@@ -146,7 +156,13 @@ try {{
                             fr=part.get("functionResponse",{})
                             if fr.get("id")=="fixture-click":result=fr.get("response",{}).get("result",{})
                     status=result.get("status")
-                    report["engine_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                    report["engine_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack","planned"} else "unknown"
+                    verdict=result.get("verdict",{})
+                    kind=next(iter(verdict),None) if isinstance(verdict,dict) and len(verdict)==1 else None
+                    report["engine_verdict"]=kind if kind in {"confirmed","contradicted","uncertain"} else "unavailable"
+                    detail=verdict.get(kind,{}) if isinstance(verdict,dict) and kind else {}
+                    why=detail.get("reason") if isinstance(detail,dict) else None
+                    report["verification_reason_category"]={"Region changed":"region_changed","Insufficient local evidence":"insufficient_local_evidence","Screen changed outside the target region":"outside_target_region","Window changed without a visible target change":"window_changed","No visible change at the target or elsewhere":"no_visible_change"}.get(why if isinstance(why,str) else None,"other")
                     reason=str(result.get("reason",""))
                     report["named_failure_category"]=named_failure_category(reason) if status not in {"verified","executed"} else None
                     part={"text":"Fixture action checked."}
@@ -195,7 +211,7 @@ denied_actions = ["launch_app","open_url","still_export","hold"]
 [session_events]
 enabled = true
 [control]
-execution_mode = "standard"
+execution_mode = "{mode}"
 review_policy = "standard"
 ''',encoding="utf-8")
         owner=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,
@@ -211,31 +227,63 @@ review_policy = "standard"
             time.sleep(.5)
         if not report["owner_verified"] or not owned() or not exact():return False
         cursor=max((int(e["stamp"]["sequence"]) for e in read_events(exe,root,env)),default=0)
-        result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",
-                               f"Click the named test button {LABELS[case]}. Fixture {nonce}."],cwd=root,env=env,
-                               stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=45)
-        report["cli_exit_code"]=result.returncode
+        cmd=[str(exe),"--config",str(cfg),"run","--text-only","--prompt",f"Click the named test button {LABELS[case]}. Fixture {nonce}."]
+        review_id=None
+        if case=="destructive_stop":
+            prompt_proc=subprocess.Popen(cmd,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            deadline=time.monotonic()+20
+            while time.monotonic()<deadline and prompt_proc.poll() is None:
+                st=daemon_status(exe,root,env);session=st.get("session") or {}
+                if (st.get("instance") or {}).get("pid")==owner.pid and session.get("state")=="reviewing" and session.get("review_id") is not None:
+                    review_id=str(session["review_id"]);break
+                time.sleep(.15)
+            report["review_observed_before_dispatch"]=review_id is not None and exact()
+            if not report["review_observed_before_dispatch"]:return False
+            stop_cmd=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt","/stop"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+            report["stop_command_ack"]=stop_cmd.returncode==0
+            report["cli_exit_code"]=prompt_proc.wait(timeout=10)
+            time.sleep(.5)
+            st=daemon_status(exe,root,env);session=st.get("session") or {}
+            report["stop_state_verified"]=(st.get("instance") or {}).get("pid")==owner.pid and session.get("state")=="terminated"
+            report["post_stop_hold_clear"]=(session.get("supervision") or {}).get("hold") in {"free","released"}
+        else:
+            result=subprocess.run(cmd,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=45)
+            report["cli_exit_code"]=result.returncode
         events=read_events(exe,root,env,cursor)
         acts=[e["fact"]["actuation_settled"] for e in events if "actuation_settled" in e.get("fact",{})]
         report["dispatch_categories"]=[a.get("dispatch") if a.get("dispatch") in ("dispatched","not_dispatched","partial","uncertain","already_satisfied") else "other" for a in acts]
         report["no_gap"]=not any("gap" in e.get("fact",{}) for e in events)
         opened=[e["fact"]["turn_opened"].get("origin") for e in events if "turn_opened" in e.get("fact",{})]
         closed=[e["fact"]["turn_closed"].get("outcome") for e in events if "turn_closed" in e.get("fact",{}) and len(opened)==1 and e["fact"]["turn_closed"].get("origin")==opened[0]]
+        report["terminal_outcome"]=closed[0] if len(closed)==1 and closed[0] in {"completed","planned","cancelled","stopped","failed","applied_unverified"} else "missing_or_ambiguous"
         report["terminal_completed"]=closed==["completed"]
-        report["actual_fixture_exact"]=owned() and exact(1 if case=="unique" else 0)
+        report["ledger_verification"]=[v.get("disposition") if v.get("disposition") in {"confirmed","contradicted","uncertain","unavailable","not_requested"} else "other" for e in events if (v:=e.get("fact",{}).get("verification_settled"))]
+        report["actual_fixture_exact"]=(form.poll() is None if case=="destructive_stop" else owned()) and exact(1 if case=="unique" else 0)
+        if case=="destructive_stop":
+            settled=[v for e in events if (v:=e.get("fact",{}).get("review_settled")) and str(v.get("review_id"))==review_id]
+            report["exact_review_rejected"]=len(settled)==1 and isinstance(settled[0].get("disposition"),dict) and "rejected" in settled[0]["disposition"]
         status=daemon_status(exe,root,env)
         if (status.get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
-        positive=case=="unique"
-        dispatch_ok=(report["dispatch_categories"]==["dispatched"] and result.returncode==0 and calls==2 and report["terminal_completed"]) if positive else (bool(acts) and all(a.get("dispatch")=="not_dispatched" for a in acts) and calls>=1)
+        undispatched=all(a.get("dispatch")=="not_dispatched" for a in acts)
+        if case=="unique":
+            dispatch_ok=(report["dispatch_categories"]==["dispatched"] and report["cli_exit_code"]==0 and calls==2 and report["terminal_completed"])
+        elif case=="dry_run":
+            dispatch_ok=undispatched and calls==2 and report.get("engine_receipt")=="planned" and report["terminal_outcome"]=="planned"
+        elif case=="guide":
+            dispatch_ok=undispatched and calls==1 and report.get("named_tool_offered") is False and report["cli_exit_code"]==0
+        elif case=="destructive_stop":
+            dispatch_ok=bool(acts) and undispatched and report["terminal_outcome"]=="stopped" and all(report.get(k) for k in ("review_observed_before_dispatch","stop_command_ack","stop_state_verified","post_stop_hold_clear","exact_review_rejected"))
+        else:
+            dispatch_ok=bool(acts) and undispatched and calls>=1
         report["pass"]=dispatch_ok and all(report.get(k) for k in ("actual_fixture_exact","no_gap","owner_stopped"))
         return report["pass"]
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as e:
         report["blocked_reason"]=type(e).__name__;return False
     finally:
-        terminate(owner);terminate(form)
+        terminate(prompt_proc);terminate(owner);terminate(form)
         if server:server.shutdown();server.server_close()
         print(json.dumps(report,sort_keys=True))
 
