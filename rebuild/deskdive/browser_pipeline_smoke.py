@@ -1,0 +1,550 @@
+"""Real Windows browser navigation via a scripted Gemini native intent.
+
+Only a loopback URL with a generated nonce, no external website or real key.
+Success needs the actual HTTP request AND visible browser title containing the
+nonce on an independently verified browser process, plus clean owned Stop.
+A registered browser but failed navigation is a failure, not a stub success.
+"""
+import ctypes
+from ctypes import wintypes
+import http.server
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import winreg
+
+from desktop_smoke import local_env, terminate
+from model_pipeline_smoke import daemon_status
+from paint_pipeline_smoke import bitmap, Surface, locate, ink
+
+
+def browser_registered():
+    for hive,path in (
+        (winreg.HKEY_CURRENT_USER,r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice"),
+        (winreg.HKEY_CLASSES_ROOT,r"http\shell\open\command"),
+    ):
+        try:
+            with winreg.OpenKey(hive,path) as k:
+                value=winreg.QueryValueEx(k,"ProgId" if hive==winreg.HKEY_CURRENT_USER else "")[0]
+                if isinstance(value,str) and value.strip():return True
+        except OSError:pass
+    return False
+
+
+BROWSER_NAMES={"msedge.exe","chrome.exe","firefox.exe","iexplore.exe","brave.exe","opera.exe","vivaldi.exe"}
+
+
+def browser_window_image(hwnd):
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    k=ctypes.WinDLL("kernel32",use_last_error=True)
+    u.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
+    k.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+    k.OpenProcess.restype=wintypes.HANDLE
+    k.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+    k.QueryFullProcessImageNameW.restype=wintypes.BOOL
+    k.CloseHandle.argtypes=[wintypes.HANDLE]
+    pid=wintypes.DWORD()
+    if not u.GetWindowThreadProcessId(hwnd,ctypes.byref(pid)):return None
+    proc=k.OpenProcess(0x1000,False,pid)
+    if not proc:return None
+    try:
+        path=ctypes.create_unicode_buffer(32768);length=wintypes.DWORD(len(path))
+        if not k.QueryFullProcessImageNameW(proc,0,path,ctypes.byref(length)):return None
+        return (pid.value, Path(path.value)) if Path(path.value).name.lower() in BROWSER_NAMES else None
+    finally:
+        k.CloseHandle(proc)
+
+
+def browser_window_pid(hwnd):
+    image=browser_window_image(hwnd)
+    return image[0] if image else None
+
+
+def warm_chromium_preflight(url,root):
+    """Only in the disposable CI warm setup, retry the existing registered
+    browser if its exact image is a conventional installed Edge/Chrome.
+    No profile changes or browser launch after sending the actual prompt."""
+    current=foreground_browser_identity()
+    if not current:return False
+    image=browser_window_image(current[0])
+    if not image or image[0]!=current[1]:return False
+    names=(("Microsoft","Edge","Application","msedge.exe"),
+           ("Google","Chrome","Application","chrome.exe"))
+    allowed={os.path.normcase(os.path.normpath(os.path.join(os.environ[k],*parts)))
+             for k in ("ProgramFiles","ProgramFiles(x86)") if k in os.environ
+             for parts in names}
+    path=image[1]
+    if os.path.normcase(os.path.normpath(str(path))) not in allowed or not path.is_file():return False
+    try:
+        subprocess.Popen([str(path),"--no-first-run","--no-default-browser-check","--new-window",url],
+                         cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        return True
+    except OSError:return False
+
+
+def uia_visible_marker(hwnd,marker):
+    """Read-only exact marker in a foreground browser. No raw UI tree,
+    titles, address bar contents or screenshots are returned or logged."""
+    if not all(c.isalnum() or c==" " for c in marker):return False
+    script=f"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new({int(hwnd)}))
+$name=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'{marker}')
+$off=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::IsOffscreenProperty,$false)
+foreach($type in @([System.Windows.Automation.ControlType]::Document,[System.Windows.Automation.ControlType]::Text,[System.Windows.Automation.ControlType]::TabItem)){{
+ $control=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$type)
+ $match=[System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$off,$control))
+ $el=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$match)
+ if($null -eq $el){{continue}}
+ $bounds=$el.Current.BoundingRectangle
+ $rootBounds=$root.Current.BoundingRectangle
+ if($bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0 -or $rootBounds.IsEmpty -or -not $bounds.IntersectsWith($rootBounds)){{continue}}
+ if($type -eq [System.Windows.Automation.ControlType]::TabItem){{
+  $pattern=$null
+  if(-not $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern) -or -not $pattern.Current.IsSelected){{continue}}
+ }}
+ [Console]::Write('1')
+ exit 0
+}}
+[Console]::Write('0')
+"""
+    try:
+        result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
+                              stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                              timeout=3,encoding="utf-8",errors="replace")
+        return result.returncode==0 and result.stdout.strip()=="1"
+    except (OSError,subprocess.TimeoutExpired):
+        return False
+
+
+def foreground_browser_identity():
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetForegroundWindow.restype=wintypes.HWND
+    hwnd=u.GetForegroundWindow()
+    pid=browser_window_pid(hwnd) if hwnd else None
+    return (hwnd,pid) if pid else None
+
+
+def browser_pid(nonce,stage=False):
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetForegroundWindow.restype=wintypes.HWND
+    u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+    hwnd=u.GetForegroundWindow()
+    if not hwnd:return None
+    pid=browser_window_pid(hwnd)
+    if not pid:return None
+    marker=("JayFlow Staging Page " if stage else "JayFlow Local Page ")+nonce
+    title=ctypes.create_unicode_buffer(512)
+    u.GetWindowTextW(hwnd,title,len(title))
+    if marker not in title.value and not uia_visible_marker(hwnd,marker):
+        return None
+    # Recheck foreground after bounded read. A background tab is not proof.
+    if u.GetForegroundWindow()!=hwnd or browser_window_pid(hwnd)!=pid:return None
+    return pid
+
+
+def browser_already_visible():
+    # Only process identity + window visibility, no unrelated titles or
+    # contents. Never close any pre-existing window to manufacture a cold run.
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    callback=ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
+    u.EnumWindows.argtypes=[callback,wintypes.LPARAM]
+    u.IsWindowVisible.argtypes=[wintypes.HWND]
+    found=False
+    @callback
+    def cb(hwnd,_):
+        nonlocal found
+        if u.IsWindowVisible(hwnd) and browser_window_pid(hwnd):
+            found=True
+            return False
+        return True
+    ok=u.EnumWindows(cb,0)
+    # Enumeration failure without a verified result is not cold evidence.
+    return found if (ok or found) else None
+
+
+def visible_marker_windows(nonce,stage=False):
+    """Only return windows uniquely attributable to this synthetic page.
+    Full window title stays inside the disposable model stub for exact focus."""
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+    cb_type=ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
+    u.EnumWindows.argtypes=[cb_type,wintypes.LPARAM]
+    u.IsWindowVisible.argtypes=[wintypes.HWND]
+    marker=("JayFlow Staging Page " if stage else "JayFlow Local Page ")+nonce
+    matches=[]
+    @cb_type
+    def cb(hwnd,_):
+        if u.IsWindowVisible(hwnd):
+            title=ctypes.create_unicode_buffer(512)
+            n=u.GetWindowTextW(hwnd,title,len(title))
+            if 0<n<len(title)-1 and marker in title.value:
+                pid=browser_window_pid(hwnd)
+                if pid:matches.append((hwnd,pid,title.value))
+        return True
+    return matches if u.EnumWindows(cb,0) else []
+
+
+def target_visibility(nonce):
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetForegroundWindow.restype=wintypes.HWND
+    u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+    fg=u.GetForegroundWindow()
+    categories=[];facts={}
+    if fg and browser_window_pid(fg):
+        title=ctypes.create_unicode_buffer(512)
+        u.GetWindowTextW(fg,title,len(title))
+        lower=title.value.lower()
+        image=browser_window_image(fg)
+        wclass=ctypes.create_unicode_buffer(256)
+        u.GetClassNameW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+        u.IsWindowVisible.argtypes=[wintypes.HWND]
+        u.GetClassNameW(fg,wclass,len(wclass))
+        facts={"browser_foreground_image": image[1].name.lower() if image else "unknown",
+               "browser_foreground_title_empty":not bool(title.value),
+               "browser_foreground_visible":bool(u.IsWindowVisible(fg)),
+               "browser_foreground_class":wclass.value if wclass.value in
+                   {"Chrome_WidgetWin_1","Chrome_WidgetWin_0","MozillaWindowClass","IEFrame"} else "other"}
+        categories=[k for k in ("welcome","sign in","new tab","set up","restore","privacy","access denied","can't reach","127.0.0.1","localhost","microsoft edge","chrome") if k in lower]
+    return {"marker_any_visible_browser_title":bool(visible_marker_windows(nonce)),
+            "any_browser_foreground":bool(fg and browser_window_pid(fg)),
+            "foreground_title_categories":categories,**facts}
+
+
+def prepare_warm_focus(nonce):
+    # Test setup only: the warm case explicitly requires an existing,
+    # foreground browser. No harness activation is permitted after prompt.
+    matches=visible_marker_windows(nonce,stage=True)
+    if len(matches)!=1:return False
+    hwnd,pid,_=matches[0]
+    if browser_window_pid(hwnd)!=pid:return False
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.SetForegroundWindow.argtypes=[wintypes.HWND]
+    u.SetForegroundWindow.restype=wintypes.BOOL
+    return bool(u.SetForegroundWindow(hwnd))
+
+
+def run(exe,root,warm):
+    report={"scope":"actual_windows_browser_loopback_with_scripted_native_intent",
+            "start_state":"warm_existing_browser" if warm else "cold_no_visible_browser",
+            "real_model_test":"NOT_RUN","browser_registered":browser_registered(),
+            "fixture_ready":False,"owner_verified":False,"owner_stopped":False,
+            "page_requested":False,"browser_marker_verified":False,"prompt_completed":False}
+    env=local_env(root)
+    nonce=secrets.token_hex(8);title="JayFlow Browser Fixture "+nonce
+    route="/test/"+nonce;staging_route="/staging/"+nonce
+    target_focus_route="/focus-target/"+nonce;staging_focus_route="/focus-staging/"+nonce
+    target_dom_route="/dom-target/"+nonce;staging_dom_route="/dom-staging/"+nonce
+    focus_beacons={"target":None,"staging":None}
+    evidence_lock=threading.Lock()
+    got_page=threading.Event();got_staging=threading.Event()
+    owner=fixture=server=None;stage=0;target=None;staging_pid=None
+    started_at=None;page_received_at=None;surface=None;focus_pid=None
+    lock=threading.Lock()
+
+    def proven_page_pid(staging=False):
+        # A local, generated document reports focus only after exact title
+        # and heading are rendered, page visibility is visible, and JS sees
+        # document focus. Independently correlate the fresh beacon with the
+        # same real foreground browser HWND+PID at receipt and observation.
+        # A title/UIA marker remains the alternative independent oracle.
+        label="staging" if staging else "target"
+        with evidence_lock:
+            evidence=focus_beacons[label]
+        current=foreground_browser_identity()
+        if evidence and current==evidence[1] and time.monotonic()-evidence[0]<=1.5:
+            report[label+"_marker_proof"]="document_focus_beacon_and_os_foreground"
+            return current[1]
+        pid=browser_pid(nonce,stage=staging)
+        if pid:
+            report[label+"_marker_proof"]="native_title_or_uia"
+        return pid
+
+    def fixture_active():
+        if warm:
+            return bool(staging_pid and proven_page_pid(staging=True)==staging_pid and got_staging.is_set())
+        return bool(fixture and fixture.poll() is None and surface and surface.owned(fixture.pid,nonce))
+
+    class Local(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*_):pass
+        def do_GET(self):
+            nonlocal page_received_at
+            if self.path not in (route,staging_route,target_focus_route,staging_focus_route,target_dom_route,staging_dom_route):
+                self.send_error(404);return
+            # Only the generated page can reach its nonce-bearing local
+            # focus route; do not treat a model client as a browser.
+            ua=self.headers.get("User-Agent","")
+            if not any(s in ua for s in ("Chrome/","Firefox/","Edg/","MSIE","Trident/","Opera/")):
+                self.send_error(400);return
+            if self.path in (target_dom_route,staging_dom_route):
+                label="staging" if self.path==staging_dom_route else "target"
+                report[label+"_dom_loaded"]=True
+                self.send_response(204);self.send_header("Cache-Control","no-store")
+                self.end_headers();return
+            if self.path in (target_focus_route,staging_focus_route):
+                label="staging" if self.path==staging_focus_route else "target"
+                delivered=got_staging.is_set() if label=="staging" else got_page.is_set()
+                current=foreground_browser_identity()
+                report[label+"_focus_beacon_received"]=True
+                if delivered and current:
+                    with evidence_lock:
+                        focus_beacons[label]=(time.monotonic(),current)
+                    if label=="target":report["target_focus_beacon_observed"]=True
+                    else:report["staging_focus_beacon_observed"]=True
+                self.send_response(204);self.send_header("Cache-Control","no-store")
+                self.end_headers();return
+            is_staging=self.path==staging_route
+            heading="JayFlow Staging Page " if is_staging else "JayFlow Local Page "
+            marker=heading+nonce
+            evidence_route=staging_focus_route if is_staging else target_focus_route
+            dom_route=staging_dom_route if is_staging else target_dom_route
+            label="staging" if is_staging else "target"
+            dest=self.headers.get("Sec-Fetch-Dest","")
+            report[label+"_document_request"]=dest=="document"
+            report[label+"_prefetch_request"]="prefetch" in (self.headers.get("Sec-Purpose","")+" "+self.headers.get("Purpose","")).lower()
+            # Test-oracle script only; the model and desktop motor never get
+            # a scripting capability. No data beyond the nonce, no external
+            # accesses. Beacons stop after 50s, or when the page is not focused.
+            script=f"""<script>
+const expected={json.dumps(marker)}, path={json.dumps(evidence_route)};
+const until=Date.now()+50000;
+const loaded=()=>{{
+ const h=document.querySelector('h1');
+ if(document.title===expected && h && h.textContent===expected){{
+  fetch({json.dumps(dom_route)},{{cache:'no-store',credentials:'omit'}}).catch(()=>{{}});
+ }}
+}};
+addEventListener('load',loaded);
+function probe(){{
+ if(Date.now()>until){{clearInterval(timer);return;}}
+ const h=document.querySelector('h1');
+ if(document.visibilityState==='visible' && document.hasFocus() &&
+    document.title===expected && h && h.textContent===expected){{
+   fetch(path,{{cache:'no-store',credentials:'omit'}}).catch(()=>{{}});
+ }}
+}}
+const timer=setInterval(probe,300);
+addEventListener('focus',probe);
+addEventListener('visibilitychange',probe);
+probe();
+</script>"""
+            data=("<!doctype html><html lang='en'><head><meta charset='utf-8'><title>"+marker+
+                  "</title></head><body><h1>"+marker+"</h1><p>Disposable navigation fixture.</p>"+script+"</body></html>").encode()
+            self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
+            self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)))
+            self.end_headers();self.wfile.write(data)
+            if is_staging:
+                got_staging.set()
+            else:
+                # Staging cannot satisfy the distinct outcome URL.
+                if page_received_at is None:page_received_at=time.monotonic()
+                got_page.set()
+        def do_POST(self):
+            nonlocal stage,started_at,focus_pid
+            try:
+                size=int(self.headers.get("Content-Length","0"))
+                if self.path!="/v1beta/models/fixture-model:generateContent" or not 0<size<=12*1024*1024:
+                    self.send_error(400);return
+                body=json.loads(self.rfile.read(size));messages=body.get("contents",[])
+                tools=[d for t in body.get("tools",[]) for d in t.get("functionDeclarations",[])]
+                decl=next((d for d in tools if d.get("name")=="semantic_action"),{})
+                intents=decl.get("parameters",{}).get("properties",{}).get("intent",{}).get("enum",[])
+                if nonce not in json.dumps(messages) or "open_url" not in intents:
+                    self.send_error(400);return
+                with lock:
+                    if stage==0 and fixture_active():
+                        # No harness activation after the prompt. Current exact
+                        # foreground is the qualified browser/Paint fixture.
+                        if got_page.is_set():
+                            self.send_error(409);return
+                        started_at=time.monotonic()
+                        stage=1
+                        part={"functionCall":{"id":"browser-open","name":"semantic_action","args":{
+                            "intent":"open_url","target":target,"expected_effect":"Open the requested local test webpage"}}}
+                    elif stage==1:
+                        receipt={}
+                        for msg in messages:
+                            for p in msg.get("parts",[]):
+                                fr=p.get("functionResponse",{})
+                                if fr.get("id")=="browser-open":
+                                    receipt=fr.get("response",{}).get("result",{})
+                        status=receipt.get("status")
+                        verdict=receipt.get("verdict")
+                        kind=next(iter(verdict),None) if isinstance(verdict,dict) else None
+                        report["engine_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                        report["engine_verdict"]=kind if kind in {"confirmed","contradicted","uncertain"} else None
+                        if status not in {"verified","executed","applied_unverified"}:
+                            self.send_error(409);return
+                        # A native dispatch receipt alone is not page success.
+                        deadline=time.monotonic()+8
+                        while time.monotonic()<deadline:
+                            report["page_requested"]=got_page.is_set()
+                            pid=proven_page_pid()
+                            report["browser_marker_verified"]=bool(pid)
+                            report["reused_browser_pid"]=bool(warm and pid==staging_pid)
+                            if report["page_requested"] and report["browser_marker_verified"] and (not warm or report["reused_browser_pid"]):break
+                            time.sleep(.25)
+                        if report["page_requested"] and report["browser_marker_verified"] and (not warm or report["reused_browser_pid"]):
+                            stage=3;part={"text":"The local test webpage is open."}
+                        else:
+                            # Model-side recovery only: the requested page
+                            # exists in exactly one visible browser window,
+                            # but is not foreground. Ask the native engine
+                            # to focus that exact title, rather than stealing
+                            # focus inside the harness or claiming completion.
+                            matches=visible_marker_windows(nonce)
+                            if not report["page_requested"] or len(matches)!=1 or "focus_window" not in intents:
+                                self.send_error(409);return
+                            _,focus_pid,exact_title=matches[0]
+                            if warm and focus_pid!=staging_pid:
+                                self.send_error(409);return
+                            report["focus_recovery_requested"]=True
+                            stage=2;part={"functionCall":{"id":"browser-focus","name":"semantic_action","args":{
+                                "intent":"focus_window","target":exact_title,"expected_effect":"Focus the browser window containing the requested local page"}}}
+                    elif stage==2:
+                        receipt={}
+                        for msg in messages:
+                            for p in msg.get("parts",[]):
+                                fr=p.get("functionResponse",{})
+                                if fr.get("id")=="browser-focus":
+                                    receipt=fr.get("response",{}).get("result",{})
+                        status=receipt.get("status")
+                        verdict=receipt.get("verdict")
+                        kind=next(iter(verdict),None) if isinstance(verdict,dict) else None
+                        report["focus_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                        report["focus_verdict"]=kind if kind in {"confirmed","contradicted","uncertain"} else None
+                        if status not in {"verified","executed","applied_unverified"}:
+                            self.send_error(409);return
+                        deadline=time.monotonic()+8
+                        while time.monotonic()<deadline:
+                            pid=proven_page_pid()
+                            if pid and pid==focus_pid and (not warm or pid==staging_pid):
+                                report["focus_recovery_verified"]=True
+                                report["browser_marker_verified"]=True
+                                report["reused_browser_pid"]=bool(warm and pid==staging_pid)
+                                break
+                            time.sleep(.25)
+                        if not report.get("focus_recovery_verified"):
+                            self.send_error(409);return
+                        stage=3;part={"text":"The requested local page is open and focused."}
+                    else:
+                        self.send_error(409);return
+                    data=json.dumps({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]}).encode()
+                self.send_response(200);self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+            except (OSError,ValueError,TypeError,AttributeError,KeyError):
+                self.send_error(400)
+    try:
+        if not report["browser_registered"]:
+            report["blocked_reason"]="no_registered_http_handler";return True
+        server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Local)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        endpoint=f"http://127.0.0.1:{server.server_address[1]}"
+        target=endpoint+route
+        if warm:
+            # A verified warm browser is test setup, not a successful target
+            # action. The distinct target route has never been requested.
+            os.startfile(endpoint+staging_route)
+            deadline=time.monotonic()+30;activation_attempted=False;retry_attempted=False;retry_at=time.monotonic()+8
+            while time.monotonic()<deadline:
+                staging_pid=proven_page_pid(staging=True)
+                if not staging_pid and got_staging.is_set() and not activation_attempted and visible_marker_windows(nonce,stage=True):
+                    activation_attempted=True
+                    report["staging_focus_attempted"]=True
+                    report["staging_focus_ack"]=prepare_warm_focus(nonce)
+                if not staging_pid and not retry_attempted and time.monotonic()>=retry_at:
+                    retry_attempted=True
+                    report["warm_direct_preflight_retried"]=warm_chromium_preflight(endpoint+staging_route,root)
+                if staging_pid and got_staging.is_set() and not got_page.is_set():
+                    report["fixture_ready"]=True;break
+                time.sleep(.25)
+            report["staging_get"]=got_staging.is_set()
+            report["staging_browser_marker"]=bool(staging_pid)
+            if not report["fixture_ready"]:
+                report["blocked_reason"]="warm_browser_preflight_unavailable"
+                report.update(target_visibility(nonce))
+                return True
+        else:
+            prior=browser_already_visible()
+            report["prior_visible_browser"]=prior
+            if prior is not False:
+                report["blocked_reason"]="cold_browser_precondition_unavailable"
+                return True
+            # Reuse the real Paint fixture already verified on this runner,
+            # instead of relying on a fresh PowerShell window taking focus.
+            paint_exe=Path(os.environ["SystemRoot"])/"System32"/"mspaint.exe"
+            if not paint_exe.is_file():
+                report["blocked_reason"]="cold_paint_unavailable"
+                return True
+            doc=root/(nonce+".bmp");bitmap(doc);surface=Surface()
+            fixture=subprocess.Popen([str(paint_exe),str(doc)],cwd=root,env=env,
+                                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            for _ in range(40):
+                if fixture.poll() is not None:break
+                frame=surface.capture(fixture.pid,nonce)
+                geometry=locate(frame) if frame else None
+                if geometry and ink(frame,geometry)==[0,0,0,0] and fixture_active():
+                    report["fixture_ready"]=True;break
+                time.sleep(.5)
+            if not report["fixture_ready"]:
+                report["blocked_reason"]="cold_owned_paint_unavailable"
+                return True
+        cfg=root/"stub.toml"
+        cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "gemini-http"\nendpoint = "{endpoint}/v1beta"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
+        owner=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,
+                              stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(40):
+            if owner.poll() is not None:break
+            try:
+                status=daemon_status(exe,root,env);sup=(status.get("session") or {}).get("supervision") or {}
+                report["owner_verified"]=(status.get("instance") or {}).get("pid")==owner.pid and sup.get("hud_visible") is True and (sup.get("review") or {}).get("review_policy")=="standard"
+                if report["owner_verified"]:break
+            except (OSError,ValueError,subprocess.TimeoutExpired):pass
+            time.sleep(.5)
+        if not report["owner_verified"] or not fixture_active():
+            report["blocked_reason"]="owner_or_foreground_unavailable"
+            return False
+        result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only",
+                               "--prompt",f"Hãy mở trang kiểm thử tại {target}. Fixture {nonce}."],
+                              cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
+        report["cli_exit_code"]=result.returncode
+        report["page_requested"]=got_page.is_set()
+        final_pid=proven_page_pid()
+        report["browser_marker_verified"]=bool(final_pid)
+        report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
+        report.update(target_visibility(nonce))
+        if started_at is not None and page_received_at is not None and page_received_at>=started_at:
+            report["first_effect_ms"]=round((page_received_at-started_at)*1000)
+        report["prompt_completed"]=result.returncode==0 and stage==3
+        status=daemon_status(exe,root,env)
+        if (status.get("instance") or {}).get("pid")==owner.pid:
+            stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+            if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
+        return all(report[k] for k in ("page_requested","browser_marker_verified","prompt_completed","owner_stopped")) and (not warm or report["reused_browser_pid"])
+    except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
+        report["blocked_reason"]=type(exc).__name__
+        return not report["fixture_ready"]
+    finally:
+        terminate(owner);terminate(fixture)
+        if server:server.shutdown();server.server_close()
+        # The browser may use an existing process; never kill/close it by name.
+        # The disposable hosted runner itself is discarded after this last test.
+        report["browser_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
+            "VERIFIED_WITH_SCRIPTED_STUB" if all(report[k] for k in ("page_requested","browser_marker_verified","prompt_completed","owner_stopped")) and (not warm or report.get("reused_browser_pid")) else "FAIL")
+        print(json.dumps(report,sort_keys=True))
+
+
+if __name__=="__main__":
+    if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
+        raise SystemExit("Disposable Windows CI only.")
+    with tempfile.TemporaryDirectory(prefix="jayflow-browser-",ignore_cleanup_errors=True) as folder:
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),warm="--cold" not in sys.argv[2:]):raise SystemExit(2)

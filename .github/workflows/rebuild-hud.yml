@@ -11,6 +11,8 @@ jobs:
   windows-native-build:
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      baseline_ready: ${{ steps.baseline.outputs.ready }}
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -87,6 +89,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Semantic intent test failed' }
           cargo test --locked --lib --features jayflow-desktop jayflow_vietnamese_explicit -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Vietnamese shortcut test failed' }
+      - name: Ensure Stop and cancellation dominate earlier unverified action outcomes
+        working-directory: engine
+        run: cargo test --locked --lib --features jayflow-desktop jayflow_terminal_stop_and_cancel -- --test-threads=1
       - name: Build actual Windows native executable with desktop setup (not released)
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive
@@ -98,6 +103,10 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/model_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Verify actual Stop cancels a pending provider response and reports stopped
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/model_pipeline_smoke.py engine/target/debug/deskdive.exe --interrupt
       - name: Verify model-stub native cross-window focus and input
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
@@ -110,12 +119,46 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --gemini-grid
+      - name: Verify actual native ink through OpenAI Responses wire (local stub)
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --responses
+      - name: Verify actual native ink through Anthropic Messages wire (local stub)
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/draw_pipeline_smoke.py engine/target/debug/deskdive.exe --anthropic
       - name: Probe actual Microsoft Paint drawing (scripted wire; BLOCKED if Paint unavailable)
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/paint_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Probe actual Notepad Unicode two-step input
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/notepad_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Record baseline native tests complete (browser gate still separate)
+        id: baseline
+        shell: pwsh
+        run: '"ready=true" >> $env:GITHUB_OUTPUT'
+      - name: Probe actual Calculator result 25 + 17 = 42 (BLOCKED if native controls unavailable)
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/calculator_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Check cold and warm native browser routes separately (BLOCKED if preflight unavailable)
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        shell: pwsh
+        run: |
+          python jayflow/rebuild/deskdive/browser_pipeline_smoke.py engine/target/debug/deskdive.exe --cold
+          $cold = $LASTEXITCODE
+          python jayflow/rebuild/deskdive/browser_pipeline_smoke.py engine/target/debug/deskdive.exe --warm
+          $warm = $LASTEXITCODE
+          if ($cold -ne 0 -or $warm -ne 0) { throw 'A qualified browser task failed' }
   optimized-portable-size:
     needs: windows-native-build
+    # Size/portable evidence remains useful if a qualified browser goal fails.
+    # The overall workflow still fails; do not treat this as release approval.
+    if: ${{ always() && needs.windows-native-build.outputs.baseline_ready == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:

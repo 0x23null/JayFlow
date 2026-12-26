@@ -420,10 +420,57 @@ index c8c7215..c490d24 100644
      async fn confirmed_release_reconciles_only_its_step_and_preserves_published_receipt() {
          let mut owner = test_owner();
 diff --git a/src/control/owner/session.rs b/src/control/owner/session.rs
-index 6a7beb0..df7e081 100644
+index 6a7beb0..2c70301 100644
 --- a/src/control/owner/session.rs
 +++ b/src/control/owner/session.rs
-@@ -117,6 +117,26 @@ impl Owner {
+@@ -33,6 +33,46 @@ impl<T: std::fmt::Display> From<T> for ErrorReport<'_> {
+     }
+ }
+ 
++// Explicit local Stop and cancellation remain the terminal command outcome,
++// even if an earlier action landed without verification. Partial action
++// evidence stays in the step ledger; it must not mask a later interruption.
++fn merge_command_outcome(current: &mut CommandOutcome, outcome: CommandOutcome) {
++    match (*current, outcome) {
++        (CommandOutcome::Stopped, _) => {}
++        (_, CommandOutcome::Stopped) => *current = outcome,
++        (CommandOutcome::Cancelled, _) => {}
++        (_, CommandOutcome::Cancelled) => *current = outcome,
++        (CommandOutcome::AppliedUnverified, _) => {}
++        (_, CommandOutcome::AppliedUnverified) => *current = outcome,
++        (CommandOutcome::Failed, _) => {}
++        (_, CommandOutcome::Completed) => {}
++        _ => *current = outcome,
++    }
++}
++
++#[test]
++fn jayflow_terminal_stop_and_cancel_dominate_prior_unverified_work() {
++    use CommandOutcome::*;
++    for (before, after, expected) in [
++        (Completed, Stopped, Stopped),
++        (AppliedUnverified, Stopped, Stopped),
++        (Stopped, AppliedUnverified, Stopped),
++        (Stopped, Completed, Stopped),
++        (Failed, Stopped, Stopped),
++        (AppliedUnverified, Cancelled, Cancelled),
++        (Cancelled, AppliedUnverified, Cancelled),
++        (Cancelled, Completed, Cancelled),
++        (Cancelled, Stopped, Stopped),
++        (Stopped, Cancelled, Stopped),
++        (Failed, Completed, Failed),
++        (AppliedUnverified, Completed, AppliedUnverified),
++    ] {
++        let mut actual = before;
++        merge_command_outcome(&mut actual, after);
++        assert_eq!(actual, expected);
++    }
++}
++
+ impl Owner {
+     pub(super) fn provisional_origin(&self) -> ProvisionalOrigin {
+         ProvisionalOrigin {
+@@ -117,6 +157,26 @@ impl Owner {
          if self.draining_audio() {
              return true;
          }
@@ -450,7 +497,7 @@ index 6a7beb0..df7e081 100644
          self.retire_dialogue();
          let was_running = self.status.state == Running;
          if was_running {
-@@ -128,6 +148,13 @@ impl Owner {
+@@ -128,6 +188,13 @@ impl Owner {
              }
          }
          self.finish_command();
@@ -464,7 +511,7 @@ index 6a7beb0..df7e081 100644
          if was_running
              && let Err(error) = self
                  .overlay
-@@ -294,6 +321,7 @@ impl Owner {
+@@ -294,6 +361,7 @@ impl Owner {
          self.status.observation_id = None;
          self.review_observation = None;
          self.hud_command = None;
@@ -472,7 +519,7 @@ index 6a7beb0..df7e081 100644
          self.release_hold();
      }
  
-@@ -409,6 +437,7 @@ impl Owner {
+@@ -409,6 +477,7 @@ impl Owner {
          self.audio_queue.clear();
          self.clear_playback();
          self.hud_command = None;
@@ -480,7 +527,27 @@ index 6a7beb0..df7e081 100644
          self.instant_turn = false;
          self.takeover_until = None;
          self.remote.semantic = None;
-@@ -808,6 +837,7 @@ impl Owner {
+@@ -779,18 +848,7 @@ impl Owner {
+ 
+     // Successful stream completion cannot upgrade a failed or unverified action.
+     pub(super) fn record_outcome(&mut self, outcome: CommandOutcome) {
+-        fn merge(current: &mut CommandOutcome, outcome: CommandOutcome) {
+-            match (*current, outcome) {
+-                (CommandOutcome::AppliedUnverified, _) => {}
+-                (_, CommandOutcome::AppliedUnverified) => *current = outcome,
+-                (CommandOutcome::Stopped, _) => {}
+-                (_, CommandOutcome::Stopped) => *current = outcome,
+-                (CommandOutcome::Failed, _) => {}
+-                (_, CommandOutcome::Completed) => {}
+-                _ => *current = outcome,
+-            }
+-        }
+-        merge(&mut self.report.outcome, outcome);
++        merge_command_outcome(&mut self.report.outcome, outcome);
+     }
+ 
+     pub(super) fn begin_turn(&mut self) {
+@@ -808,6 +866,7 @@ impl Owner {
  
      pub(super) fn begin_turn_until(&mut self, deadline: Instant) {
          if self.turn.is_none() {
