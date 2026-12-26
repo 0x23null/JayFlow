@@ -70,6 +70,9 @@ jobs:
       - name: Check real Owner foreground reply projection with scripted internal Brain events
         working-directory: engine
         run: cargo test --locked --test hud_overlay_suite --features jayflow-desktop jayflow_reply_owner -- --test-threads=1
+      - name: Ensure uncertain native drag retains verdict but reconciles fresh released input
+        working-directory: engine
+        run: cargo test --locked --lib --features jayflow-desktop jayflow_uncertain_native_drag -- --test-threads=1
       - name: Build actual Windows native executable with desktop setup (not released)
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive

@@ -121,6 +121,28 @@ index ccd1b7c..b9b2bdd 100644
 +    AppConfig::from_toml_str(&text).map_err(|_| io::ErrorKind::InvalidData)?;
 +    credentials::replace(path, text.as_bytes())
 +}
+diff --git a/src/control/execution.rs b/src/control/execution.rs
+index 321c7f8..f5cd6df 100644
+--- a/src/control/execution.rs
++++ b/src/control/execution.rs
+@@ -184,6 +184,9 @@ pub(super) struct Progress {
+     pub received: Option<bool>,
+     pub application: Option<crate::surface::ApplicationDisposition>,
+     pub held: Option<HeldInputs>,
++    /// Most recent fully acknowledged native input edge, used only to prove
++    /// a later observation is a fresh reconciliation baseline.
++    pub last_completed_at: Option<Instant>,
+ }
+ 
+ pub(super) struct Attempt {
+@@ -234,6 +237,7 @@ impl Attempt {
+                 received: None,
+                 application: None,
+                 held: None,
++                last_completed_at: None,
+             }),
+         }
+     }
 diff --git a/src/control/owner.rs b/src/control/owner.rs
 index 98a82e6..cbeb5e6 100644
 --- a/src/control/owner.rs
@@ -175,6 +197,123 @@ index 98a82e6..cbeb5e6 100644
              review: Some(self.review_status()),
              handoff_stop_failed: self.handoff_stop_failed,
              annotations: self.annotations.clone(),
+diff --git a/src/control/owner/ledger.rs b/src/control/owner/ledger.rs
+index c8c7215..c490d24 100644
+--- a/src/control/owner/ledger.rs
++++ b/src/control/owner/ledger.rs
+@@ -392,6 +392,17 @@ impl Owner {
+             {
+                 Some(receipt.completed_at)
+             }
++            // A fully dispatched native action can have a genuinely fresh
++            // post-action frame without conclusive visual verification.
++            // Reconcile that exact frame, but retain the Uncertain verdict.
++            Ok(ResultMsg::Verified(Evidence {
++                verdict: Verdict::Uncertain { .. },
++                ..
++            })) if p.dispatch == DispatchDisposition::Dispatched
++                && self.binding.kind == SurfaceKind::Native =>
++            {
++                p.last_completed_at
++            }
+             _ => None,
+         };
+         let refreshed = self.held.clear()
+@@ -404,6 +415,15 @@ impl Owner {
+                     .is_some_and(|frame| {
+                         frame.captured_at >= at
+                             && self.reference(frame.observation_id) != evidence.dispatched_against
++                            && match result {
++                                Ok(ResultMsg::Verified(ev)) => {
++                                    evidence.dispatched_against.is_some()
++                                        && frame.observation_id == ev.observation_id
++                                        && self.reference(frame.observation_id)
++                                            == evidence.observed_after
++                                }
++                                _ => true,
++                            }
+                     })
+             });
+         let needs_observation = pending.needs_observation() && !refreshed;
+@@ -548,6 +568,78 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test(start_paused = true)]
++    async fn jayflow_uncertain_native_drag_reconciles_only_exact_fresh_released_post_frame() {
++        use VerificationDisposition as V;
++        for case in 0..4 {
++            let mut owner = test_owner();
++            owner.begin_turn();
++            let before = owner.desktop.observe(Default::default()).await.unwrap();
++            let id = before.observation_id;
++            owner.open_attempt(
++                &Destination::new(owner.proposal_origin()),
++                &Update::Ready(Action::Drag {
++                    from: crate::models::Target::Point(crate::desktop::NormPoint {
++                        x: 0.1,
++                        y: 0.2,
++                    }),
++                    to: crate::models::Target::Point(crate::desktop::NormPoint { x: 0.1, y: 0.3 }),
++                }),
++            );
++            let attempt = owner.attempt.as_ref().unwrap();
++            attempt.mark(
++                id,
++                if case == 3 {
++                    DispatchDisposition::Partial
++                } else {
++                    DispatchDisposition::Dispatched
++                },
++            );
++            tokio::time::advance(Duration::from_millis(1)).await;
++            {
++                let mut progress = attempt.progress.lock().unwrap();
++                progress.last_completed_at = Some(Instant::now());
++                progress.evidence.dispatched_against = owner.reference(id);
++                if case == 2 {
++                    progress.held = Some(HeldInputs {
++                        state: HeldInputState::ReleasePending,
++                        ..Default::default()
++                    });
++                }
++            }
++            tokio::time::advance(Duration::from_millis(1)).await;
++            let fresh = owner.desktop.observe(Default::default()).await.unwrap();
++            let observed = if case == 1 {
++                before.clone()
++            } else {
++                fresh.clone()
++            };
++            owner.last = Some(observed);
++            owner.settle_attempt(&Ok(ResultMsg::Verified(Evidence {
++                observation_id: fresh.observation_id,
++                verdict: Verdict::Uncertain {
++                    reason: "thin stroke".into(),
++                },
++                elapsed: Duration::from_millis(1),
++            })));
++            assert_eq!(
++                owner.context.tasks.last().unwrap().verification,
++                Some(V::Uncertain)
++            );
++            if case == 0 {
++                assert!(
++                    owner.reconcile_after.is_none(),
++                    "fresh exact released native post-frame should reconcile"
++                );
++            } else {
++                assert!(
++                    owner.reconcile_after.is_some(),
++                    "stale, held or partial dispatch must still require reconciliation"
++                );
++            }
++        }
++    }
++
+     #[tokio::test]
+     async fn confirmed_release_reconciles_only_its_step_and_preserves_published_receipt() {
+         let mut owner = test_owner();
 diff --git a/src/control/owner/session.rs b/src/control/owner/session.rs
 index 6a7beb0..df7e081 100644
 --- a/src/control/owner/session.rs
@@ -256,6 +395,22 @@ index c43122a..59b9356 100644
                  self.shell.hud_request = None;
                  self.shell.generation += 1;
                  self.shell.resume = None;
+diff --git a/src/control/work.rs b/src/control/work.rs
+index 34e1a81..d4af872 100644
+--- a/src/control/work.rs
++++ b/src/control/work.rs
+@@ -1235,7 +1235,10 @@ impl execution::Attempt {
+     fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
+         use DispatchDisposition::*;
+         match result {
+-            Ok(_) => self.mark(id, Dispatched),
++            Ok(receipt) => {
++                self.progress.lock().unwrap().last_completed_at = Some(receipt.completed_at);
++                self.mark(id, Dispatched);
++            }
+             Err(ControlError::Desktop(DesktopError::Preflight(code))) => {
+                 self.refuse(*code);
+                 if sent {
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
 index 0000000..338e1a0
