@@ -26,19 +26,51 @@ def run(exe, root, case):
     form=owner=server=prompt_proc=None
     geometry=None; previous_frame=None; stage=0
     lock=threading.Lock()
+    stable_snapshots={}
 
     def owned():
         if form is None or form.poll() is not None:return False
         return all(foreground(title, form.pid))
     def ink():
         return read_json(marker) or {}
-    def exact(n, drawn=None):
-        v=ink(); drawn=n if drawn is None else drawn
+    def snapshot_exact(v,n,drawn=None):
+        drawn=n if drawn is None else drawn
         endpoints=v.get("endpoints",[])
         return (v.get("down")==n and v.get("up")==n and v.get("moves",0)>=n
                 and v.get("ink")==[i<drawn for i in range(5)] and v.get("stray") is False
                 and len(endpoints)==n and all(len(e)==4 and all(abs(v-t)<=2 for v,t in zip(e,(*a,*b)))
                     for e,(a,b) in zip(endpoints,STROKES[:n])))
+    def exact(n,drawn=None):
+        return snapshot_exact(ink(),n,drawn)
+    def stable_exact(n,drawn,label):
+        # ReportInk writes a tiny JSON file in place. Only an unreadable
+        # intermediate snapshot may be retried; any valid contradictory
+        # count, endpoint or ink value is an immediate test failure.
+        deadline=time.monotonic()+1.0
+        previous=None
+        diag={"unreadable_samples":0,"stable":False,"valid_mismatch":False}
+        result[label]=diag
+        while time.monotonic()<deadline:
+            v=read_json(marker)
+            if v is None:
+                diag["unreadable_samples"]+=1;previous=None
+            elif not snapshot_exact(v,n,drawn):
+                diag["valid_mismatch"]=True
+                diag["down"]=v.get("down") if type(v.get("down")) is int else None
+                diag["up"]=v.get("up") if type(v.get("up")) is int else None
+                endpoints=v.get("endpoints")
+                diag["endpoint_count"]=len(endpoints) if isinstance(endpoints,list) else None
+                actual=v.get("ink")
+                diag["ink_count"]=sum(item is True for item in actual) if isinstance(actual,list) else None
+                return False
+            elif previous is not None:
+                diag["stable"]=v==previous
+                diag["valid_mismatch"]=v!=previous
+                if diag["stable"]:stable_snapshots[label]=v
+                return diag["stable"]
+            else:previous=v
+            time.sleep(.05)
+        return False
     def point(p):
         x,y=p; g=geometry
         if not (0<x<g["w"]-1 and 0<y<g["h"]-1): raise ValueError("outside fixture")
@@ -108,10 +140,20 @@ def run(exe, root, case):
                               stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(30):
             geometry=read_json(geom)
-            if owned() and exact(0) and geometry and geometry.get("monitors")==1 and geometry.get("w",0)>=400 and geometry.get("h",0)>=260:
+            title_exact,pid_exact=foreground(title,form.pid)
+            alive=form.poll() is None
+            marker_valid=read_json(marker) is not None
+            blank_exact=exact(0)
+            geometry_ok=bool(geometry and geometry.get("monitors")==1 and geometry.get("w",0)>=400 and geometry.get("h",0)>=260)
+            result["fixture_predicates"]={"process_alive":alive,"exact_foreground_title":title_exact,
+                "exact_foreground_pid":pid_exact,"marker_valid":marker_valid,
+                "blank_ink_exact":blank_exact,"geometry_valid":geometry is not None,"geometry_ok":geometry_ok}
+            if alive and title_exact and pid_exact and blank_exact and geometry_ok:
                 result["fixture_ready"]=True;break
             time.sleep(.5)
-        if not result["fixture_ready"]:raise RuntimeError("fixture blocked")
+        if not result["fixture_ready"]:
+            result["blocked_phase"]="fixture_preflight"
+            raise RuntimeError("fixture blocked")
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         cfg=root/"stub.toml"
@@ -145,7 +187,10 @@ enabled=true
                 if result["owner_verified"]:break
             except (OSError,ValueError,subprocess.TimeoutExpired):pass
             time.sleep(.5)
-        if not result["owner_verified"] or not owned() or not exact(0):raise RuntimeError("owner or fixture blocked")
+        result["owner_preflight"]={"owner_verified":result["owner_verified"],"fixture_foreground":owned(),"blank_exact":exact(0)}
+        if not all(result["owner_preflight"].values()):
+            result["blocked_phase"]="owner_preflight"
+            raise RuntimeError("owner or fixture blocked")
         cursor=max((int(e["stamp"]["sequence"]) for e in read_events(exe,root,env)),default=0)
         cmd=[str(exe),"--config",str(cfg),"run","--text-only","--prompt",f"Draw five lines on the synthetic canvas {title}."]
         review_id=None
@@ -179,11 +224,15 @@ enabled=true
         if case=="stop_review":
             settled=[e["fact"]["review_settled"] for e in events if "review_settled" in e.get("fact",{}) and str(e["fact"]["review_settled"].get("review_id"))==review_id]
             result["review_rejected"]=len(settled)==1 and "rejected" in settled[0].get("disposition",{})
-        result["fixture_exact"]=exact(5) if case=="positive" else exact(1,0) if case=="unconfirmed" else exact(0)
+        expected_n=5 if case=="positive" else 1 if case=="unconfirmed" else 0
+        expected_drawn=5 if case=="positive" else 0
+        result["fixture_exact"]=stable_exact(expected_n,expected_drawn,"terminal_snapshot")
         if (daemon_status(exe,root,env).get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0:result["owner_stopped"]=owner.wait(timeout=10)==0
-        result["no_late_input_after_shutdown"]=exact(5) if case=="positive" else exact(1,0) if case=="unconfirmed" else exact(0)
+        result["no_late_input_after_shutdown"]=(stable_exact(expected_n,expected_drawn,"shutdown_snapshot")
+            and "terminal_snapshot" in stable_snapshots
+            and stable_snapshots["terminal_snapshot"]==stable_snapshots["shutdown_snapshot"])
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as e:
         result["blocked_reason"]=type(e).__name__
     finally:
