@@ -176,6 +176,7 @@ if('{ident}' -ne ''){{
     $rb.IsEmpty -or -not $b.IntersectsWith($rb)){{throw 'unsupported button'}}
  $r.x=[int][Math]::Round($b.X+$b.Width/2)
  $r.y=[int][Math]::Round($b.Y+$b.Height/2)
+ $r.name=$el.Current.Name
  if(-not $rb.Contains([System.Windows.Point]::new($r.x,$r.y))){{throw 'button center outside calculator'}}
 }}
 [Console]::Write(($r|ConvertTo-Json -Compress))
@@ -190,7 +191,7 @@ if('{ident}' -ne ''){{
                     point=self.native_button(names[button])
                     if point:
                         self.read_reason="native_legacy_button_ok"
-                        return {**value,"x":point[0],"y":point[1]}
+                        return {**value,"x":point[0],"y":point[1],"name":point[2]}
                 self.read_reason="BUTTON_NOT_FOUND"
                 return None
             if result.returncode!=0 or not self.active():
@@ -233,7 +234,7 @@ if('{ident}' -ne ''){{
             rect=w.RECT()
             if u.GetWindowRect(hwnd,c.byref(rect)) and rect.right>rect.left and rect.bottom>rect.top:
                 x=(rect.left+rect.right)//2;y=(rect.top+rect.bottom)//2
-                if u.WindowFromPoint(w.POINT(x,y))==hwnd:found.append((x,y))
+                if u.WindowFromPoint(w.POINT(x,y))==hwnd:found.append((x,y,buf.value.replace("&","").strip()))
             return True
         u.EnumChildWindows(self.hwnd,cb,0)
         return found[0] if len(found)==1 and seen<=120 and self.active() else None
@@ -242,11 +243,12 @@ if('{ident}' -ne ''){{
         if self.handle:self.native.cleanup(self.handle);self.handle=None
 
 
-def run(exe,root,keys=False,launch_first=False):
+def run(exe,root,keys=False,launch_first=False,named=False):
+    if named and (keys or launch_first):raise ValueError("named route is separate")
     if launch_first and not keys:raise ValueError("launch-first uses keyboard route")
     env=local_env(root);nonce=secrets.token_hex(8)
     report={"scope":"actual_calculator_arithmetic_with_scripted_gemini_wire",
-            "route":"native_launch_then_keyboard" if launch_first else "native_keyboard" if keys else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
+            "route":"native_launch_then_keyboard" if launch_first else "native_keyboard" if keys else "native_named_button" if named else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
             "owner_verified":False,"owner_stopped":False,"steps":[],"prompt_completed":False}
     app=owner=server=calc=surface=paint=None;stage=0;lock=threading.Lock()
     launch_requested=False;launch_verified=False;launch_recovery=None
@@ -270,7 +272,7 @@ def run(exe,root,keys=False,launch_first=False):
                     self.send_error(400);return
                 body=json.loads(self.rfile.read(size));messages=body.get("contents",[])
                 tools=[d for t in body.get("tools",[]) for d in t.get("functionDeclarations",[])]
-                if nonce not in json.dumps(messages) or not any(d.get("name")==("key" if keys else "click") for d in tools):
+                if nonce not in json.dumps(messages) or not any(d.get("name")==("key" if keys else "click_named_button" if named else "click") for d in tools):
                     self.send_error(400);return
                 with lock:
                     initial=None
@@ -370,6 +372,11 @@ def run(exe,root,keys=False,launch_first=False):
                             # foreground Calculator; policy still evaluates
                             # printable keys and can stop. No generic Return.
                             part={"functionCall":{"id":f"calc-{stage}","name":"key","args":{"chord":[KEYS[stage-1]]}}}
+                        elif named:
+                            label=read.get("name")
+                            if not isinstance(label,str) or not 1<=len(label)<=80 or label.strip()!=label:
+                                report["named_label_unavailable"]=True;self.send_error(409);return
+                            part={"functionCall":{"id":f"calc-{stage}","name":"click_named_button","args":{"name":label}}}
                         else:
                             point=norm((read["x"],read["y"]))
                             part={"functionCall":{"id":f"calc-{stage}","name":"click","args":{
@@ -491,4 +498,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-calculator-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:],launch_first="--launch-first" in sys.argv[2:]):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:],launch_first="--launch-first" in sys.argv[2:],named="--named" in sys.argv[2:]):raise SystemExit(2)
