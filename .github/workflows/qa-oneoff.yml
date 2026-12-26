@@ -1,0 +1,81 @@
+name: JayFlow 0.2.4-dev one-day test artifact
+on:
+  push:
+    branches:
+      - jay/qa-0.2.4-dev-20261226
+    paths:
+      - '.github/workflows/qa-oneoff.yml'
+
+permissions:
+  contents: read
+jobs:
+  windows-qa-artifact:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: jayflow
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lymvista/DeskDive
+          ref: 9a5fb9011aed3fc96e622193b4cd1970949c69d7
+          persist-credentials: false
+          path: engine
+      - name: Verify pinned source and exact approved patch
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 jayflow/rebuild/deskdive/native-hud.patch).Hash
+          if ($hash.ToLower() -ne '58a9ef175abd8c4990044ca63738517c36da54244bbf54e9cd4fd74c713eed7f') { throw 'Unexpected production patch' }
+          python jayflow/rebuild/deskdive/apply_pinned_patch.py jayflow engine
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned patch failed' }
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a
+      - name: Build optimized native executable
+        working-directory: engine
+        run: cargo build --release --locked --features jayflow-desktop --bin deskdive
+      - name: Verify version, unsigned development size and exact file identity
+        shell: pwsh
+        run: |
+          $binary = Get-Item engine/target/release/deskdive.exe
+          $meta = $binary.VersionInfo
+          if ($binary.Length -gt 22020096 -or $meta.ProductName -ne 'JayFlow' -or $meta.ProductVersion -ne '0.2.4-dev' -or $meta.OriginalFilename -ne 'JayFlow.exe') { throw 'Unexpected build' }
+          $digest = (Get-FileHash -Algorithm SHA256 $binary.FullName).Hash
+          "testedSHA=$digest" >> $env:GITHUB_ENV
+      - name: Test exact optimized file standalone (no live provider)
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/portable_smoke.py engine/target/release/deskdive.exe
+      - name: Stage one standalone executable and notices
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path qa-package | Out-Null
+          Copy-Item engine/target/release/deskdive.exe qa-package/JayFlow.exe
+          $digest = (Get-FileHash -Algorithm SHA256 qa-package/JayFlow.exe).Hash
+          if ($digest -ne $env:testedSHA) { throw 'Tested binary digest changed' }
+          "$digest  JayFlow.exe" | Set-Content -Encoding ascii qa-package/SHA256SUMS.txt
+          Copy-Item jayflow/rebuild/deskdive/LICENSE-MIT qa-package/LICENSE-MIT.txt
+          @'
+          JayFlow 0.2.4-dev — unsigned temporary test build, not a release.
+          Extract JayFlow.exe from the artifact ZIP and run it; no neighboring runtime folder is needed.
+          Choose your provider and exact model ID, enter your own API key in the masked setup field, and read the consent notice before Start. The API key is session-only and is not embedded or saved.
+          Verified in disposable Windows CI with a scripted loopback model and synthetic editors, not a live Gemini/OpenAI model. Use non-sensitive disposable test tasks only. Stop/Esc if an action is unexpected. Not production-ready.
+          Based on DeskDive v0.5.1, pinned upstream 9a5fb9011aed3fc96e622193b4cd1970949c69d7; see included MIT notice and source at https://github.com/0x23null/JayFlow/pull/33.
+          '@ | Set-Content -Encoding utf8 qa-package/TEST-README.txt
+          Write-Host "QA EXE bytes=$((Get-Item qa-package/JayFlow.exe).Length) SHA256=$digest"
+      - name: Test cross-window input on the same staged executable
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/cross_window_pipeline_smoke.py qa-package/JayFlow.exe
+      - name: Verify artifact bytes unchanged after testing
+        shell: pwsh
+        run: |
+          $digest = (Get-FileHash -Algorithm SHA256 qa-package/JayFlow.exe).Hash
+          if ($digest -ne $env:testedSHA) { throw 'Staged test file digest changed' }
+          Write-Host "READY QA SHA256=$digest; live model not tested"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: JayFlow-0.2.4-dev-Windows-x64-TEST
+          path: qa-package/
+          if-no-files-found: error
+          retention-days: 1
