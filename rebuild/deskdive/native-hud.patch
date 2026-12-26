@@ -23,6 +23,19 @@ index 4e59111..6cc42ae 100644
      Keyless,
  }
  
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 00d03ce..56351eb 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -919,7 +919,7 @@ impl ProviderConfig {
+         Ok(())
+     }
+ 
+-    fn validate(&self) -> Result<(), ModelError> {
++    pub(crate) fn validate(&self) -> Result<(), ModelError> {
+         let cache = self.cache.as_ref();
+         if [
+             Some(self.kind.as_str()),
 diff --git a/src/config/persist.rs b/src/config/persist.rs
 index ccd1b7c..b9b2bdd 100644
 --- a/src/config/persist.rs
