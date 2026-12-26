@@ -13,6 +13,34 @@ LABELS={"unique":"QA Unique","duplicate":"QA Duplicate",
         "disabled":"QA Disabled","hidden":"QA Hidden","missing":"QA Not Present"}
 COUNTERS=("unique","duplicate_a","duplicate_b","disabled","hidden")
 
+def named_failure_category(reason):
+    """Exact allowlisted categories; never emit free-form reply text."""
+    named=("WindowIdentity","Excluded","Root","Walker","Budget","ProtectionUnknown","ControlType",
+           "Availability","Process","LabelRead","Ambiguous","Bounds","RuntimeIdentity","Traversal",
+           "NotFound","HitMismatch","HelperUnsupported","HelperTimeout","HelperQueryFailed",
+           "HelperNoValue","HelperFocusChanged","HelperAccessDenied")
+    direct=("ConfirmationUnavailable","InputUnavailable","InterventionUnavailable","ProtectedEntry",
+            "EntryEvidenceRequired","StaleTarget","StaleContext","ObservationExpired","StreamStalled",
+            "PreflightUnavailable","PolicyDenied","PolicyUnavailable","SurfaceRevoked","AdapterUnavailable",
+            "HelperContainmentUnavailable","IdempotencyConflict","ResultUnavailable","FrameDeliveryUnavailable",
+            "FrameDeliveryTimeout")
+    for category in named:
+        if reason in ("NamedButton:"+category,"Desktop unavailable: NamedButton:"+category):return category
+    fixed={"Desktop unavailable: Exact native button unavailable":"ExactNativeButtonUnavailable",
+           "Desktop unavailable: Semantic helper busy":"SemanticHelperBusy",
+           "Desktop unavailable: Semantic helper restarting":"SemanticHelperRestarting",
+           "Desktop unavailable: Semantic helper timed out":"SemanticHelperTimedOut",
+           "Desktop unavailable: helper_containment_unavailable":"HelperContainmentUnavailable",
+           "Control session is unavailable":"ControlSessionUnavailable",
+           "Desktop operation cancelled":"Cancelled"}
+    if reason in fixed:return fixed[reason]
+    if reason in direct:return reason
+    snake="".join(("_"+ch.lower()) if ch.isupper() and idx else ch.lower() for idx,ch in enumerate(reason))
+    for category in direct:
+        normalized="".join(("_"+ch.lower()) if ch.isupper() and idx else ch.lower() for idx,ch in enumerate(category))
+        if snake==normalized:return category
+    return "other"
+
 def run(exe,root,case):
     nonce=secrets.token_hex(6)
     title="JayFlow Named Button Fixture "+nonce
@@ -120,11 +148,7 @@ try {{
                     status=result.get("status")
                     report["engine_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
                     reason=str(result.get("reason",""))
-                    known=("WindowIdentity","Excluded","Root","Walker","Budget","ProtectionUnknown","ControlType","Availability","Process","LabelRead","Ambiguous","Bounds","RuntimeIdentity","Traversal","NotFound","HitMismatch","HelperUnsupported","HelperTimeout","HelperQueryFailed","HelperNoValue","HelperFocusChanged","HelperAccessDenied")
-                    report["named_failure_category"]=next((k for k in known if "NamedButton:"+k in reason),None)
-                    if report["named_failure_category"] is None and status not in {"verified","executed"}:
-                        lower=reason.casefold()
-                        report["named_failure_category"]=next((k for k in ("stale_target","policy_denied","preflight_unavailable","helper","unavailable","deadline") if k in lower),"other")
+                    report["named_failure_category"]=named_failure_category(reason) if status not in {"verified","executed"} else None
                     part={"text":"Fixture action checked."}
                 else:self.send_error(409);return
                 calls+=1
