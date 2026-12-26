@@ -5896,7 +5896,7 @@ index 357747d..0547bff 100644
              [ActionBlockStep::TypeText { text }] => command(text),
              [_] => false,
 diff --git a/src/models/exchange/bounded.rs b/src/models/exchange/bounded.rs
-index 9d9b54f..693b2ba 100644
+index 9d9b54f..41544e9 100644
 --- a/src/models/exchange/bounded.rs
 +++ b/src/models/exchange/bounded.rs
 @@ -159,6 +159,16 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
@@ -6188,7 +6188,7 @@ index 9d9b54f..693b2ba 100644
                  }
                  client
                      .respond(&ctx, &mut history, turn, &item, &events)
-@@ -923,6 +1112,190 @@ pub(in crate::models) mod tests {
+@@ -923,6 +1112,202 @@ pub(in crate::models) mod tests {
      use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
      use tokio::net::TcpListener;
  
@@ -6308,22 +6308,18 @@ index 9d9b54f..693b2ba 100644
 +                elapsed: Duration::from_millis(1),
 +            }),
 +        };
-+        let input = stream::iter([
-+            frame(1, 32),
-+            BrainInput::Text("synthetic task".into()),
-+            frame(2, 96),
-+            result("step-a", 2),
-+            frame(3, 32),
-+            result("step-b", 3),
-+            frame(4, 32),
-+            result("step-c", 4),
-+        ])
-+        .boxed();
-+        let (_owner, output) = ExchangeContext::open(
++        // A real owner only produces the next observation after the preceding
++        // action. Pre-queuing all four observations would intentionally trigger
++        // the adapter's latest-frame coalescing and would not test A -> B -> A.
++        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++        let input = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
++        let (_owner, mut output) = ExchangeContext::open(
 +            snapshot(&SessionContext::default(), 1),
 +            || None,
-+            || model.open(context(), input),
++            || model.open(context(), input.boxed()),
 +        );
++        tx.send(frame(1, 32)).unwrap();
++        tx.send(BrainInput::Text("synthetic task".into())).unwrap();
 +        let server = async {
 +            for (i, id) in ["step-a", "step-b", "step-c", "step-d"]
 +                .into_iter()
@@ -6342,15 +6338,31 @@ index 9d9b54f..693b2ba 100644
 +                assert!(!wire.contains("12345"));
 +            }
 +        };
-+        let (events, ()) = tokio::join!(output.try_collect::<Vec<_>>(), server);
-+        let actions: Vec<_> = events
-+            .unwrap()
-+            .into_iter()
-+            .filter_map(|event| match event {
-+                BrainEvent::Update { envelope, .. } => Some(envelope.command_id),
-+                _ => None,
-+            })
-+            .collect();
++        let consume = async move {
++            let mut actions = Vec::new();
++            for (i, expected) in ["step-a", "step-b", "step-c", "step-d"]
++                .into_iter()
++                .enumerate()
++            {
++                let envelope = loop {
++                    if let BrainEvent::Update { envelope, .. } =
++                        output.try_next().await.unwrap().unwrap()
++                    {
++                        break envelope;
++                    }
++                };
++                assert_eq!(envelope.command_id, expected);
++                actions.push(envelope.command_id);
++                if let Some((next_id, color)) = [(2, 96), (3, 32), (4, 32)].get(i).copied() {
++                    tx.send(frame(next_id, color)).unwrap();
++                    tx.send(result(expected, next_id)).unwrap();
++                }
++            }
++            drop(tx);
++            while output.try_next().await.unwrap().is_some() {}
++            actions
++        };
++        let (actions, ()) = tokio::join!(consume, server);
 +        assert_eq!(actions, ["step-a", "step-b", "step-c", "step-d"]);
 +    }
 +
@@ -6379,7 +6391,7 @@ index 9d9b54f..693b2ba 100644
      fn context() -> Ctx {
          Ctx {
              session_id: "session".into(),
-@@ -965,6 +1338,7 @@ pub(in crate::models) mod tests {
+@@ -965,6 +1350,7 @@ pub(in crate::models) mod tests {
                  surface_id: 12345,
                  binding_generation: 1,
              },
@@ -6387,7 +6399,7 @@ index 9d9b54f..693b2ba 100644
              deadline: None,
              playback_precision: Default::default(),
              playback: None,
-@@ -1001,7 +1375,113 @@ pub(in crate::models) mod tests {
+@@ -1001,7 +1387,113 @@ pub(in crate::models) mod tests {
          serde_json::from_slice(&body).unwrap()
      }
  
@@ -6501,7 +6513,7 @@ index 9d9b54f..693b2ba 100644
          use crate::desktop::{Observation, Rect};
          let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
          let mut profile = profile(adapter, &listener);
-@@ -1013,7 +1493,12 @@ pub(in crate::models) mod tests {
+@@ -1013,7 +1505,12 @@ pub(in crate::models) mod tests {
              keep_alive: Some("5m".into()),
              ..Default::default()
          });
@@ -6515,7 +6527,7 @@ index 9d9b54f..693b2ba 100644
          let frame = |id| BrainInput::Observation {
              observation: Observation {
                  observation_id: id,
-@@ -1060,7 +1545,15 @@ pub(in crate::models) mod tests {
+@@ -1060,7 +1557,15 @@ pub(in crate::models) mod tests {
              })
              .collect();
          assert_eq!(sent, [1, 3]);
