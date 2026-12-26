@@ -258,7 +258,7 @@ index 3c2a7bd..b1baac5 100644
 +    assert_eq!(parse_browser("mở tab mới", None), None);
 +}
 diff --git a/src/control/owner.rs b/src/control/owner.rs
-index 98a82e6..d6cf50e 100644
+index 98a82e6..96966ee 100644
 --- a/src/control/owner.rs
 +++ b/src/control/owner.rs
 @@ -407,6 +407,8 @@ pub(super) struct Owner {
@@ -311,7 +311,26 @@ index 98a82e6..d6cf50e 100644
              review: Some(self.review_status()),
              handoff_stop_failed: self.handoff_stop_failed,
              annotations: self.annotations.clone(),
-@@ -1886,6 +1902,7 @@ impl Owner {
+@@ -1607,8 +1623,16 @@ impl Owner {
+                 Ok(AdmissionDecision::Plan(action)) => {
+                     self.attempt = None;
+                     let work = self.work_for(&reply);
+-                    let frame = work.last.as_ref().expect("plan needs a source frame");
+-                    let mut step = Step::new(&update, false).expect("admitted desktop action");
++                    let Some(frame) = work.last.as_ref() else {
++                        self.finish_step(reply, None, Err(DesktopError::Preflight(RefusalCode::StaleContext).into()));
++                        return;
++                    };
++                    let Some(mut step) = Step::new(&update, false) else {
++                        // A newly admitted mode/tool must not crash the owner or
++                        // silently execute when its history preview is unsupported.
++                        self.finish_step(reply, None, Err(ControlError::InvalidRequest("Unsupported dry-run action preview".into())));
++                        return;
++                    };
+                     let mut preview = action.preview();
+                     if let Some(preview) = &preview {
+                         let (from, to) = match preview.geometry {
+@@ -1886,6 +1910,7 @@ impl Owner {
              attempt: self.attempt.clone(),
              binding: self.binding,
              topology: self.topology,
@@ -319,7 +338,7 @@ index 98a82e6..d6cf50e 100644
              semantic: match &self.attempt {
                  Some(attempt) => attempt.semantic.clone(),
                  None => self.remote.semantic.clone(),
-@@ -1902,6 +1919,8 @@ impl Owner {
+@@ -1902,6 +1927,8 @@ impl Owner {
              continuous: self.models.capabilities.continuous_motor,
              marker: None,
              location: None,
@@ -328,7 +347,7 @@ index 98a82e6..d6cf50e 100644
              desktop: self.desktop.clone(),
              overlay: self.overlay.clone(),
              capture_request: self.capture_request.clone(),
-@@ -2622,7 +2641,8 @@ impl Owner {
+@@ -2622,7 +2649,8 @@ impl Owner {
                              reply.post_frame = Some(Box::new(after.clone()));
                          }
                          if progress.is_none() {
@@ -505,7 +524,7 @@ index c8c7215..c490d24 100644
      async fn confirmed_release_reconciles_only_its_step_and_preserves_published_receipt() {
          let mut owner = test_owner();
 diff --git a/src/control/owner/session.rs b/src/control/owner/session.rs
-index 6a7beb0..2c70301 100644
+index 6a7beb0..8bb1426 100644
 --- a/src/control/owner/session.rs
 +++ b/src/control/owner/session.rs
 @@ -33,6 +33,46 @@ impl<T: std::fmt::Display> From<T> for ErrorReport<'_> {
@@ -640,6 +659,37 @@ index 6a7beb0..2c70301 100644
              self.motion.clear();
              self.still_notice = None;
              self.turn_id += 1;
+@@ -1101,6 +1160,7 @@ impl Step {
+                 "open_url" | "launch_app" => A::Launch,
+                 "focus_window" => A::Focus,
+                 "clipboard_paste" => A::Text,
++                "click_named_button" => A::Click,
+                 name if name == "click" || gate::destructive(name) => A::Click,
+                 _ => return None,
+             },
+@@ -1114,6 +1174,22 @@ impl Step {
+     }
+ }
+ 
++#[test]
++fn jayflow_named_button_history_supports_dry_run_without_storing_label() {
++    let update = Update::SemanticAction {
++        intent: "click_named_button".into(),
++        target: "Synthetic private-looking label".into(),
++        expected_effect: "Click the exact named native button".into(),
++    };
++    let planned = Step::new(&update, false).expect("named button must support a plan");
++    assert!(matches!(planned.action, HistoryAction::Click));
++    assert!(planned.location.is_none());
++    assert!(!planned.confirmed);
++    let reviewed = Step::new(&update, true).expect("named button must support history");
++    assert!(matches!(reviewed.action, HistoryAction::Click));
++    assert!(reviewed.confirmed);
++}
++
+ #[derive(Clone, Copy)]
+ pub(in crate::control) struct Location {
+     display_ref: u32,
 diff --git a/src/control/owner/shell.rs b/src/control/owner/shell.rs
 index c43122a..59b9356 100644
 --- a/src/control/owner/shell.rs
