@@ -41,3 +41,15 @@ without stealing foreground focus, verify the existing capture strategy
 (native exclusion or hidden fallback), restore, and remove reply. This is
 actual window presentation evidence, not a claim that a model ran or that
 the captured desktop was shown; screenshots are deliberately not taken.
+
+The experimental `jayflow-desktop` feature adds a text-first Windows setup
+window and GUI-subsystem executable. With no arguments (or explicit
+`--jayflow-setup`) the operator selects a fixed provider (Gemini/OpenAI/
+OpenRouter/Ollama loopback), exact model, masked session-only API key, and
+explicit desktop/provider consent before starting the existing resident
+Owner in the same process. The key is scoped to the canonical chosen
+provider/endpoint/model, not serialized or exported in the environment/argv;
+only non-secret generated config is saved to a separate JayFlow profile.
+Speech is disabled and Standard local review remains on. Regular CLI
+commands and upstream ownership lock remain unchanged. This is not yet a
+remembered-key implementation, live-provider test, installer or release.

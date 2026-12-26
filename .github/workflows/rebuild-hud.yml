@@ -60,7 +60,7 @@ jobs:
           $process = Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-STA','-File',('"' + $fixture + '"')) -WindowStyle Hidden -PassThru
           try {
             Start-Sleep -Seconds 3
-            cargo test --locked --lib jayflow_reply -- --test-threads=1
+            cargo test --locked --lib --features jayflow-desktop jayflow_reply -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { throw 'Native HUD or renderer test failed' }
           } finally {
             if (!$process.HasExited) { Stop-Process -Id $process.Id }
@@ -72,6 +72,9 @@ jobs:
           path: hud-previews/*.png
           if-no-files-found: error
           retention-days: 7
-      - name: Build actual Windows native executable (not released)
+      - name: Validate setup routing and session-only credential scoping (no provider calls)
         working-directory: engine
-        run: cargo build --locked --bin deskdive
+        run: cargo test --locked --lib --features jayflow-desktop jayflow_setup -- --test-threads=1
+      - name: Build actual Windows native executable with desktop setup (not released)
+        working-directory: engine
+        run: cargo build --locked --features jayflow-desktop --bin deskdive

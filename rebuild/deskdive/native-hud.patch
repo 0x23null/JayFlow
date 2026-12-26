@@ -1,3 +1,51 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index c5df437..ebfd18b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
+ 
+ [features]
+ default = ["tray"]
++# Experimental Windows desktop entry point; CLI stays available with arguments.
++jayflow-desktop = ["windows-sys/Win32_UI_Controls"]
+ tray = ["dep:zbus", "zbus/service"]
+ wayland = [
+     "dep:bitflags",
+diff --git a/src/config/credentials.rs b/src/config/credentials.rs
+index 4e59111..6cc42ae 100644
+--- a/src/config/credentials.rs
++++ b/src/config/credentials.rs
+@@ -38,6 +38,7 @@ impl fmt::Debug for SecretValue {
+ pub enum SecretSource {
+     EnvVar,
+     CredentialsFile,
++    SessionOnly,
+     Keyless,
+ }
+ 
+diff --git a/src/config/persist.rs b/src/config/persist.rs
+index ccd1b7c..b9b2bdd 100644
+--- a/src/config/persist.rs
++++ b/src/config/persist.rs
+@@ -642,3 +642,18 @@ macos_stream_idle_secs = 3
+         assert!(!text.contains("max_disk_mb"));
+     }
+ }
++
++/// The GUI owns this single generated profile. Never edit a DeskDive user's
++/// normal settings file or write any API secret into TOML.
++#[cfg(all(windows, feature = "jayflow-desktop"))]
++pub fn save_jayflow_profile(path: &Path, app: &AppConfig) -> io::Result<()> {
++    if path.file_name().and_then(|s| s.to_str()) != Some("jayflow-native.toml") {
++        return Err(io::ErrorKind::InvalidInput.into());
++    }
++    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
++    crate::private_fs::create_private_dir(dir)?;
++    let _guard = credentials::lock(path)?;
++    let text = toml::to_string(app).map_err(|_| io::ErrorKind::InvalidData)?;
++    AppConfig::from_toml_str(&text).map_err(|_| io::ErrorKind::InvalidData)?;
++    credentials::replace(path, text.as_bytes())
++}
 diff --git a/src/control/owner.rs b/src/control/owner.rs
 index 98a82e6..cbeb5e6 100644
 --- a/src/control/owner.rs
@@ -112,6 +160,731 @@ index c43122a..59b9356 100644
                  self.shell.hud_request = None;
                  self.shell.generation += 1;
                  self.shell.resume = None;
+diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
+new file mode 100644
+index 0000000..4311499
+--- /dev/null
++++ b/src/jayflow_setup.rs
+@@ -0,0 +1,228 @@
++//! Experimental JayFlow native setup. No live provider calls happen here.
++//! Credentials are session-only, never passed through argv or environment and
++//! never serialized. The actual existing Owner still controls all desktop input.
++use crate::config::{
++    AppConfig, CredentialsStore, EnvFileStore, ProviderConfig, SecretSource, SecretValue, persist,
++};
++use crate::models::{Catalog, ModelError, RoutePlan};
++use std::{path::PathBuf, sync::Mutex};
++
++mod win32;
++
++const SESSION_REF: &str = "jayflow_session_only";
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Provider {
++    Gemini,
++    OpenAi,
++    OpenRouter,
++    Ollama,
++}
++impl Provider {
++    const ALL: [Self; 4] = [Self::Gemini, Self::OpenAi, Self::OpenRouter, Self::Ollama];
++    fn name(self) -> &'static str {
++        match self {
++            Self::Gemini => "Google Gemini",
++            Self::OpenAi => "OpenAI",
++            Self::OpenRouter => "OpenRouter",
++            Self::Ollama => "Ollama (local)",
++        }
++    }
++    fn hosted(self) -> bool {
++        self != Self::Ollama
++    }
++    fn provider(self, model: &str) -> Result<ProviderConfig, ModelError> {
++        let model = model.trim();
++        if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
++            return Err(ModelError::Config("Enter a valid model ID.".into()));
++        }
++        let (kind, endpoint) = match self {
++            Self::Gemini => ("gemini-http", None),
++            Self::OpenAi => ("openai-responses", None),
++            Self::OpenRouter => ("openai-compat", Some("https://openrouter.ai/api/v1")),
++            Self::Ollama => ("ollama", Some("http://127.0.0.1:11434")),
++        };
++        let config = ProviderConfig {
++            kind: kind.into(),
++            model: Some(model.into()),
++            endpoint: endpoint.map(String::from),
++            credential_name: self.hosted().then(|| SESSION_REF.into()),
++            ..Default::default()
++        };
++        config.validate()?;
++        Ok(config)
++    }
++}
++
++struct Choice {
++    provider: Provider,
++    model: String,
++    key: Option<SecretValue>,
++}
++impl Choice {
++    fn into_config(self) -> Result<(AppConfig, Option<BoundSecret>), ModelError> {
++        let provider = self.provider.provider(&self.model)?;
++        let key = match (self.provider.hosted(), self.key) {
++            (true, Some(key))
++                if !key.expose().trim().is_empty()
++                    && !key.expose().chars().any(char::is_control) =>
++            {
++                Some(BoundSecret {
++                    provider: provider.resolved_access()?,
++                    key,
++                })
++            }
++            (true, _) => {
++                return Err(ModelError::Config(
++                    "A hosted provider needs an API key for this session.".into(),
++                ));
++            }
++            (false, _) => None,
++        };
++        let mut app = AppConfig::default();
++        app.providers.insert("jayflow".into(), provider);
++        app.routing.brain = "jayflow".into();
++        // Keep microphone, voice output, remote watch and sharing disabled.
++        app.routing.speech = "disabled".into();
++        app.control.review_policy = crate::control::ReviewPolicy::Standard;
++        app.control.execution_mode = crate::control::ExecutionMode::Standard;
++        RoutePlan::resolve(&app, &Catalog::builtin())?;
++        Ok((app, key))
++    }
++}
++struct BoundSecret {
++    provider: ProviderConfig,
++    key: SecretValue,
++}
++static SESSION: Mutex<Option<BoundSecret>> = Mutex::new(None);
++
++/// Only the exact selected provider/model/destination can resolve this key.
++/// Route projection may normalize the endpoint; compare canonical access.
++fn session_matches(bound: &ProviderConfig, provider: &ProviderConfig) -> Result<bool, ModelError> {
++    let p = provider.resolved_access()?;
++    Ok(p.kind == bound.kind
++        && p.endpoint == bound.endpoint
++        && p.model == bound.model
++        && p.credential_name == bound.credential_name
++        && p.protocol == bound.protocol
++        && p.http_headers == bound.http_headers)
++}
++
++pub struct SessionStore {
++    fallback: EnvFileStore,
++}
++impl SessionStore {
++    pub fn new(fallback: EnvFileStore) -> Self {
++        Self { fallback }
++    }
++}
++impl CredentialsStore for SessionStore {
++    fn resolve(
++        &self,
++        provider: &ProviderConfig,
++    ) -> Result<(Option<SecretValue>, SecretSource), ModelError> {
++        if provider.credential_name.as_deref() != Some(SESSION_REF) {
++            return self.fallback.resolve(provider);
++        }
++        let session = SESSION
++            .lock()
++            .map_err(|_| ModelError::Unavailable("Session credential unavailable".into()))?;
++        if let Some(bound) = session.as_ref()
++            && session_matches(&bound.provider, provider)?
++        {
++            return Ok((
++                Some(SecretValue::new(bound.key.expose())),
++                SecretSource::SessionOnly,
++            ));
++        }
++        Err(ModelError::Config(
++            "Selected session credential is unavailable or the provider changed.".into(),
++        ))
++    }
++    fn store(&self, name: &str, value: &SecretValue) -> Result<(), ModelError> {
++        if name == SESSION_REF {
++            return Err(ModelError::Config("Session keys cannot be saved.".into()));
++        }
++        self.fallback.store(name, value)
++    }
++    fn remove(&self, name: &str) -> Result<(), ModelError> {
++        if name == SESSION_REF {
++            clear_session();
++            return Ok(());
++        }
++        self.fallback.remove(name)
++    }
++}
++pub fn clear_session() {
++    if let Ok(mut value) = SESSION.lock() {
++        *value = None;
++    }
++}
++
++/// Returns an app-owned non-secret config path only after a physical local
++/// Start click and consent; the caller starts the resident Owner in this process.
++pub fn show() -> Result<Option<PathBuf>, &'static str> {
++    let Some(choice) = win32::show()? else {
++        return Ok(None);
++    };
++    let (app, key) = choice
++        .into_config()
++        .map_err(|_| "The provider settings could not be validated.")?;
++    let root = crate::private_fs::account_home()
++        .map_err(|_| "Cannot resolve the account directory.")?
++        .join(".config")
++        .join("deskdive");
++    let path = root.join("jayflow-native.toml");
++    persist::save_jayflow_profile(&path, &app)
++        .map_err(|_| "Could not save the dedicated JayFlow configuration.")?;
++    *SESSION
++        .lock()
++        .map_err(|_| "Could not prepare the session credential.")? = key;
++    Ok(Some(path))
++}
++pub fn alert(message: &str) {
++    win32::alert(message)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn jayflow_setup_route_and_secret_are_separate() {
++        for p in Provider::ALL {
++            let choice = Choice {
++                provider: p,
++                model: "synthetic-test-model".into(),
++                key: p
++                    .hosted()
++                    .then(|| SecretValue::new("synthetic-not-a-real-secret")),
++            };
++            let (app, bound) = choice.into_config().unwrap();
++            let encoded = toml::to_string(&app).unwrap();
++            assert!(!encoded.contains("synthetic-not-a-real-secret"));
++            assert_eq!(app.routing.speech.provider(), "disabled");
++            assert_eq!(
++                app.control.review_policy,
++                crate::control::ReviewPolicy::Standard
++            );
++            if let Some(bound) = bound {
++                let selected = &app.providers["jayflow"];
++                assert!(session_matches(&bound.provider, selected).unwrap());
++                let mut changed = selected.clone();
++                changed.model = Some("other-model".into());
++                assert!(!session_matches(&bound.provider, &changed).unwrap());
++            }
++        }
++    }
++    #[test]
++    fn jayflow_setup_hosted_requires_key() {
++        assert!(
++            Choice {
++                provider: Provider::Gemini,
++                model: "synthetic-test-model".into(),
++                key: None
++            }
++            .into_config()
++            .is_err()
++        );
++    }
++}
+diff --git a/src/jayflow_setup/win32.rs b/src/jayflow_setup/win32.rs
+new file mode 100644
+index 0000000..81ed503
+--- /dev/null
++++ b/src/jayflow_setup/win32.rs
+@@ -0,0 +1,378 @@
++use super::{Choice, Provider};
++use crate::config::SecretValue;
++use std::{
++    ffi::c_void,
++    ptr::{null, null_mut},
++};
++use windows_sys::{
++    Win32::{
++        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
++        Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, UpdateWindow},
++        System::LibraryLoader::GetModuleHandleW,
++        UI::{
++            Controls::{BST_CHECKED, EM_SETLIMITTEXT},
++            WindowsAndMessaging::*,
++        },
++    },
++    core::{PCWSTR, w},
++};
++use zeroize::Zeroizing;
++
++const CLASS: PCWSTR = w!("JayFlow.Setup.Experimental");
++const START: usize = 101;
++const CANCEL: usize = 102;
++const PROVIDER: usize = 103;
++struct State {
++    provider: HWND,
++    model: HWND,
++    key: HWND,
++    consent: HWND,
++    answer: Option<Choice>,
++}
++impl Default for State {
++    fn default() -> Self {
++        Self {
++            provider: null_mut(),
++            model: null_mut(),
++            key: null_mut(),
++            consent: null_mut(),
++            answer: None,
++        }
++    }
++}
++fn wide(text: &str) -> Vec<u16> {
++    text.encode_utf16().chain([0]).collect()
++}
++pub(super) fn alert(message: &str) {
++    let message = wide(message);
++    unsafe {
++        MessageBoxW(
++            null_mut(),
++            message.as_ptr(),
++            w!("JayFlow"),
++            MB_OK | MB_ICONINFORMATION,
++        );
++    }
++}
++unsafe fn child(
++    parent: HWND,
++    class: PCWSTR,
++    label: PCWSTR,
++    style: u32,
++    id: usize,
++    x: i32,
++    y: i32,
++    width: i32,
++    height: i32,
++) -> HWND {
++    let window = unsafe {
++        CreateWindowExW(
++            0,
++            class,
++            label,
++            WS_CHILD | WS_VISIBLE | style,
++            x,
++            y,
++            width,
++            height,
++            parent,
++            id as HMENU,
++            GetModuleHandleW(null()),
++            null(),
++        )
++    };
++    if !window.is_null() {
++        unsafe {
++            SendMessageW(
++                window,
++                WM_SETFONT,
++                GetStockObject(DEFAULT_GUI_FONT) as WPARAM,
++                1,
++            );
++        }
++    }
++    window
++}
++fn text(hwnd: HWND, max: usize) -> Option<Zeroizing<String>> {
++    if hwnd.is_null() {
++        return None;
++    }
++    let count = unsafe { GetWindowTextLengthW(hwnd) };
++    if count < 0 || count as usize > max {
++        return None;
++    }
++    let mut buffer = Zeroizing::new(vec![0u16; count as usize + 1]);
++    let len = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
++    if len < 0 {
++        return None;
++    }
++    String::from_utf16(&buffer[..len as usize])
++        .ok()
++        .map(Zeroizing::new)
++}
++unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
++    if msg == WM_NCCREATE {
++        let create = unsafe { &*(lp as *const CREATESTRUCTW) };
++        unsafe {
++            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
++        }
++    }
++    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
++    if ptr.is_null() {
++        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
++    }
++    let state = unsafe { &mut *ptr };
++    match msg {
++        WM_CREATE => unsafe {
++            child(
++                hwnd,
++                w!("STATIC"),
++                w!("JayFlow  |  Connect your AI"),
++                0,
++                0,
++                26,
++                18,
++                480,
++                24,
++            );
++            child(hwnd, w!("STATIC"), w!("Provider"), 0, 0, 26, 54, 160, 20);
++            state.provider = child(
++                hwnd,
++                w!("COMBOBOX"),
++                w!(""),
++                WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
++                PROVIDER,
++                26,
++                77,
++                480,
++                160,
++            );
++            for provider in Provider::ALL {
++                let name = wide(provider.name());
++                SendMessageW(state.provider, CB_ADDSTRING, 0, name.as_ptr() as LPARAM);
++            }
++            SendMessageW(state.provider, CB_SETCURSEL, 0, 0);
++            child(
++                hwnd,
++                w!("STATIC"),
++                w!("Model ID (exact name from your provider)"),
++                0,
++                0,
++                26,
++                113,
++                480,
++                20,
++            );
++            state.model = child(
++                hwnd,
++                w!("EDIT"),
++                w!(""),
++                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
++                104,
++                26,
++                135,
++                480,
++                27,
++            );
++            SendMessageW(state.model, EM_SETLIMITTEXT, 256, 0);
++            child(
++                hwnd,
++                w!("STATIC"),
++                w!("API key (session only; leave blank for local Ollama)"),
++                0,
++                0,
++                26,
++                172,
++                480,
++                20,
++            );
++            state.key = child(
++                hwnd,
++                w!("EDIT"),
++                w!(""),
++                WS_TABSTOP | WS_BORDER | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32,
++                105,
++                26,
++                194,
++                480,
++                27,
++            );
++            SendMessageW(state.key, EM_SETLIMITTEXT, 1024, 0);
++            child(
++                hwnd,
++                w!("STATIC"),
++                w!(
++                    "Hosted providers receive text and screenshots. Local Ollama uses this PC. Voice is off; Standard review remains enabled."
++                ),
++                0,
++                0,
++                26,
++                232,
++                480,
++                42,
++            );
++            state.consent = child(
++                hwnd,
++                w!("BUTTON"),
++                w!("Allow this session to observe and control the desktop"),
++                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
++                106,
++                26,
++                279,
++                480,
++                25,
++            );
++            child(
++                hwnd,
++                w!("BUTTON"),
++                w!("Start JayFlow"),
++                WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
++                START,
++                326,
++                318,
++                180,
++                32,
++            );
++            child(
++                hwnd,
++                w!("BUTTON"),
++                w!("Cancel"),
++                WS_TABSTOP | BS_PUSHBUTTON as u32,
++                CANCEL,
++                226,
++                318,
++                90,
++                32,
++            );
++            if [state.provider, state.model, state.key, state.consent]
++                .iter()
++                .any(|w| w.is_null())
++            {
++                return -1;
++            }
++            0
++        },
++        WM_COMMAND => {
++            let id = wp & 0xffff;
++            if id == CANCEL {
++                unsafe {
++                    SetWindowTextW(state.key, w!(""));
++                    DestroyWindow(hwnd);
++                }
++                return 0;
++            }
++            if id == START {
++                // Nothing starts until the operator explicitly consents and chooses a model.
++                if unsafe { SendMessageW(state.consent, BM_GETCHECK, 0, 0) } != BST_CHECKED as isize
++                {
++                    alert("Please confirm desktop access for this session.");
++                    return 0;
++                }
++                let idx = unsafe { SendMessageW(state.provider, CB_GETCURSEL, 0, 0) };
++                let Some(provider) = Provider::ALL.get(idx as usize).copied() else {
++                    alert("Choose a provider.");
++                    return 0;
++                };
++                let Some(model) = text(state.model, 256) else {
++                    alert("Enter a valid model ID.");
++                    return 0;
++                };
++                if provider.provider(&model).is_err() {
++                    alert("Enter a valid model ID.");
++                    return 0;
++                }
++                let key = text(state.key, 1024).unwrap_or_default();
++                if provider.hosted() && (key.trim().is_empty() || key.chars().any(char::is_control))
++                {
++                    alert("Enter the API key for this session.");
++                    return 0;
++                }
++                // Key is never displayed, inserted into a command line, or saved.
++                let key = provider.hosted().then(|| SecretValue::new(key.as_str()));
++                unsafe {
++                    SetWindowTextW(state.key, w!(""));
++                }
++                state.answer = Some(Choice {
++                    provider,
++                    model: model.to_string(),
++                    key,
++                });
++                unsafe {
++                    DestroyWindow(hwnd);
++                }
++                return 0;
++            }
++            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
++        }
++        WM_CLOSE => {
++            unsafe {
++                SetWindowTextW(state.key, w!(""));
++                DestroyWindow(hwnd);
++            }
++            0
++        }
++        WM_DESTROY => {
++            unsafe {
++                if !state.key.is_null() {
++                    SetWindowTextW(state.key, w!(""));
++                }
++                PostQuitMessage(0);
++            }
++            0
++        }
++        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
++    }
++}
++
++pub(super) fn show() -> Result<Option<Choice>, &'static str> {
++    let mut state = State::default();
++    unsafe {
++        let instance = GetModuleHandleW(null());
++        let class = WNDCLASSW {
++            lpfnWndProc: Some(proc),
++            hInstance: instance,
++            lpszClassName: CLASS,
++            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
++            hbrBackground: (COLOR_WINDOW + 1) as _,
++            ..Default::default()
++        };
++        if RegisterClassW(&class) == 0 {
++            return Err("Could not initialize the native setup window.");
++        }
++        let hwnd = CreateWindowExW(
++            WS_EX_APPWINDOW,
++            CLASS,
++            w!("JayFlow - Setup"),
++            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
++            CW_USEDEFAULT,
++            CW_USEDEFAULT,
++            550,
++            407,
++            null_mut(),
++            null_mut(),
++            instance,
++            (&mut state as *mut State).cast::<c_void>(),
++        );
++        if hwnd.is_null() {
++            return Err("Could not open the native setup window.");
++        }
++        ShowWindow(hwnd, SW_SHOW);
++        UpdateWindow(hwnd);
++        let mut msg = MSG::default();
++        loop {
++            let result = GetMessageW(&mut msg, null_mut(), 0, 0);
++            if result < 0 {
++                DestroyWindow(hwnd);
++                return Err("Native setup window stopped unexpectedly.");
++            }
++            if result == 0 {
++                break;
++            }
++            if IsDialogMessageW(hwnd, &msg) == 0 {
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++            }
++        }
++    }
++    Ok(state.answer)
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 19f93e5..5b9ed0f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,6 +12,8 @@ pub mod diagnostics;
+ pub mod frame;
+ pub mod host;
+ pub mod i18n;
++#[cfg(all(windows, feature = "jayflow-desktop"))]
++pub mod jayflow_setup;
+ pub mod logging;
+ pub mod mcp;
+ pub mod models;
+diff --git a/src/main.rs b/src/main.rs
+index 1454b04..ceb1952 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,7 @@
++#![cfg_attr(
++    all(windows, feature = "jayflow-desktop"),
++    windows_subsystem = "windows"
++)]
+ use std::io::{self, Read, Write};
+ use std::path::PathBuf;
+ use std::process::ExitCode;
+@@ -146,7 +150,7 @@ fn desktop_claim(app: &AppConfig) -> Result<Option<DesktopClaim>, Error> {
+ /// supervise local work while an optional cloud route is unconfigured.
+ fn configure_host_roles(
+     app: &mut AppConfig,
+-    store: &EnvFileStore,
++    store: &dyn CredentialsStore,
+     command: &Command,
+ ) -> Result<ExecutionMode, ModelError> {
+     let mcp = matches!(command, Command::Mcp { .. });
+@@ -201,7 +205,7 @@ fn configure_host_roles(
+ 
+ fn bind_runtime(
+     app: &AppConfig,
+-    store: &EnvFileStore,
++    store: &dyn CredentialsStore,
+     ledger: Arc<JsonlLedger>,
+ ) -> Result<(ModelBundle, ControlRuntime, DecisionPlan), ModelError> {
+     let plan = RoutePlan::resolve(app, &Catalog::builtin())?;
+@@ -292,6 +296,8 @@ async fn launch(
+     let claim = if local { desktop_claim(&app)? } else { None };
+     let root = default_config_dir().ok_or("Home directory unavailable")?;
+     let store = EnvFileStore::new(root.join("env"));
++    #[cfg(all(windows, feature = "jayflow-desktop"))]
++    let store = deskdive::jayflow_setup::SessionStore::new(store);
+     let min_execution_mode = if local {
+         configure_host_roles(&mut app, &store, command)?
+     } else {
+@@ -1744,7 +1750,37 @@ fn main() -> ExitCode {
+         );
+         ExitStatusCode::Usage.into()
+     };
+-    let mut cli = match Cli::try_parse_from(std::env::args_os()) {
++    #[cfg(all(windows, feature = "jayflow-desktop"))]
++    let (arguments, gui_launch) = {
++        use std::ffi::OsString;
++        let original: Vec<OsString> = std::env::args_os().collect();
++        let gui = original.len() == 1 || (original.len() == 2 && original[1] == "--jayflow-setup");
++        if gui {
++            let config = match deskdive::jayflow_setup::show() {
++                Ok(Some(config)) => config,
++                Ok(None) => return ExitCode::SUCCESS,
++                Err(message) => {
++                    deskdive::jayflow_setup::alert(message);
++                    return ExitStatusCode::Config.into();
++                }
++            };
++            (
++                vec![
++                    original[0].clone(),
++                    "--config".into(),
++                    config.into_os_string(),
++                    "daemon".into(),
++                    "run".into(),
++                ],
++                true,
++            )
++        } else {
++            (original, false)
++        }
++    };
++    #[cfg(not(all(windows, feature = "jayflow-desktop")))]
++    let arguments = std::env::args_os();
++    let mut cli = match Cli::try_parse_from(arguments) {
+         Ok(cli) => cli,
+         Err(error)
+             if error.exit_code() == 2
+@@ -1839,6 +1875,15 @@ fn main() -> ExitCode {
+         }
+         Err(error)
+     });
++    #[cfg(all(windows, feature = "jayflow-desktop"))]
++    if gui_launch {
++        deskdive::jayflow_setup::clear_session();
++        if result.is_err() {
++            deskdive::jayflow_setup::alert(
++                "JayFlow could not start its native session. Check that another desktop agent is not already running, then try your settings again.",
++            );
++        }
++    }
+     let exit = match result {
+         Ok(()) => ExitCode::SUCCESS,
+         Err(e) => {
 diff --git a/src/overlay/foreground.rs b/src/overlay/foreground.rs
 index 75dba99..ebcbb6b 100644
 --- a/src/overlay/foreground.rs
@@ -831,3 +1604,15 @@ index c65a277..0c62882 100644
      #[test]
      fn canvas_none_never_uploads_a_blank_desktop() {
          let mut windows = Windows::new().unwrap();
+diff --git a/src/tui/models.rs b/src/tui/models.rs
+index 5715cde..7633db4 100644
+--- a/src/tui/models.rs
++++ b/src/tui/models.rs
+@@ -203,6 +203,7 @@ pub(super) fn source(store: &EnvFileStore, p: &ProviderConfig) -> K {
+         Ok((_, SecretSource::EnvVar)) => K::TuiConfiguredEnv,
+         Ok((_, SecretSource::CredentialsFile)) => K::TuiConfiguredFile,
+         Ok((_, SecretSource::Keyless)) => K::ModelsKeyless,
++        Ok((_, SecretSource::SessionOnly)) => K::StatusReady,
+         Err(ModelError::MissingEnv { .. }) => K::TuiMissing,
+         Err(_) => K::ModelsKeyError,
+     }
