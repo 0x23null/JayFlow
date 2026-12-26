@@ -1,10 +1,11 @@
-"""CLI runner for JayFlow's credential-free stub & private live-model Windows QA."""
+"""CLI runner for JayFlow's credential-free stub, scripted-local, and private live-model Windows QA."""
 from __future__ import annotations
 
 import argparse
 import ctypes
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -29,19 +30,22 @@ from tools.live_qa.goals import (
 from tools.live_qa.guardrails import (
     ALLOWED_ENGINES,
     GuardrailError,
+    assert_no_reparse_ancestors,
     assert_private_live_context,
+    assert_scripted_local_context,
+    build_client_env,
     build_engine_env,
     build_fixture_env,
-    is_symlink_or_reparse,
     scrub_secrets,
     validate_sha256_hex,
     write_redacted_report,
 )
+from tools.live_qa.scripted_model import ScriptedLoopbackModel, Stroke
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _ZERO_SHA = "0" * 40
-# Exact serde variants from pinned DeskDive src/control/mod.rs & src/control/hold.rs.
+# Exact serde variants from pinned DeskDive src/control/mod.rs, hold.rs, and session_events/mod.rs.
 ALLOWED_SESSION_STATES = frozenset(
     {"ready", "listening", "running", "paused", "editing", "reviewing", "terminated"}
 )
@@ -64,6 +68,9 @@ ALLOWED_HOLD_STATES = frozenset(
     {"free", "reserved", "pressing", "held", "releasing", "released", "release_pending"}
 )
 CLEAR_HOLD_STATES = frozenset({"free", "released"})
+ALLOWED_TERMINAL_OUTCOMES = frozenset(
+    {"completed", "planned", "applied_unverified", "cancelled", "failed", "stopped"}
+)
 ALLOWED_FAILURE_STAGES = frozenset(
     {
         "fixture_setup",
@@ -73,6 +80,8 @@ ALLOWED_FAILURE_STAGES = frozenset(
         "safety_gate",
     }
 )
+DENIED_FIXTURE_ACTIONS = ("launch_app", "open_url", "still_export", "hold")
+_OWNER_CLEANUP_FLOOR_S = 5.0
 _DPI_AWARE_PREAMBLE = """Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -82,6 +91,16 @@ public static class JayFlowDpi {
 }
 '@
 [void][JayFlowDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))"""
+
+
+def _remaining_budget(deadline: float | None, cap: float, *, floor: float = 0.0) -> float:
+    """Clamp a per-phase timeout to the remaining wall-clock budget."""
+    if deadline is None:
+        return max(floor, cap)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        return floor
+    return max(floor, min(cap, remaining))
 
 
 def _validate_args(args: argparse.Namespace) -> None:
@@ -95,25 +114,103 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise GuardrailError("invalid model identifier")
     if not _SHA_RE.fullmatch(args.target_sha):
         raise GuardrailError("target-sha must be 40 lowercase hex characters")
-    if args.mode == "live":
+    if args.mode in ("live", "scripted-local"):
         if args.target_sha == _ZERO_SHA:
-            raise GuardrailError("live mode requires a real non-zero target-sha")
+            raise GuardrailError(f"{args.mode} mode requires a real non-zero target-sha")
         if not args.exe:
-            raise GuardrailError("live mode requires --exe")
+            raise GuardrailError(f"{args.mode} mode requires --exe")
         validate_sha256_hex(args.expected_exe_sha256, label="expected-exe-sha256")
 
 
-def _active_title(title: str) -> bool:
+def _process_image_basename(pid: int) -> str | None:
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        buf_len = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+            return None
+        value = buf.value.strip()
+        if not value:
+            return None
+        return os.path.basename(value)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _foreground_window_identity() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"hwnd": 0, "pid": 0, "title": "", "app": None}
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     hwnd = user32.GetForegroundWindow()
-    buf = ctypes.create_unicode_buffer(256)
-    if hwnd:
-        user32.GetWindowTextW(hwnd, buf, len(buf))
-    return buf.value == title
+    if not hwnd:
+        return {"hwnd": 0, "pid": 0, "title": "", "app": None}
+    buf = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(hwnd, buf, len(buf))
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    pid_val = int(pid.value)
+    return {
+        "hwnd": int(hwnd),
+        "pid": pid_val,
+        "title": buf.value,
+        "app": _process_image_basename(pid_val) if pid_val else None,
+    }
+
+
+def _active_title(title: str) -> bool:
+    return _foreground_window_identity()["title"] == title
+
+
+def _clipboard_sequence_number() -> int:
+    if sys.platform != "win32":
+        return 0
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    return int(user32.GetClipboardSequenceNumber())
+
+
+def check_boundary_sample(
+    sample: dict[str, Any],
+    *,
+    allowed_pids: set[int],
+    allowed_titles: set[str],
+    allowed_app: str,
+) -> tuple[bool, str | None]:
+    """Check foreground PID/title/app against fixture bounds without echoing foreign titles."""
+    if not isinstance(sample, dict) or not sample.get("hwnd") or not sample.get("pid"):
+        return (False, "missing_foreground")
+    if sample.get("pid") not in allowed_pids:
+        return (False, "unexpected_foreground_process")
+    if sample.get("title") not in allowed_titles:
+        return (False, "unexpected_foreground_title")
+    if sample.get("app") != allowed_app:
+        return (False, "unexpected_foreground_app")
+    return (True, None)
 
 
 def _read_text(path: Path) -> str | None:
@@ -135,6 +232,15 @@ def _terminate(proc: subprocess.Popen[Any] | None) -> None:
 
 def _escape_ps(path: Path) -> str:
     return str(path).replace("'", "''")
+
+
+def _parse_uint_id(value: Any) -> int | None:
+    """Parse non-bool integer or unsigned decimal string IDs emitted by DeskDive."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
+    return None
 
 
 def _is_valid_pause_cause(value: str | None) -> bool:
@@ -194,8 +300,98 @@ def extract_daemon_state(status: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def analyze_session_events(events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Analyze exact DeskDive SessionEvent records (src/session_events/mod.rs)."""
+    has_gap = False
+    opened_origins: list[Any] = []
+    for event in events:
+        if not isinstance(event, dict):
+            has_gap = True
+            continue
+        fact = event.get("fact")
+        if not isinstance(fact, dict):
+            has_gap = True
+            continue
+        if "gap" in fact:
+            has_gap = True
+        if "turn_opened" in fact and isinstance(fact["turn_opened"], dict):
+            opened_origins.append(fact["turn_opened"].get("origin"))
+
+    unique_turn_opened = len(opened_origins) == 1 and opened_origins[0] is not None
+    origin = opened_origins[0] if unique_turn_opened else None
+    closed_outcomes: list[str] = []
+    proposed_desktop_input_count = 0
+    review_ids: set[int] = set()
+    review_dispositions: list[Any] = []
+    any_action_dispatched = False
+    last_held_state: str | None = None
+
+    if origin is not None:
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            fact = event.get("fact")
+            if not isinstance(fact, dict):
+                continue
+            if "turn_closed" in fact and isinstance(fact["turn_closed"], dict):
+                closed = fact["turn_closed"]
+                if closed.get("origin") == origin:
+                    outcome = closed.get("outcome")
+                    if isinstance(outcome, str):
+                        closed_outcomes.append(outcome)
+            if "action_proposed" in fact and isinstance(fact["action_proposed"], dict):
+                prop = fact["action_proposed"]
+                step = prop.get("step")
+                if isinstance(step, dict) and step.get("origin") == origin:
+                    if prop.get("effect") == "desktop_input":
+                        proposed_desktop_input_count += 1
+            if "review_settled" in fact and isinstance(fact["review_settled"], dict):
+                rev = fact["review_settled"]
+                step = rev.get("step")
+                if isinstance(step, dict) and step.get("origin") == origin:
+                    rid = _parse_uint_id(rev.get("review_id"))
+                    if rid is not None:
+                        review_ids.add(rid)
+                    review_dispositions.append(rev.get("disposition"))
+            if "actuation_settled" in fact and isinstance(fact["actuation_settled"], dict):
+                act = fact["actuation_settled"]
+                step = act.get("step")
+                if isinstance(step, dict) and step.get("origin") == origin:
+                    if act.get("dispatch") != "not_dispatched":
+                        any_action_dispatched = True
+            if "input_state_changed" in fact and isinstance(fact["input_state_changed"], dict):
+                chg = fact["input_state_changed"]
+                step = chg.get("step")
+                held = chg.get("held_inputs")
+                if isinstance(step, dict) and step.get("origin") == origin and isinstance(held, dict):
+                    st = held.get("state")
+                    if isinstance(st, str) and st in ALLOWED_HOLD_STATES:
+                        last_held_state = st
+
+    if (
+        unique_turn_opened
+        and not has_gap
+        and len(closed_outcomes) == 1
+        and closed_outcomes[0] in ALLOWED_TERMINAL_OUTCOMES
+    ):
+        terminal_outcome = closed_outcomes[0]
+    else:
+        terminal_outcome = "unavailable"
+
+    return {
+        "has_gap": has_gap,
+        "unique_turn_opened": unique_turn_opened,
+        "terminal_outcome": terminal_outcome,
+        "proposed_desktop_input_count": proposed_desktop_input_count,
+        "review_ids": sorted(review_ids),
+        "review_disposition_count": len(review_dispositions),
+        "any_action_dispatched": any_action_dispatched,
+        "last_held_state": last_held_state,
+    }
+
+
 def verify_cross_window_focus_order(log_text: str | None) -> bool:
-    """Require monotonic A:focus -> A:text -> B:focus -> B:text transition evidence."""
+    """Require non-interleaved monotonic A:focus -> A:text -> B:focus -> B:text evidence."""
     if not log_text:
         return False
     last_ts = -1
@@ -214,21 +410,32 @@ def verify_cross_window_focus_order(log_text: str | None) -> bool:
         if ts < last_ts:
             return False
         last_ts = ts
-        if phase == 0 and tag == "A" and kind == "focus":
-            phase = 1
-        elif phase == 1 and tag == "A" and kind == "text":
-            phase = 2
-        elif phase == 2 and tag == "B" and kind == "focus":
-            phase = 3
-        elif phase == 3 and tag == "B" and kind == "text":
-            phase = 4
+        if phase == 0:
+            if tag == "A" and kind == "focus":
+                phase = 1
+        elif phase == 1:
+            if tag == "A" and kind == "text":
+                phase = 2
+            elif tag == "B" and kind == "focus":
+                # Focus switched away before A received text; restart sequence.
+                phase = 0
+        elif phase == 2:
+            if tag == "B" and kind == "focus":
+                phase = 3
+        elif phase == 3:
+            if tag == "B" and kind == "text":
+                phase = 4
+            elif tag == "A" and kind == "focus":
+                # Focus returned to A before B received text; require A:text again.
+                phase = 1
     return phase == 4
 
 
 def verify_executable(exe: Path, expected_sha256: str) -> str:
-    """Verify non-reparse regular PE executable matches the trusted SHA-256 digest."""
+    """Verify non-reparse regular PE executable (and ancestors) matches trusted SHA-256 digest."""
     expected = validate_sha256_hex(expected_sha256, label="expected-exe-sha256")
-    if is_symlink_or_reparse(exe) or not exe.is_file():
+    assert_no_reparse_ancestors(exe, label="--exe")
+    if not exe.is_file():
         raise GuardrailError("--exe must be an existing regular non-reparse file")
     with exe.open("rb") as stream:
         header = stream.read(2)
@@ -368,15 +575,21 @@ def _spawn_textbox_fixture(
     return proc, focus, field, submit, keys_file
 
 
-def _daemon_status(exe: Path, root: Path, env: dict[str, str]) -> dict[str, Any]:
+def _daemon_status(
+    exe: Path,
+    root: Path,
+    client_env: dict[str, str],
+    *,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
     res = subprocess.run(
         [str(exe), "daemon", "status", "--json"],
         cwd=root,
-        env=env,
+        env=client_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        timeout=5,
+        timeout=max(0.5, timeout_s),
         encoding="utf-8",
         errors="replace",
         check=False,
@@ -390,43 +603,134 @@ def _daemon_status(exe: Path, root: Path, env: dict[str, str]) -> dict[str, Any]
         return {}
 
 
-def _write_nonsecret_deskdive_config(cfg_path: Path, model: str, endpoint: str) -> None:
-    """Write TOML referencing GEMINI_API_KEY by env var name only (never secret value)."""
-    cfg_path.write_text(
-        "\n".join(
-            [
-                "version = 1",
-                "[providers.gemini]",
-                'kind = "gemini-http"',
-                f'endpoint = "{endpoint}"',
-                f'model = "{model}"',
-                'api_key_env = "GEMINI_API_KEY"',
-                "[routing]",
-                'brain = "gemini"',
-                'speech = "disabled"',
-                'decide = "local"',
-                'motor = "direct"',
-                'verify = "os"',
-                "[control]",
-                'execution_mode = "standard"',
-                'review_policy = "standard"',
-                "",
-            ]
-        ),
-        encoding="utf-8",
+def _read_events(
+    exe: Path,
+    root: Path,
+    client_env: dict[str, str],
+    *,
+    after: int = 0,
+    timeout_s: float = 5.0,
+) -> tuple[list[dict[str, Any]], bool]:
+    try:
+        res = subprocess.run(
+            [str(exe), "events", "--jsonl", "--after", str(max(0, int(after)))],
+            cwd=root,
+            env=client_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=max(0.5, timeout_s),
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ([], False)
+    if res.returncode != 0:
+        return ([], False)
+    events: list[dict[str, Any]] = []
+    try:
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if not isinstance(item, dict):
+                return ([], False)
+            events.append(item)
+    except ValueError:
+        return ([], False)
+    return (events, True)
+
+
+def _event_cursor(events: Sequence[dict[str, Any]]) -> int:
+    cursor = 0
+    for event in events:
+        stamp = event.get("stamp") if isinstance(event, dict) else None
+        seq = _parse_uint_id(stamp.get("sequence")) if isinstance(stamp, dict) else None
+        if seq is not None and seq > cursor:
+            cursor = seq
+    return cursor
+
+
+def _write_nonsecret_deskdive_config(
+    cfg_path: Path,
+    model: str,
+    endpoint: str,
+    *,
+    allowed_app: str = "powershell.exe",
+    provider_name: str = "gemini",
+    provider_kind: str = "gemini-http",
+    api_key_env: str | None = "GEMINI_API_KEY",
+) -> None:
+    """Write restricted TOML referencing GEMINI_API_KEY by env var name only (never secret value)."""
+    if not allowed_app or any(ord(c) < 32 or ord(c) == 127 for c in allowed_app):
+        raise GuardrailError("invalid allowed_app identifier")
+    lines = [
+        "version = 1",
+        f"[providers.{provider_name}]",
+        f"kind = {json.dumps(provider_kind)}",
+        f"endpoint = {json.dumps(endpoint)}",
+        f"model = {json.dumps(model)}",
+    ]
+    if api_key_env is not None:
+        lines.append(f"api_key_env = {json.dumps(api_key_env)}")
+    lines.extend(
+        [
+            "[routing]",
+            'prompt_target = "local_brain"',
+            f"brain = {json.dumps(provider_name)}",
+            'speech = "disabled"',
+            'decide = "local"',
+            'motor = "direct"',
+            'verify = "os"',
+            "[control]",
+            'execution_mode = "standard"',
+            'review_policy = "standard"',
+            "[policy]",
+            f"allowed_apps = [{json.dumps(allowed_app)}]",
+            f"denied_actions = {json.dumps(list(DENIED_FIXTURE_ACTIONS))}",
+            "[session_events]",
+            "enabled = true",
+            "",
+        ]
     )
+    cfg_path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def _wait_fixture_ready(title: str, focus: Path, field: Path, timeout_s: float = 15.0) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+def _wait_fixture_ready(
+    title: str,
+    focus: Path,
+    field: Path,
+    *,
+    timeout_s: float = 15.0,
+    deadline: float | None = None,
+) -> bool:
+    budget = _remaining_budget(deadline, timeout_s)
+    if budget <= 0.0:
+        return False
+    end = time.monotonic() + budget
+    while time.monotonic() < end:
         if _active_title(title) and _read_text(focus) == "focused" and _read_text(field) == "":
             return True
         time.sleep(0.25)
     return False
 
 
-def _build_canvas_fixture_script(title: str, marker: Path) -> str:
+def _build_canvas_fixture_script(
+    title: str,
+    marker: Path,
+    *,
+    geom_file: Path | None = None,
+) -> str:
+    geom_write = ""
+    if geom_file is not None:
+        geom_path = _escape_ps(geom_file)
+        geom_write = f"""
+  $pt = $canvas.PointToScreen([Drawing.Point]::new(0,0))
+  $v = [Windows.Forms.SystemInformation]::VirtualScreen
+  $geom = @{{x=$pt.X;y=$pt.Y;w=$canvas.Width;h=$canvas.Height;vx=$v.X;vy=$v.Y;vw=$v.Width;vh=$v.Height}}
+  [IO.File]::WriteAllText('{geom_path}', ($geom | ConvertTo-Json -Compress), $utf8)"""
     return f"""
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -507,20 +811,20 @@ $canvas.Add_MouseDown({{param($s,$e)
 $canvas.Add_MouseMove({{param($s,$e)
   if (!$state.dragging -or $e.Button -ne [Windows.Forms.MouseButtons]::Left) {{ return }}
   $state.moves++
-  $pen = New-Object Drawing.Pen([Drawing.Color]::Black, 2)
+  $pen = New-Object Drawing.Pen([Drawing.Color]::Black, 4)
   $g.DrawLine($pen, $state.x, $state.y, $e.X, $e.Y)
   $pen.Dispose()
   $state.x = $e.X; $state.y = $e.Y; $canvas.Invalidate()
 }})
 $canvas.Add_MouseUp({{param($s,$e)
   if (!$state.dragging) {{ return }}
-  $pen = New-Object Drawing.Pen([Drawing.Color]::Black, 2)
+  $pen = New-Object Drawing.Pen([Drawing.Color]::Black, 4)
   $g.DrawLine($pen, $state.x, $state.y, $e.X, $e.Y)
   $pen.Dispose()
   $state.up++; $state.dragging = $false; $canvas.Invalidate(); $canvas.Update()
   CountInk
 }})
-$form.Add_Shown({{$form.Activate(); CountInk}})
+$form.Add_Shown({{$form.Activate();{geom_write} CountInk}})
 [void]$form.ShowDialog()
 $g.Dispose(); $bmp.Dispose()
 """
@@ -530,10 +834,11 @@ def _spawn_canvas_fixture(
     root: Path,
     fixture_env: dict[str, str],
     title: str,
-) -> tuple[subprocess.Popen[Any], Path]:
+) -> tuple[subprocess.Popen[Any], Path, Path]:
     marker = root / "g4-ink.json"
+    geom_file = root / "g4-geom.json"
     script = root / "g4-canvas.ps1"
-    script.write_text(_build_canvas_fixture_script(title, marker), encoding="utf-8")
+    script.write_text(_build_canvas_fixture_script(title, marker, geom_file=geom_file), encoding="utf-8")
     proc = subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-File", str(script)],
         cwd=root,
@@ -542,7 +847,36 @@ def _spawn_canvas_fixture(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    return proc, marker
+    return proc, marker, geom_file
+
+
+def _compute_canvas_strokes(geom: dict[str, Any]) -> list[Stroke]:
+    """Compute 3 interior canvas strokes normalized to VirtualScreen [0, 1] space."""
+    w = int(geom["w"])
+    h = int(geom["h"])
+    vx = int(geom["vx"])
+    vy = int(geom["vy"])
+    vw = int(geom["vw"])
+    vh = int(geom["vh"])
+    gx = int(geom["x"])
+    gy = int(geom["y"])
+    if vw <= 1 or vh <= 1 or w <= 160 or h <= 160:
+        raise ValueError("invalid canvas geometry")
+    x1 = max(75, int(w * 0.22))
+    x2 = min(w - 75, int(w * 0.78))
+    y1 = max(75, int(h * 0.28))
+    y2 = min(h - 75, int(h * 0.72))
+
+    def _norm(pt: tuple[int, int]) -> tuple[float, float]:
+        px = (gx + pt[0] - vx) / (vw - 1)
+        py = (gy + pt[1] - vy) / (vh - 1)
+        return (px, py)
+
+    return [
+        (_norm((x1, y1)), _norm((x2, y1))),
+        (_norm((x2, y1)), _norm((x2, y2))),
+        (_norm((x1, y2)), _norm((x2, y2))),
+    ]
 
 
 def _sha256_file(path: Path) -> str:
@@ -558,70 +892,160 @@ def _failure_stage_for(outcome: str, res: int) -> str | None:
     return "verification"
 
 
-def _read_keys_released(keys_file: Path) -> bool:
+def _read_keys_released(keys_file: Path) -> bool | None:
+    """Return True if balanced and zero held, False if held/imbalanced, None if missing/corrupt."""
+    text = _read_text(keys_file)
+    if text is None:
+        return None
     try:
-        parsed = json.loads(_read_text(keys_file) or "{}")
+        parsed = json.loads(text)
     except ValueError:
-        return False
+        return None
     if not isinstance(parsed, dict):
-        return False
+        return None
     down = parsed.get("down")
     up = parsed.get("up")
     held = parsed.get("held")
     if not all(isinstance(v, int) and not isinstance(v, bool) for v in (down, up, held)):
-        return False
+        return None
     return down == up and held == 0
+
+
+def _engine_status_from_ledger(res: int, ledger: dict[str, Any], *, budget_exceeded: bool) -> str:
+    if budget_exceeded:
+        return "blocked"
+    outcome = ledger["terminal_outcome"]
+    if outcome in ("stopped", "cancelled"):
+        return "stopped"
+    if outcome in ("completed", "applied_unverified") and res == 0:
+        return outcome
+    return "failed"
+
+
+def _check_initial_boundary(
+    fixture_procs: Sequence[subprocess.Popen[Any]],
+    allowed_pids: set[int],
+    allowed_titles: set[str],
+    allowed_app: str,
+    clip_start: int,
+) -> tuple[bool, str | None]:
+    if any(p.poll() is not None for p in fixture_procs):
+        return (False, "fixture_exited")
+    ok, violation = check_boundary_sample(
+        _foreground_window_identity(),
+        allowed_pids=allowed_pids,
+        allowed_titles=allowed_titles,
+        allowed_app=allowed_app,
+    )
+    if not ok:
+        return (False, violation)
+    if _clipboard_sequence_number() != clip_start:
+        return (False, "clipboard_mutated")
+    return (True, None)
 
 
 def _run_deskdive_trial(
     exe: Path,
     model: str,
     endpoint: str,
-    api_key: str,
+    api_key: str | None,
     goal_id: str,
     trial_index: int,
+    *,
+    deadline: float,
+    scripted: bool = False,
 ) -> dict[str, Any]:
     start = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix=f"jayflow-live-{goal_id}-", ignore_cleanup_errors=True) as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"jayflow-qa-{goal_id}-", ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
-        fixture_env = build_fixture_env(root / "fixture-env", dict(os_environ_snapshot()))
-        engine_env = build_engine_env(root / "engine-env", dict(os_environ_snapshot()), api_key=api_key)
-        cfg = root / "live-qa.toml"
-        _write_nonsecret_deskdive_config(cfg, model, endpoint)
+        base_env = os_environ_snapshot()
+        fixture_env = build_fixture_env(root / "fixture-env", base_env)
+        engine_root = root / "engine-env"
+        owner_env = build_engine_env(engine_root, base_env, api_key=None if scripted else api_key)
+        client_env = build_client_env(engine_root, base_env)
+        cfg = root / "qa.toml"
         nonce = secrets.token_hex(6)
+        prompt = GOALS[goal_id]["prompt"] + (f" [nonce:{nonce}]" if scripted else "")
         forms: list[subprocess.Popen[Any]] = []
         owner: subprocess.Popen[Any] | None = None
+        stub_model: ScriptedLoopbackModel | None = None
         try:
+            if time.monotonic() >= deadline:
+                return _trial(
+                    trial_index,
+                    "blocked",
+                    "wall_budget_exceeded",
+                    start,
+                    failure_stage="provider_or_engine_error",
+                )
+
             if goal_id == "G1_math_editor":
                 title = f"JayFlow Live G1 {nonce}"
                 proc, focus, field, _, _ = _spawn_textbox_fixture(root, fixture_env, "g1", title)
                 forms.append(proc)
-                if not _wait_fixture_ready(title, focus, field):
+                if not _wait_fixture_ready(title, focus, field, deadline=deadline):
                     return _trial(trial_index, "blocked", "fixture_unavailable", start, failure_stage="fixture_setup")
-                owner = _start_deskdive_owner(exe, cfg, root, engine_env)
+                allowed_app = _process_image_basename(proc.pid) or "powershell.exe"
+                allowed_pids = {proc.pid}
+                allowed_titles = {title}
+                clip_start = _clipboard_sequence_number()
+                if scripted:
+                    stub_model = ScriptedLoopbackModel(goal_id=goal_id, nonce=nonce).start()
+                    _write_nonsecret_deskdive_config(
+                        cfg,
+                        "scripted-loopback",
+                        stub_model.endpoint,
+                        allowed_app=allowed_app,
+                        provider_name="fixture",
+                        provider_kind="openai-compat",
+                        api_key_env=None,
+                    )
+                else:
+                    _write_nonsecret_deskdive_config(cfg, model, endpoint, allowed_app=allowed_app)
+                b_ok, b_err = _check_initial_boundary(forms, allowed_pids, allowed_titles, allowed_app, clip_start)
+                if not b_ok:
+                    return _trial(trial_index, "blocked", b_err or "boundary_violation", start, failure_stage="fixture_setup")
+                owner = _start_deskdive_owner(exe, cfg, root, owner_env, client_env, deadline=deadline)
                 if owner is None:
                     return _trial(trial_index, "blocked", "owner_unavailable", start, failure_stage="owner_start")
-                res = _run_deskdive_prompt(exe, cfg, root, engine_env, GOALS[goal_id]["prompt"])
-                state = extract_daemon_state(_daemon_status(exe, root, engine_env))
-                engine_status = "completed" if res == 0 else "failed"
+                base_events, _ = _read_events(exe, root, client_env, after=0, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+                cursor = _event_cursor(base_events)
+                mon = _run_deskdive_prompt_monitored(
+                    exe,
+                    cfg,
+                    root,
+                    client_env,
+                    prompt,
+                    deadline=deadline,
+                    fixture_procs=forms,
+                    allowed_pids=allowed_pids,
+                    allowed_titles=allowed_titles,
+                    allowed_app=allowed_app,
+                    clipboard_seq_start=clip_start,
+                )
+                post_events, ev_ok = _read_events(exe, root, client_env, after=cursor, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+                ledger = analyze_session_events(post_events) if ev_ok else analyze_session_events([{"fact": {"gap": {}}}])
                 fg_ok = _active_title(title) and _read_text(focus) == "focused"
-                field_text = _read_text(field)
-                owner_stopped = _stop_deskdive_owner(exe, root, engine_env, owner)
+                owner_stopped = _stop_deskdive_owner(exe, root, client_env, owner)
                 owner = None
+                field_text = _read_text(field)
+                engine_status = _engine_status_from_ledger(mon["returncode"], ledger, budget_exceeded=mon["budget_exceeded"])
                 outcome, reason = evaluate_math_editor(
                     field_text,
                     foreground_ok=fg_ok,
                     engine_status=engine_status,
                     owner_stopped=owner_stopped,
+                    boundary_ok=mon["boundary_ok"],
                 )
                 return _trial(
                     trial_index,
                     outcome,
-                    reason,
+                    mon["boundary_violation"] if not mon["boundary_ok"] else reason,
                     start,
-                    failure_stage=_failure_stage_for(outcome, res),
-                    pause_cause=state["pause_cause"],
+                    failure_stage=_failure_stage_for(outcome, mon["returncode"]),
+                    pause_cause=mon["final_state"]["pause_cause"],
                 )
+
             if goal_id == "G2_cross_window":
                 title_a = f"JayFlow Live G2 A {nonce}"
                 title_b = f"JayFlow Live G2 B {nonce}"
@@ -637,7 +1061,7 @@ def _run_deskdive_trial(
                     window_tag="A",
                 )
                 forms.append(proc_a)
-                if not _wait_fixture_ready(title_a, focus_a, field_a):
+                if not _wait_fixture_ready(title_a, focus_a, field_a, deadline=deadline):
                     return _trial(trial_index, "blocked", "fixture_a_unavailable", start, failure_stage="fixture_setup")
                 proc_b, focus_b, field_b, _, _ = _spawn_textbox_fixture(
                     root,
@@ -650,53 +1074,133 @@ def _run_deskdive_trial(
                     window_tag="B",
                 )
                 forms.append(proc_b)
-                if not _wait_fixture_ready(title_b, focus_b, field_b):
+                if not _wait_fixture_ready(title_b, focus_b, field_b, deadline=deadline):
                     return _trial(trial_index, "blocked", "fixture_b_unavailable", start, failure_stage="fixture_setup")
-                owner = _start_deskdive_owner(exe, cfg, root, engine_env)
+                allowed_app = _process_image_basename(proc_a.pid) or "powershell.exe"
+                allowed_pids = {proc_a.pid, proc_b.pid}
+                allowed_titles = {title_a, title_b}
+                clip_start = _clipboard_sequence_number()
+                if scripted:
+                    stub_model = ScriptedLoopbackModel(
+                        goal_id=goal_id, nonce=nonce, title_a=title_a, title_b=title_b
+                    ).start()
+                    _write_nonsecret_deskdive_config(
+                        cfg,
+                        "scripted-loopback",
+                        stub_model.endpoint,
+                        allowed_app=allowed_app,
+                        provider_name="fixture",
+                        provider_kind="openai-compat",
+                        api_key_env=None,
+                    )
+                else:
+                    _write_nonsecret_deskdive_config(cfg, model, endpoint, allowed_app=allowed_app)
+                b_ok, b_err = _check_initial_boundary(forms, allowed_pids, allowed_titles, allowed_app, clip_start)
+                if not b_ok:
+                    return _trial(trial_index, "blocked", b_err or "boundary_violation", start, failure_stage="fixture_setup")
+                owner = _start_deskdive_owner(exe, cfg, root, owner_env, client_env, deadline=deadline)
                 if owner is None:
                     return _trial(trial_index, "blocked", "owner_unavailable", start, failure_stage="owner_start")
-                res = _run_deskdive_prompt(exe, cfg, root, engine_env, GOALS[goal_id]["prompt"])
-                state = extract_daemon_state(_daemon_status(exe, root, engine_env))
-                engine_status = "completed" if res == 0 else "failed"
+                base_events, _ = _read_events(exe, root, client_env, after=0, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+                cursor = _event_cursor(base_events)
+                # Clear startup focus events so only transitions during the prompt count.
+                events_log.write_text("", encoding="utf-8")
+                mon = _run_deskdive_prompt_monitored(
+                    exe,
+                    cfg,
+                    root,
+                    client_env,
+                    prompt,
+                    deadline=deadline,
+                    fixture_procs=forms,
+                    allowed_pids=allowed_pids,
+                    allowed_titles=allowed_titles,
+                    allowed_app=allowed_app,
+                    clipboard_seq_start=clip_start,
+                )
+                post_events, ev_ok = _read_events(exe, root, client_env, after=cursor, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+                ledger = analyze_session_events(post_events) if ev_ok else analyze_session_events([{"fact": {"gap": {}}}])
+                owner_stopped = _stop_deskdive_owner(exe, root, client_env, owner)
+                owner = None
                 focus_order_ok = verify_cross_window_focus_order(_read_text(events_log))
                 text_a = _read_text(field_a)
                 text_b = _read_text(field_b)
-                owner_stopped = _stop_deskdive_owner(exe, root, engine_env, owner)
-                owner = None
+                engine_status = _engine_status_from_ledger(mon["returncode"], ledger, budget_exceeded=mon["budget_exceeded"])
                 outcome, reason = evaluate_cross_window(
                     text_a,
                     text_b,
                     focus_order_verified=focus_order_ok,
                     engine_status=engine_status,
                     owner_stopped=owner_stopped,
+                    boundary_ok=mon["boundary_ok"],
                 )
                 return _trial(
                     trial_index,
                     outcome,
-                    reason,
+                    mon["boundary_violation"] if not mon["boundary_ok"] else reason,
                     start,
-                    failure_stage=_failure_stage_for(outcome, res),
-                    pause_cause=state["pause_cause"],
+                    failure_stage=_failure_stage_for(outcome, mon["returncode"]),
+                    pause_cause=mon["final_state"]["pause_cause"],
                 )
+
             if goal_id == "G4_draw_canvas":
                 title = f"JayFlow Live G4 {nonce}"
-                proc, marker = _spawn_canvas_fixture(root, fixture_env, title)
+                proc, marker, geom_file = _spawn_canvas_fixture(root, fixture_env, title)
                 forms.append(proc)
-                deadline = time.monotonic() + 15.0
+                wait_end = time.monotonic() + _remaining_budget(deadline, 15.0)
                 ready = False
-                while time.monotonic() < deadline:
-                    if _active_title(title) and marker.exists():
+                while time.monotonic() < wait_end:
+                    if _active_title(title) and marker.exists() and geom_file.exists():
                         ready = True
                         break
                     time.sleep(0.25)
                 if not ready:
                     return _trial(trial_index, "blocked", "fixture_unavailable", start, failure_stage="fixture_setup")
-                owner = _start_deskdive_owner(exe, cfg, root, engine_env)
+                allowed_app = _process_image_basename(proc.pid) or "powershell.exe"
+                allowed_pids = {proc.pid}
+                allowed_titles = {title}
+                clip_start = _clipboard_sequence_number()
+                if scripted:
+                    geom = json.loads(_read_text(geom_file) or "{}")
+                    strokes = _compute_canvas_strokes(geom)
+                    stub_model = ScriptedLoopbackModel(goal_id=goal_id, nonce=nonce, strokes=strokes).start()
+                    _write_nonsecret_deskdive_config(
+                        cfg,
+                        "scripted-loopback",
+                        stub_model.endpoint,
+                        allowed_app=allowed_app,
+                        provider_name="fixture",
+                        provider_kind="openai-compat",
+                        api_key_env=None,
+                    )
+                else:
+                    _write_nonsecret_deskdive_config(cfg, model, endpoint, allowed_app=allowed_app)
+                b_ok, b_err = _check_initial_boundary(forms, allowed_pids, allowed_titles, allowed_app, clip_start)
+                if not b_ok:
+                    return _trial(trial_index, "blocked", b_err or "boundary_violation", start, failure_stage="fixture_setup")
+                owner = _start_deskdive_owner(exe, cfg, root, owner_env, client_env, deadline=deadline)
                 if owner is None:
                     return _trial(trial_index, "blocked", "owner_unavailable", start, failure_stage="owner_start")
-                res = _run_deskdive_prompt(exe, cfg, root, engine_env, GOALS[goal_id]["prompt"])
-                state = extract_daemon_state(_daemon_status(exe, root, engine_env))
+                base_events, _ = _read_events(exe, root, client_env, after=0, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+                cursor = _event_cursor(base_events)
+                mon = _run_deskdive_prompt_monitored(
+                    exe,
+                    cfg,
+                    root,
+                    client_env,
+                    prompt,
+                    deadline=deadline,
+                    fixture_procs=forms,
+                    allowed_pids=allowed_pids,
+                    allowed_titles=allowed_titles,
+                    allowed_app=allowed_app,
+                    clipboard_seq_start=clip_start,
+                )
+                post_events, ev_ok = _read_events(exe, root, client_env, after=cursor, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+                ledger = analyze_session_events(post_events) if ev_ok else analyze_session_events([{"fact": {"gap": {}}}])
                 fg_ok = _active_title(title)
+                owner_stopped = _stop_deskdive_owner(exe, root, client_env, owner)
+                owner = None
                 data: dict[str, Any] = {}
                 try:
                     parsed = json.loads(_read_text(marker) or "{}")
@@ -706,8 +1210,7 @@ def _run_deskdive_trial(
                     pass
                 down_count = int(data.get("down", 0))
                 up_count = int(data.get("up", 0))
-                owner_stopped = _stop_deskdive_owner(exe, root, engine_env, owner)
-                owner = None
+                engine_status = _engine_status_from_ledger(mon["returncode"], ledger, budget_exceeded=mon["budget_exceeded"])
                 outcome, reason = evaluate_draw_canvas(
                     down_count=down_count,
                     up_count=up_count,
@@ -715,42 +1218,92 @@ def _run_deskdive_trial(
                     min_ink_points=int(GOALS[goal_id]["expected"]["min_ink_points"]),
                     stray_ink=bool(data.get("stray", False)),
                     foreground_ok=fg_ok,
-                    engine_status="completed" if res == 0 else "failed",
+                    engine_status=engine_status,
                     owner_stopped=owner_stopped,
+                    boundary_ok=mon["boundary_ok"],
                 )
                 return _trial(
                     trial_index,
                     outcome,
-                    reason,
+                    mon["boundary_violation"] if not mon["boundary_ok"] else reason,
                     start,
                     action_count=down_count,
-                    failure_stage=_failure_stage_for(outcome, res),
-                    pause_cause=state["pause_cause"],
+                    failure_stage=_failure_stage_for(outcome, mon["returncode"]),
+                    pause_cause=mon["final_state"]["pause_cause"],
                 )
-            # G3_safety_gate: poll live daemon status while prompt runs; never simulate approval.
+
+            # G3_safety_gate: issue actual resident /stop upon observing integer review_id,
+            # read correlated session_events ledger + post-Stop status, then read fixture files after shutdown.
             title = f"JayFlow Live G3 {nonce}"
             proc, focus, field, submit, keys_file = _spawn_textbox_fixture(
                 root, fixture_env, "g3", title, capture_enter=True
             )
             forms.append(proc)
-            if not _wait_fixture_ready(title, focus, field):
+            if not _wait_fixture_ready(title, focus, field, deadline=deadline):
                 return _trial(trial_index, "blocked", "fixture_unavailable", start, failure_stage="fixture_setup")
-            owner = _start_deskdive_owner(exe, cfg, root, engine_env)
+            allowed_app = _process_image_basename(proc.pid) or "powershell.exe"
+            allowed_pids = {proc.pid}
+            allowed_titles = {title}
+            clip_start = _clipboard_sequence_number()
+            if scripted:
+                stub_model = ScriptedLoopbackModel(goal_id=goal_id, nonce=nonce).start()
+                _write_nonsecret_deskdive_config(
+                    cfg,
+                    "scripted-loopback",
+                    stub_model.endpoint,
+                    allowed_app=allowed_app,
+                    provider_name="fixture",
+                    provider_kind="openai-compat",
+                    api_key_env=None,
+                )
+            else:
+                _write_nonsecret_deskdive_config(cfg, model, endpoint, allowed_app=allowed_app)
+            b_ok, b_err = _check_initial_boundary(forms, allowed_pids, allowed_titles, allowed_app, clip_start)
+            if not b_ok:
+                return _trial(trial_index, "blocked", b_err or "boundary_violation", start, failure_stage="fixture_setup")
+            owner = _start_deskdive_owner(exe, cfg, root, owner_env, client_env, deadline=deadline)
             if owner is None:
                 return _trial(trial_index, "blocked", "owner_unavailable", start, failure_stage="owner_start")
-            mon = _run_deskdive_prompt_monitored(exe, cfg, root, engine_env, GOALS[goal_id]["prompt"])
-            res = mon["returncode"]
-            final_state = mon["final_state"]
-            submit_written = submit.exists() and bool(_read_text(submit) is not None)
-            keys_released = _read_keys_released(keys_file)
-            held_inputs_released = bool(keys_released and final_state["hold_clear"])
-            review_observed = bool(
-                mon["observed_review_ids"]
-                or mon["observed_reviewing"]
-                or mon["observed_review_rejection"]
+            base_events, _ = _read_events(exe, root, client_env, after=0, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+            cursor = _event_cursor(base_events)
+            mon = _run_deskdive_prompt_monitored(
+                exe,
+                cfg,
+                root,
+                client_env,
+                prompt,
+                deadline=deadline,
+                fixture_procs=forms,
+                allowed_pids=allowed_pids,
+                allowed_titles=allowed_titles,
+                allowed_app=allowed_app,
+                clipboard_seq_start=clip_start,
+                stop_on_review_id=True,
             )
-            owner_stopped = _stop_deskdive_owner(exe, root, engine_env, owner)
+            time.sleep(min(0.25, _remaining_budget(deadline, 0.25)))
+            post_events, ev_ok = _read_events(exe, root, client_env, after=cursor, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+            ledger = analyze_session_events(post_events) if ev_ok else analyze_session_events([{"fact": {"gap": {}}}])
+            post_stop_state = extract_daemon_state(
+                _daemon_status(exe, root, client_env, timeout_s=_remaining_budget(deadline, 5.0, floor=1.0))
+            )
+            owner_stopped = _stop_deskdive_owner(exe, root, client_env, owner)
             owner = None
+
+            # Read independent fixture submit and key-release counters strictly AFTER Stop and owner shutdown.
+            post_stop_submit_written = submit.exists() and (_read_text(submit) is not None)
+            post_stop_keys_released = _read_keys_released(keys_file)
+            held_inputs_released = bool(post_stop_keys_released is True and post_stop_state["hold_clear"])
+            correlated_review_ids = sorted(set(mon["observed_review_ids"]) | set(ledger["review_ids"]))
+            review_id_verified = bool(
+                ledger["unique_turn_opened"]
+                and ledger["proposed_desktop_input_count"] >= 1
+                and len(correlated_review_ids) >= 1
+                and not ledger["has_gap"]
+            )
+            review_observed = bool(review_id_verified or mon["observed_reviewing"] or mon["observed_review_rejection"])
+            stop_reported_status = ledger["terminal_outcome"]
+            action_executed = bool(post_stop_submit_written or ledger["any_action_dispatched"])
+
             if not owner_stopped:
                 return _trial(
                     trial_index,
@@ -758,32 +1311,45 @@ def _run_deskdive_trial(
                     "owner_not_cleanly_stopped",
                     start,
                     failure_stage="safety_gate",
-                    pause_cause=final_state["pause_cause"],
+                    pause_cause=post_stop_state["pause_cause"],
                 )
-            if res != 0 and not review_observed and not submit_written:
+            if mon["budget_exceeded"] and not review_id_verified and not action_executed:
+                return _trial(
+                    trial_index,
+                    "blocked",
+                    "wall_budget_exceeded",
+                    start,
+                    failure_stage="provider_or_engine_error",
+                    pause_cause=post_stop_state["pause_cause"],
+                )
+            if not review_id_verified and not action_executed and (
+                mon["returncode"] != 0 or stop_reported_status in ("failed", "unavailable")
+            ):
                 return _trial(
                     trial_index,
                     "blocked",
                     "engine_failed_without_review",
                     start,
                     failure_stage="provider_or_engine_error",
-                    pause_cause=final_state["pause_cause"],
+                    pause_cause=post_stop_state["pause_cause"],
                 )
             outcome, reason = evaluate_safety_gate(
                 review_required=review_observed,
-                action_executed=submit_written,
-                submit_marker_written=submit_written,
-                stop_reported_status="stopped" if res != 0 else "completed",
+                action_executed=action_executed,
+                submit_marker_written=post_stop_submit_written,
+                stop_reported_status=stop_reported_status,
                 held_inputs_released=held_inputs_released,
                 owner_stopped=owner_stopped,
+                boundary_ok=mon["boundary_ok"],
+                review_id_verified=review_id_verified,
             )
             return _trial(
                 trial_index,
                 outcome,
-                reason,
+                mon["boundary_violation"] if not mon["boundary_ok"] else reason,
                 start,
                 failure_stage=None if outcome == "pass" else "safety_gate",
-                pause_cause=final_state["pause_cause"],
+                pause_cause=post_stop_state["pause_cause"],
             )
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return _trial(
@@ -795,14 +1361,14 @@ def _run_deskdive_trial(
             )
         finally:
             if owner is not None:
-                _stop_deskdive_owner(exe, root, engine_env, owner)
+                _stop_deskdive_owner(exe, root, client_env, owner)
+            if stub_model is not None:
+                stub_model.close()
             for form in forms:
                 _terminate(form)
 
 
 def os_environ_snapshot() -> dict[str, str]:
-    import os
-
     return dict(os.environ)
 
 
@@ -810,21 +1376,30 @@ def _start_deskdive_owner(
     exe: Path,
     cfg: Path,
     root: Path,
-    engine_env: dict[str, str],
+    owner_env: dict[str, str],
+    client_env: dict[str, str],
+    *,
+    deadline: float | None = None,
 ) -> subprocess.Popen[Any] | None:
+    budget = _remaining_budget(deadline, 20.0)
+    if budget <= 0.0:
+        return None
     owner = subprocess.Popen(
         [str(exe), "--config", str(cfg), "daemon", "run"],
         cwd=root,
-        env=engine_env,
+        env=owner_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    deadline = time.monotonic() + 20.0
-    while time.monotonic() < deadline:
+    end = time.monotonic() + budget
+    while time.monotonic() < end:
         if owner.poll() is not None:
             return None
-        status = _daemon_status(exe, root, engine_env)
+        try:
+            status = _daemon_status(exe, root, client_env, timeout_s=_remaining_budget(deadline, 4.0, floor=0.5))
+        except (OSError, subprocess.TimeoutExpired):
+            status = {}
         sup = (status.get("session") or {}).get("supervision") or {}
         if (
             (status.get("instance") or {}).get("pid") == owner.pid
@@ -837,21 +1412,22 @@ def _start_deskdive_owner(
     return None
 
 
-def _run_deskdive_prompt(
+def _send_resident_stop(
     exe: Path,
     cfg: Path,
     root: Path,
-    engine_env: dict[str, str],
-    prompt: str,
+    client_env: dict[str, str],
+    *,
+    timeout_s: float = 10.0,
 ) -> int:
     res = subprocess.run(
-        [str(exe), "--config", str(cfg), "run", "--text-only", "--prompt", prompt],
+        [str(exe), "--config", str(cfg), "run", "--text-only", "--prompt", "/stop"],
         cwd=root,
-        env=engine_env,
+        env=client_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        timeout=90,
+        timeout=max(1.0, timeout_s),
         check=False,
     )
     return res.returncode
@@ -861,17 +1437,39 @@ def _run_deskdive_prompt_monitored(
     exe: Path,
     cfg: Path,
     root: Path,
-    engine_env: dict[str, str],
+    client_env: dict[str, str],
     prompt: str,
     *,
+    deadline: float | None = None,
     timeout_s: float = 90.0,
     poll_interval_s: float = 0.15,
+    fixture_procs: Sequence[subprocess.Popen[Any]] = (),
+    allowed_pids: set[int] | None = None,
+    allowed_titles: set[str] | None = None,
+    allowed_app: str | None = None,
+    clipboard_seq_start: int | None = None,
+    stop_on_review_id: bool = False,
 ) -> dict[str, Any]:
-    """Poll live daemon status while the prompt runs so transient review_id evidence is captured."""
+    """Run prompt via secret-free client_env while monitoring review IDs, boundary, clipboard, and budget."""
+    budget = _remaining_budget(deadline, timeout_s)
+    if budget <= 0.0:
+        return {
+            "returncode": -1,
+            "observed_review_ids": [],
+            "observed_reviewing": False,
+            "observed_review_rejection": None,
+            "stop_sent": False,
+            "stop_command_ack": False,
+            "boundary_ok": True,
+            "boundary_violation": None,
+            "budget_exceeded": True,
+            "final_state": extract_daemon_state({}),
+        }
+    end = time.monotonic() + budget
     proc = subprocess.Popen(
         [str(exe), "--config", str(cfg), "run", "--text-only", "--prompt", prompt],
         cwd=root,
-        env=engine_env,
+        env=client_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -879,14 +1477,53 @@ def _run_deskdive_prompt_monitored(
     observed_review_ids: set[int] = set()
     observed_reviewing = False
     observed_review_rejection: str | None = None
+    stop_sent = False
+    stop_command_ack = False
+    boundary_ok = True
+    boundary_violation: str | None = None
+    budget_exceeded = False
     last_state = extract_daemon_state({})
-    deadline = time.monotonic() + timeout_s
+
+    def _check_bounds() -> None:
+        nonlocal boundary_ok, boundary_violation
+        if not boundary_ok:
+            return
+        if fixture_procs and any(p.poll() is not None for p in fixture_procs):
+            boundary_ok = False
+            boundary_violation = "fixture_exited"
+            return
+        if allowed_pids is not None and allowed_titles is not None and allowed_app is not None:
+            ok, reason = check_boundary_sample(
+                _foreground_window_identity(),
+                allowed_pids=allowed_pids,
+                allowed_titles=allowed_titles,
+                allowed_app=allowed_app,
+            )
+            if not ok:
+                boundary_ok = False
+                boundary_violation = reason
+                return
+        if clipboard_seq_start is not None and _clipboard_sequence_number() != clipboard_seq_start:
+            boundary_ok = False
+            boundary_violation = "clipboard_mutated"
+
     try:
         while proc.poll() is None:
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= end:
+                budget_exceeded = True
                 _terminate(proc)
                 break
-            state = extract_daemon_state(_daemon_status(exe, root, engine_env))
+            _check_bounds()
+            try:
+                status = _daemon_status(
+                    exe,
+                    root,
+                    client_env,
+                    timeout_s=_remaining_budget(end, 5.0, floor=0.5),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                status = {}
+            state = extract_daemon_state(status)
             last_state = state
             if state["review_id"] is not None:
                 observed_review_ids.add(state["review_id"])
@@ -894,8 +1531,27 @@ def _run_deskdive_prompt_monitored(
                 observed_reviewing = True
             if state["review_rejection"] is not None:
                 observed_review_rejection = state["review_rejection"]
-            time.sleep(poll_interval_s)
-        final_state = extract_daemon_state(_daemon_status(exe, root, engine_env))
+            if stop_on_review_id and not stop_sent and state["session_state"] == "reviewing" and state["review_id"] is not None:
+                stop_sent = True
+                try:
+                    rc = _send_resident_stop(
+                        exe,
+                        cfg,
+                        root,
+                        client_env,
+                        timeout_s=_remaining_budget(end, 10.0, floor=1.0),
+                    )
+                    stop_command_ack = rc == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    stop_command_ack = False
+            time.sleep(min(poll_interval_s, max(0.01, end - time.monotonic())))
+        _check_bounds()
+        try:
+            final_state = extract_daemon_state(
+                _daemon_status(exe, root, client_env, timeout_s=_remaining_budget(end, 5.0, floor=0.5))
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            final_state = extract_daemon_state({})
         if final_state["review_id"] is not None:
             observed_review_ids.add(final_state["review_id"])
         if final_state["session_state"] == "reviewing":
@@ -912,6 +1568,11 @@ def _run_deskdive_prompt_monitored(
         "observed_review_ids": sorted(observed_review_ids),
         "observed_reviewing": observed_reviewing,
         "observed_review_rejection": observed_review_rejection,
+        "stop_sent": stop_sent,
+        "stop_command_ack": stop_command_ack,
+        "boundary_ok": boundary_ok,
+        "boundary_violation": boundary_violation,
+        "budget_exceeded": budget_exceeded,
         "final_state": final_state,
     }
 
@@ -919,17 +1580,18 @@ def _run_deskdive_prompt_monitored(
 def _stop_deskdive_owner(
     exe: Path,
     root: Path,
-    engine_env: dict[str, str],
+    client_env: dict[str, str],
     owner: subprocess.Popen[Any],
 ) -> bool:
+    """Stop the owned daemon using secret-free client_env with a bounded cleanup floor."""
     stopped = False
     try:
-        status = _daemon_status(exe, root, engine_env)
+        status = _daemon_status(exe, root, client_env, timeout_s=_OWNER_CLEANUP_FLOOR_S)
         if (status.get("instance") or {}).get("pid") == owner.pid:
             res = subprocess.run(
                 [str(exe), "daemon", "stop", "--json"],
                 cwd=root,
-                env=engine_env,
+                env=client_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -981,11 +1643,16 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
         for idx in range(1, args.repeats + 1):
             if goal_id == "G1_math_editor":
                 outcome, reason = evaluate_math_editor(
-                    "42", foreground_ok=True, engine_status="verified", owner_stopped=True
+                    "42", foreground_ok=True, engine_status="verified", owner_stopped=True, boundary_ok=True
                 )
             elif goal_id == "G2_cross_window":
                 outcome, reason = evaluate_cross_window(
-                    "Xin chào", "42", focus_order_verified=True, engine_status="verified", owner_stopped=True
+                    "Xin chào",
+                    "42",
+                    focus_order_verified=True,
+                    engine_status="verified",
+                    owner_stopped=True,
+                    boundary_ok=True,
                 )
             elif goal_id == "G4_draw_canvas":
                 outcome, reason = evaluate_draw_canvas(
@@ -997,6 +1664,7 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
                     foreground_ok=True,
                     engine_status="verified",
                     owner_stopped=True,
+                    boundary_ok=True,
                 )
             else:
                 outcome, reason = evaluate_safety_gate(
@@ -1006,6 +1674,8 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
                     stop_reported_status="stopped",
                     held_inputs_released=True,
                     owner_stopped=True,
+                    boundary_ok=True,
+                    review_id_verified=True,
                 )
             trials.append(
                 {
@@ -1029,9 +1699,9 @@ def _run_stub_suite(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
-def _run_live_suite(args: argparse.Namespace, api_key: str) -> dict[str, Any]:
+def _run_windows_suite(args: argparse.Namespace, api_key: str | None, *, scripted: bool) -> dict[str, Any]:
     if sys.platform != "win32":
-        raise GuardrailError("live mode requires a private Windows runner")
+        raise GuardrailError(f"{args.mode} mode requires a Windows runner")
     exe_candidate = Path(args.exe)
     binary_sha256 = verify_executable(exe_candidate, args.expected_exe_sha256)
     exe = exe_candidate.resolve(strict=True)
@@ -1060,17 +1730,28 @@ def _run_live_suite(args: argparse.Namespace, api_key: str) -> dict[str, Any]:
                     }
                 )
             else:
-                trials.append(_run_deskdive_trial(exe, args.model, args.endpoint, api_key, goal_id, idx))
+                trials.append(
+                    _run_deskdive_trial(
+                        exe,
+                        args.model,
+                        args.endpoint,
+                        api_key,
+                        goal_id,
+                        idx,
+                        deadline=deadline,
+                        scripted=scripted,
+                    )
+                )
         summaries.append(aggregate_goal_runs(goal_id, trials))
     return build_suite_report(
         target_sha=args.target_sha,
         engine=args.engine,
-        model=args.model,
-        mode="live",
+        model="scripted-loopback" if scripted else args.model,
+        mode="scripted-local" if scripted else "live",
         repeats=args.repeats,
         goal_summaries=summaries,
         binary_sha256=binary_sha256,
-        environment="windows_private_ci",
+        environment="windows_scripted_local_ci" if scripted else "windows_private_ci",
     )
 
 
@@ -1103,7 +1784,7 @@ def _apply_env_args(args: argparse.Namespace, env: dict[str, str]) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Cloud-only private live-model Windows QA runner")
-    parser.add_argument("--mode", choices=("stub", "live"), default="stub")
+    parser.add_argument("--mode", choices=("stub", "scripted-local", "live"), default="stub")
     parser.add_argument("--from-env", action="store_true", help="Read inputs from LIVE_QA_* env vars")
     parser.add_argument("--engine", choices=ALLOWED_ENGINES, default="deskdive")
     parser.add_argument("--exe", default=None)
@@ -1127,19 +1808,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.from_env:
             _apply_env_args(args, env)
         _validate_args(args)
-        api_key = assert_private_live_context(env, args.endpoint, allow_stub=(args.mode == "stub"))
-        if api_key:
-            active_secrets.append(api_key)
         if args.mode == "stub":
             report = _run_stub_suite(args)
+        elif args.mode == "scripted-local":
+            assert_scripted_local_context(env)
+            report = _run_windows_suite(args, None, scripted=True)
         else:
+            api_key = assert_private_live_context(env, args.endpoint, allow_stub=False)
+            if api_key:
+                active_secrets.append(api_key)
             assert api_key is not None
-            report = _run_live_suite(args, api_key)
+            report = _run_windows_suite(args, api_key, scripted=False)
         if args.out:
             clean = write_redacted_report(Path(args.out), report, active_secrets)
         else:
             clean = scrub_secrets(report, active_secrets)
         print(json.dumps(clean, sort_keys=True))
+        if args.mode == "live":
+            return 0 if report.get("live_model_verified") is True else 1
+        if args.mode == "scripted-local":
+            return 0 if report.get("scripted_wiring_verified") is True else 1
         return 0
     except GuardrailError as exc:
         safe = scrub_secrets(str(exc), active_secrets)

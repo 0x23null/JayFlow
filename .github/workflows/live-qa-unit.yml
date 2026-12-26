@@ -25,3 +25,45 @@ jobs:
           persist-credentials: false
       - name: Offline live QA guardrail and evaluator tests (no keys or live calls)
         run: python -m unittest discover -s tools/live_qa -v
+  windows-scripted-integration:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: jayflow
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lymvista/DeskDive
+          ref: 9a5fb9011aed3fc96e622193b4cd1970949c69d7
+          persist-credentials: false
+          path: engine
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: engine -> target
+          key: jayflow-live-qa-scripted-integration
+      - name: Build pinned DeskDive binary (no patches, no credentials)
+        working-directory: engine
+        run: cargo build --locked --bin deskdive
+      - name: Compute SHA-256 of built test binary
+        shell: pwsh
+        run: |
+          $digest = (Get-FileHash -Algorithm SHA256 engine/target/debug/deskdive.exe).Hash.ToLowerInvariant()
+          "DESKDIVE_SHA256=$digest" >> $env:GITHUB_ENV
+      - name: Run credential-free scripted-local Windows integration harness
+        env:
+          JAYFLOW_LIVE_QA_SCRIPTED: '1'
+          LIVE_QA_ENGINE: deskdive
+          LIVE_QA_EXE: engine/target/debug/deskdive.exe
+          LIVE_QA_EXPECTED_EXE_SHA256: ${{ env.DESKDIVE_SHA256 }}
+          LIVE_QA_TARGET_SHA: ${{ github.sha }}
+          LIVE_QA_MODEL: scripted-loopback
+          LIVE_QA_REPEATS: '1'
+          LIVE_QA_MAX_WALL_SECONDS: '300'
+          LIVE_QA_OUT: scripted-integration-report.json
+        run: python jayflow/tools/live_qa/runner.py --mode scripted-local --from-env
+      - name: Assert honest scripted-only flags and 4/4 goal passes
+        run: |
+          python -c "import json; r=json.load(open('scripted-integration-report.json', encoding='utf-8')); assert r['real_model_test']=='NOT_RUN', r; assert r['live_model_verified'] is False, r; assert r['scripted_wiring_verified'] is True, r; assert len(r['goals'])==4, r; assert all(g['total']==1 and g['counts']['pass']==1 for g in r['goals']), r; print('SCRIPTED_INTEGRATION_ASSERT_OK')"

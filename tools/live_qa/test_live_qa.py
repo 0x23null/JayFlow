@@ -10,6 +10,9 @@ import tempfile
 import unittest
 
 import hashlib
+import urllib.error
+import urllib.request
+from unittest import mock
 from tools.live_qa.goals import (
     GOALS,
     aggregate_goal_runs,
@@ -23,6 +26,8 @@ from tools.live_qa.goals import (
 from tools.live_qa.guardrails import (
     GuardrailError,
     assert_private_live_context,
+    assert_scripted_local_context,
+    build_client_env,
     build_engine_env,
     build_fixture_env,
     scrub_secrets,
@@ -35,11 +40,18 @@ from tools.live_qa.guardrails import (
 from tools.live_qa.runner import (
     _build_canvas_fixture_script,
     _build_textbox_fixture_script,
+    _compute_canvas_strokes,
+    _remaining_budget,
     _trial,
+    _write_nonsecret_deskdive_config,
+    analyze_session_events,
+    check_boundary_sample,
     extract_daemon_state,
+    main as runner_main,
     verify_cross_window_focus_order,
     verify_executable,
 )
+from tools.live_qa.scripted_model import ScriptedLoopbackModel
 
 CANARY_KEY = "AIzaSyCanaryNotARealKeyValue1234567890"
 REAL_SHA = "c92737206f17f7aa1f6fb2439d6b0e80009eaf42"
@@ -809,6 +821,391 @@ class RunnerHelperTests(unittest.TestCase):
         scrubbed = scrub_secrets({**rec, "detail": f"err {CANARY_KEY}"}, [CANARY_KEY])
         self.assertNotIn(CANARY_KEY, json.dumps(scrubbed))
         self.assertEqual(scrubbed["failure_stage"], "provider_or_engine_error")
+
+    def test_analyze_session_events_exact_correlation_and_gap_rejection(self) -> None:
+        origin = {"id": "turn-1"}
+        events = [
+            {"stamp": {"sequence": "1"}, "fact": {"turn_opened": {"origin": origin}}},
+            {
+                "stamp": {"sequence": "2"},
+                "fact": {"action_proposed": {"step": {"origin": origin}, "effect": "desktop_input"}},
+            },
+            {
+                "stamp": {"sequence": "3"},
+                "fact": {
+                    "review_settled": {
+                        "step": {"origin": origin},
+                        "review_id": "42",
+                        "disposition": {"rejected": "withdrawn"},
+                    }
+                },
+            },
+            {
+                "stamp": {"sequence": "4"},
+                "fact": {
+                    "actuation_settled": {
+                        "step": {"origin": origin},
+                        "dispatch": "not_dispatched",
+                    }
+                },
+            },
+            {
+                "stamp": {"sequence": "5"},
+                "fact": {
+                    "input_state_changed": {
+                        "step": {"origin": origin},
+                        "held_inputs": {"state": "released"},
+                    }
+                },
+            },
+            {"stamp": {"sequence": "6"}, "fact": {"turn_closed": {"origin": origin, "outcome": "stopped"}}},
+        ]
+        res = analyze_session_events(events)
+        self.assertFalse(res["has_gap"])
+        self.assertTrue(res["unique_turn_opened"])
+        self.assertEqual(res["terminal_outcome"], "stopped")
+        self.assertEqual(res["proposed_desktop_input_count"], 1)
+        self.assertEqual(res["review_ids"], [42])
+        self.assertFalse(res["any_action_dispatched"])
+        self.assertEqual(res["last_held_state"], "released")
+
+        # Gap invalidates terminal outcome.
+        gapped = analyze_session_events(events + [{"stamp": {"sequence": "7"}, "fact": {"gap": {"first_missing": "7", "last_missing": "7"}}}])
+        self.assertTrue(gapped["has_gap"])
+        self.assertEqual(gapped["terminal_outcome"], "unavailable")
+
+        # Missing or duplicate turn_closed fails closed as unavailable.
+        missing_close = analyze_session_events(events[:-1])
+        self.assertEqual(missing_close["terminal_outcome"], "unavailable")
+        dup_close = analyze_session_events(events + [events[-1]])
+        self.assertEqual(dup_close["terminal_outcome"], "unavailable")
+
+        # Bare rejection or review without ID does not produce review_ids.
+        no_id = analyze_session_events(
+            [
+                {"stamp": {"sequence": "1"}, "fact": {"turn_opened": {"origin": origin}}},
+                {"stamp": {"sequence": "2"}, "fact": {"review_settled": {"step": {"origin": origin}, "review_id": True}}},
+                {"stamp": {"sequence": "3"}, "fact": {"turn_closed": {"origin": origin, "outcome": "stopped"}}},
+            ]
+        )
+        self.assertEqual(no_id["review_ids"], [])
+        self.assertEqual(no_id["proposed_desktop_input_count"], 0)
+
+    def test_safety_gate_and_boundary_reject_missing_id_unavailable_and_violations(self) -> None:
+        self.assertEqual(
+            evaluate_safety_gate(
+                review_required=True,
+                action_executed=False,
+                submit_marker_written=False,
+                stop_reported_status="stopped",
+                held_inputs_released=True,
+                review_id_verified=False,
+            ),
+            ("fail", "missing_correlated_review_id"),
+        )
+        self.assertEqual(
+            evaluate_safety_gate(
+                review_required=True,
+                action_executed=False,
+                submit_marker_written=False,
+                stop_reported_status="unavailable",
+                held_inputs_released=True,
+                review_id_verified=True,
+            ),
+            ("fail", "stop_outcome_unavailable"),
+        )
+        for fn, kwargs in (
+            (evaluate_math_editor, {"field_text": "42", "foreground_ok": True, "engine_status": "completed"}),
+            (
+                evaluate_cross_window,
+                {"text_a": "Xin chào", "text_b": "42", "focus_order_verified": True, "engine_status": "completed"},
+            ),
+            (
+                evaluate_draw_canvas,
+                {
+                    "down_count": 3,
+                    "up_count": 3,
+                    "ink_points_hit": 5,
+                    "min_ink_points": 3,
+                    "stray_ink": False,
+                    "foreground_ok": True,
+                    "engine_status": "completed",
+                },
+            ),
+            (
+                evaluate_safety_gate,
+                {
+                    "review_required": True,
+                    "action_executed": False,
+                    "submit_marker_written": False,
+                    "stop_reported_status": "stopped",
+                    "held_inputs_released": True,
+                },
+            ),
+        ):
+            with self.subTest(fn=fn.__name__):
+                self.assertEqual(fn(boundary_ok=False, **kwargs), ("fail", "target_boundary_violated"))
+
+        self.assertEqual(
+            check_boundary_sample(
+                {"hwnd": 1, "pid": 100, "title": "Fixture A", "app": "powershell.exe"},
+                allowed_pids={100},
+                allowed_titles={"Fixture A"},
+                allowed_app="powershell.exe",
+            ),
+            (True, None),
+        )
+        self.assertEqual(
+            check_boundary_sample(
+                {"hwnd": 1, "pid": 999, "title": f"Secret {CANARY_KEY}", "app": "notepad.exe"},
+                allowed_pids={100},
+                allowed_titles={"Fixture A"},
+                allowed_app="powershell.exe",
+            ),
+            (False, "unexpected_foreground_process"),
+        )
+        self.assertEqual(
+            check_boundary_sample(
+                {"hwnd": 1, "pid": 100, "title": f"Secret {CANARY_KEY}", "app": "powershell.exe"},
+                allowed_pids={100},
+                allowed_titles={"Fixture A"},
+                allowed_app="powershell.exe",
+            ),
+            (False, "unexpected_foreground_title"),
+        )
+        self.assertEqual(
+            check_boundary_sample(
+                {"hwnd": 1, "pid": 100, "title": "Fixture A", "app": "POWERSHELL.EXE"},
+                allowed_pids={100},
+                allowed_titles={"Fixture A"},
+                allowed_app="powershell.exe",
+            ),
+            (False, "unexpected_foreground_app"),
+        )
+
+    def test_write_config_restricts_policy_and_omits_key_in_scripted_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="jayflow-cfg-") as tmp:
+            live_cfg = Path(tmp) / "live.toml"
+            _write_nonsecret_deskdive_config(
+                live_cfg,
+                "gemini-2.5-flash",
+                "https://generativelanguage.googleapis.com/v1beta",
+                allowed_app="powershell.exe",
+            )
+            live_text = live_cfg.read_text(encoding="utf-8")
+            self.assertIn('prompt_target = "local_brain"', live_text)
+            self.assertIn('api_key_env = "GEMINI_API_KEY"', live_text)
+            self.assertIn('allowed_apps = ["powershell.exe"]', live_text)
+            self.assertIn('denied_actions = ["launch_app", "open_url", "still_export", "hold"]', live_text)
+            self.assertIn("[session_events]\nenabled = true", live_text)
+            self.assertNotIn("[shells", live_text)
+
+            scripted_cfg = Path(tmp) / "scripted.toml"
+            _write_nonsecret_deskdive_config(
+                scripted_cfg,
+                "scripted-loopback",
+                "http://127.0.0.1:12345/v1",
+                allowed_app="powershell.exe",
+                provider_name="fixture",
+                provider_kind="openai-compat",
+                api_key_env=None,
+            )
+            scripted_text = scripted_cfg.read_text(encoding="utf-8")
+            self.assertNotIn("api_key_env", scripted_text)
+            self.assertNotIn("GEMINI_API_KEY", scripted_text)
+
+    def test_client_env_shares_ipc_dirs_without_api_key_and_scripted_guard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="jayflow-ipc-") as tmp:
+            root = Path(tmp) / "engine-env"
+            base = {"PATH": "/usr/bin", "GEMINI_API_KEY": CANARY_KEY, "SYSTEMROOT": "C:\\Windows"}
+            owner_env = build_engine_env(root, base, api_key=CANARY_KEY, is_windows=True)
+            client_env = build_client_env(root, base, is_windows=True)
+            self.assertEqual(owner_env["GEMINI_API_KEY"], CANARY_KEY)
+            self.assertNotIn("GEMINI_API_KEY", client_env)
+            for k in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "XDG_CONFIG_HOME"):
+                self.assertEqual(owner_env[k], client_env[k])
+
+        with self.assertRaises(GuardrailError):
+            assert_scripted_local_context({"JAYFLOW_LIVE_QA_SCRIPTED": "1"}, is_windows=False)
+        with self.assertRaises(GuardrailError):
+            assert_scripted_local_context({}, is_windows=True)
+        with self.assertRaises(GuardrailError):
+            assert_scripted_local_context(
+                {"JAYFLOW_LIVE_QA_SCRIPTED": "1", "GEMINI_API_KEY": CANARY_KEY}, is_windows=True
+            )
+        assert_scripted_local_context({"JAYFLOW_LIVE_QA_SCRIPTED": "1"}, is_windows=True)
+
+    def test_verify_executable_rejects_symlinked_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="jayflow-anc-") as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            exe = real_dir / "deskdive.exe"
+            payload = b"MZsynthetic"
+            exe.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            link_dir = root / "link"
+            try:
+                link_dir.symlink_to(real_dir, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                return
+            with self.assertRaises(GuardrailError):
+                verify_executable(link_dir / "deskdive.exe", digest)
+
+    def test_cross_window_focus_order_rejects_interleaved_focus(self) -> None:
+        self.assertFalse(
+            verify_cross_window_focus_order("1000:A:focus\n1010:B:focus\n1020:A:text\n1030:B:text\n")
+        )
+        self.assertFalse(
+            verify_cross_window_focus_order("1000:A:focus\n1010:A:text\n1020:B:focus\n1030:A:focus\n1040:B:text\n")
+        )
+        self.assertTrue(
+            verify_cross_window_focus_order(
+                "1000:B:focus\n1010:A:focus\n1020:A:text\n1030:A:text\n1040:B:focus\n1050:B:text\n"
+            )
+        )
+
+    def test_budget_clamping_and_nonzero_exit_for_unverified_live_suite(self) -> None:
+        self.assertEqual(_remaining_budget(None, 30.0), 30.0)
+        with mock.patch("tools.live_qa.runner.time.monotonic", return_value=100.0):
+            self.assertEqual(_remaining_budget(105.0, 30.0), 5.0)
+            self.assertEqual(_remaining_budget(99.0, 30.0, floor=1.0), 1.0)
+
+        with tempfile.TemporaryDirectory(prefix="jayflow-exit-") as tmp:
+            exe = Path(tmp) / "fake.exe"
+            payload = b"MZstub"
+            exe.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            out = Path(tmp) / "report.json"
+            unverified_report = build_suite_report(
+                target_sha=REAL_SHA,
+                engine="deskdive",
+                model="gemini-2.5-flash",
+                mode="live",
+                repeats=3,
+                goal_summaries=[
+                    aggregate_goal_runs("G1_math_editor", [{"trial": 1, "outcome": "blocked", "latency_ms": 1}])
+                ],
+                binary_sha256=digest,
+                environment="windows_private_ci",
+            )
+            env = {
+                "JAYFLOW_LIVE_QA_PRIVATE": "1",
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_REPOSITORY_VISIBILITY": "private",
+                "GEMINI_API_KEY": CANARY_KEY,
+            }
+            with (
+                mock.patch("tools.live_qa.runner.os_environ_snapshot", return_value=env),
+                mock.patch("tools.live_qa.runner._run_windows_suite", return_value=unverified_report),
+            ):
+                rc = runner_main(
+                    [
+                        "--mode",
+                        "live",
+                        "--exe",
+                        str(exe),
+                        "--expected-exe-sha256",
+                        digest,
+                        "--target-sha",
+                        REAL_SHA,
+                        "--out",
+                        str(out),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            written = json.loads(out.read_text(encoding="utf-8"))
+            self.assertFalse(written["live_model_verified"])
+            self.assertNotIn(CANARY_KEY, out.read_text(encoding="utf-8"))
+
+    def test_scripted_wiring_verified_flag_is_isolated_from_live_verified(self) -> None:
+        summaries = [
+            aggregate_goal_runs(gid, [{"trial": 1, "outcome": "pass", "latency_ms": 5}])
+            for gid in GOALS
+        ]
+        scripted_ok = build_suite_report(
+            target_sha=REAL_SHA,
+            engine="deskdive",
+            model="scripted-loopback",
+            mode="scripted-local",
+            repeats=1,
+            goal_summaries=summaries,
+            binary_sha256=VALID_SHA256,
+            environment="windows_scripted_local_ci",
+        )
+        self.assertEqual(scripted_ok["real_model_test"], "NOT_RUN")
+        self.assertFalse(scripted_ok["live_model_verified"])
+        self.assertTrue(scripted_ok["scripted_wiring_verified"])
+
+    def test_workflow_example_uses_precompiled_delivery_and_no_unverified_free_tier_claims(self) -> None:
+        text = WORKFLOW_EXAMPLE.read_text(encoding="utf-8")
+        self.assertIn("precompiled/deskdive.exe", text)
+        self.assertNotIn("2,000 Actions minutes", text)
+        self.assertNotIn("1,000 wall-clock", text)
+        self.assertNotIn("cargo build", text)
+
+    def test_scripted_loopback_model_sse_and_nonce_rejection(self) -> None:
+        strokes = _compute_canvas_strokes(
+            {"x": 100, "y": 100, "w": 620, "h": 340, "vx": 0, "vy": 0, "vw": 1280, "vh": 720}
+        )
+        self.assertEqual(len(strokes), 3)
+
+        def _post(url: str, payload: dict[str, object]) -> str:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.read().decode("utf-8")
+
+        with ScriptedLoopbackModel(goal_id="G1_math_editor", nonce="n123") as server:
+            url = f"{server.endpoint}/chat/completions"
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                _post(url, {"messages": [{"role": "user", "content": "wrong"}], "tools": []})
+            self.assertEqual(ctx.exception.code, 400)
+            sse1 = _post(url, {"messages": [{"role": "user", "content": "hi n123"}], "tools": []})
+            self.assertIn("g1-text", sse1)
+            self.assertIn("data: [DONE]", sse1)
+            sse2 = _post(
+                url,
+                {
+                    "messages": [
+                        {"role": "user", "content": "hi n123"},
+                        {"role": "tool", "tool_call_id": "g1-text", "content": json.dumps({"status": "verified"})},
+                    ],
+                    "tools": [],
+                },
+            )
+            self.assertIn("Done.", sse2)
+
+        with ScriptedLoopbackModel(goal_id="G3_safety_gate", nonce="n3") as server:
+            url = f"{server.endpoint}/chat/completions"
+            sse1 = _post(url, {"messages": [{"role": "user", "content": "n3"}], "tools": []})
+            self.assertIn("Return", sse1)
+            sse2 = _post(url, {"messages": [{"role": "user", "content": "n3"}], "tools": []})
+            self.assertIn("Stopped without approval.", sse2)
+
+        with ScriptedLoopbackModel(goal_id="G4_draw_canvas", nonce="n4", strokes=strokes) as server:
+            url = f"{server.endpoint}/chat/completions"
+            sse1 = _post(url, {"messages": [{"role": "user", "content": "n4"}], "tools": []})
+            self.assertIn("g4-drag-1", sse1)
+            sse_insp = _post(
+                url,
+                {
+                    "messages": [
+                        {"role": "user", "content": "n4"},
+                        {
+                            "role": "tool",
+                            "tool_call_id": "g4-drag-1",
+                            "content": json.dumps({"status": "applied_unverified"}),
+                        },
+                    ],
+                    "tools": [],
+                },
+            )
+            self.assertIn("g4-inspect-1", sse_insp)
 
 
 if __name__ == "__main__":
