@@ -2162,7 +2162,7 @@ index 75dba99..ebcbb6b 100644
 +    }
 +}
 diff --git a/src/overlay/layout.rs b/src/overlay/layout.rs
-index c73d7e5..0564591 100644
+index c73d7e5..89e0c78 100644
 --- a/src/overlay/layout.rs
 +++ b/src/overlay/layout.rs
 @@ -212,6 +212,7 @@ pub struct PillLayout {
@@ -2173,15 +2173,35 @@ index c73d7e5..0564591 100644
      pub(super) status: Rect,
      pub(super) notice: Option<MsgKey>,
      pub(super) review: Option<(Rect, String)>,
-@@ -368,6 +369,7 @@ impl PillLayout {
+@@ -219,6 +220,7 @@ pub struct PillLayout {
+     pub(super) host: Rect,
+     pub(super) locale: Locale,
+     pub(super) muted: bool,
++    pub(super) disconnected: bool,
+     pub(super) sharing: bool,
+     pub(super) recording: Option<RecordingMark>,
+     live_width: u32,
+@@ -368,8 +370,19 @@ impl PillLayout {
              confirm: None,
              cancel: None,
              card: None,
 +            reply_card: None,
              locale: options.locale,
              muted: false,
++            disconnected: {
++                #[cfg(all(windows, feature = "jayflow-desktop"))]
++                {
++                    crate::jayflow_setup::gui_idle() && *state == PillState::Ready && !trusted
++                }
++                #[cfg(not(all(windows, feature = "jayflow-desktop")))]
++                {
++                    false
++                }
++            },
              sharing: false,
-@@ -393,6 +395,7 @@ impl PillLayout {
+             recording: None,
+             live_width: 0,
+@@ -393,6 +406,7 @@ impl PillLayout {
              let paused = *state == PillState::Paused;
              let mut labels = [
                  StatusReady,
@@ -2189,7 +2209,7 @@ index c73d7e5..0564591 100644
                  StatusListening,
                  StatusMicMuted,
                  StatusRunning,
-@@ -594,10 +597,56 @@ impl PillLayout {
+@@ -594,10 +608,56 @@ impl PillLayout {
          );
      }
  
@@ -2249,7 +2269,7 @@ index c73d7e5..0564591 100644
      }
  
      pub(super) fn update_recording(&mut self, recording: &RecordingStatus) {
-@@ -810,6 +859,27 @@ impl PillLayout {
+@@ -810,6 +870,27 @@ impl PillLayout {
          }
      }
  
@@ -2277,7 +2297,7 @@ index c73d7e5..0564591 100644
      pub(super) fn interactive(&self, state: &PillState) -> InteractiveLayout {
          let local_and_screen = |r: Rect| {
              (
-@@ -823,7 +893,7 @@ impl PillLayout {
+@@ -823,7 +904,7 @@ impl PillLayout {
          };
          InteractiveLayout {
              bounds: self.bounds,
@@ -2286,7 +2306,7 @@ index c73d7e5..0564591 100644
              resume: self.resume,
              orb: self.orb,
              stop: self.stop.map(local_and_screen),
-@@ -878,6 +948,12 @@ impl PillLayout {
+@@ -878,6 +959,12 @@ impl PillLayout {
          if *state != PillState::Editing && hit(self.editor) {
              return Some(BeginEdit);
          }
@@ -2299,7 +2319,7 @@ index c73d7e5..0564591 100644
          None
      }
  }
-@@ -919,6 +995,60 @@ mod tests {
+@@ -919,6 +1006,60 @@ mod tests {
          }
      }
  
@@ -2445,10 +2465,39 @@ index 0846036..5df8850 100644
              quit_left - 44.,
          );
 diff --git a/src/overlay/render.rs b/src/overlay/render.rs
-index 2032d67..de233ee 100644
+index 2032d67..8d25bf9 100644
 --- a/src/overlay/render.rs
 +++ b/src/overlay/render.rs
-@@ -1223,7 +1223,11 @@ impl Renderer {
+@@ -1128,6 +1128,28 @@ impl Renderer {
+                 if *state == PillState::Editing {
+                     pencil(&mut p, x, y);
+                     self.editor(&mut p, r, editor, c.text(PlaceholderInput), s);
++                } else if layout.disconnected {
++                    let gx = r.x as f32 + r.width as f32 / 2.;
++                    let gy = center;
++                    // A gear identifies the local settings action. Do not show
++                    // a writing icon when no model can receive a prompt.
++                    stroke(
++                        &mut p,
++                        &PathBuilder::from_circle(gx, gy, 4.8 * s).unwrap(),
++                        INK,
++                        1.8 * s,
++                    );
++                    for tooth in 0..8 {
++                        let angle = tooth as f32 * std::f32::consts::FRAC_PI_4;
++                        let (sin, cos) = angle.sin_cos();
++                        segment(
++                            &mut p,
++                            (gx + cos * 5.2 * s, gy + sin * 5.2 * s),
++                            (gx + cos * 7.3 * s, gy + sin * 7.3 * s),
++                            INK,
++                            2.2,
++                        );
++                    }
+                 } else {
+                     pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
+                 }
+@@ -1223,7 +1245,11 @@ impl Renderer {
                          StatusStopped
                      } else {
                          stroke(&mut p, &path, INK, 1.8 * s);
@@ -2461,8 +2510,11 @@ index 2032d67..de233ee 100644
                      }
                  }
                  PillState::Editing | PillState::Reviewing(_) => StatusEditing,
-@@ -1264,7 +1268,13 @@ impl Renderer {
+@@ -1262,9 +1288,16 @@ impl Renderer {
+                     true,
+                 );
              } else if matches!(state, PillState::Ready | PillState::Listening)
++                && !layout.disconnected
                  && !layout.muted
                  && layout.notice.is_none()
 +                && layout.reply_card.is_none()
@@ -2475,24 +2527,20 @@ index 2032d67..de233ee 100644
              {
                  let target = c.text(foreground::target_key(view.target));
                  let detail = view
-@@ -1299,13 +1309,97 @@ impl Renderer {
+@@ -1299,13 +1332,93 @@ impl Renderer {
                  self.wrapped(
                      &mut p,
                      status,
 -                    c.text(layout.notice.unwrap_or(key)),
 +                    {
-+                        let label = c.text(layout.notice.unwrap_or(key));
-+                        #[cfg(all(windows, feature = "jayflow-desktop"))]
-+                        if crate::jayflow_setup::gui_idle()
++                        if layout.disconnected
 +                            && *state == PillState::Ready
 +                            && layout.notice.is_none()
 +                        {
 +                            "AI settings"
 +                        } else {
-+                            label
++                            c.text(layout.notice.unwrap_or(key))
 +                        }
-+                        #[cfg(not(all(windows, feature = "jayflow-desktop")))]
-+                        label
 +                    },
                      s,
                      Weight::SEMIBOLD,
@@ -2574,7 +2622,7 @@ index 2032d67..de233ee 100644
          if let Some((area, text)) = &layout.review {
              let mut buffer =
                  wrap_text(&mut self.fonts, text, Some(area.width), s, Weight::SEMIBOLD);
-@@ -1620,6 +1714,99 @@ impl Renderer {
+@@ -1620,6 +1733,105 @@ impl Renderer {
  
  #[cfg(test)]
  mod tests {
@@ -2608,6 +2656,7 @@ index 2032d67..de233ee 100644
 +                Some(reply(CommandOutcome::AppliedUnverified)),
 +            ),
 +            ("stopped", PillState::Terminated, None),
++            ("disconnected", PillState::Ready, None),
 +        ];
 +        let mut rendered = Vec::new();
 +        for (name, state, view) in cases {
@@ -2624,6 +2673,10 @@ index 2032d67..de233ee 100644
 +                &HudPresentation::None,
 +                &mut renderer.fonts,
 +            );
++            if name == "disconnected" {
++                layout.disconnected = true;
++                assert!(layout.editor.is_some());
++            }
 +            if let Some(reply) = view.as_ref().and_then(|v| v.reply.as_ref()) {
 +                layout.speech_width(1.);
 +                layout.reserve_reply(reply, &mut renderer.fonts);
@@ -2669,6 +2722,7 @@ index 2032d67..de233ee 100644
 +        }
 +        assert!(rendered[3].height() > rendered[0].height());
 +        assert_ne!(rendered[3].data(), rendered[4].data());
++        assert_ne!(rendered[0].data(), rendered[6].data());
 +    }
 +
      use super::*;
