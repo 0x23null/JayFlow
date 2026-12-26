@@ -5,6 +5,22 @@ handoff context for humans and agents working in the same repository.
 Maintain it as facts change. Do not include the user's private conversations,
 credentials, account records or private paths.
 
+## 0.2.4 preview 1 review for Jay
+
+The experimental patch on top of `4721236` separates HUD dragging from
+edit entry, preserves local Stop and protocol receipts, and marks local
+desktop actions unverified even when the model says it finished. It also
+adds exact system-app shortcuts, Vietnamese high-impact label checks and
+a warning before disconnecting a configured session. See
+[the rebuild notes](../rebuild/deskdive/README.md#preview-1-stabilization).
+
+Linux scripted tests reproduced and then passed the pill and interrupted
+command regressions. A simulated wrong numeric entry followed by “Done!”
+now leaves the companion unverified. The Windows x64 cross-build does
+not prove native behavior. Next, run the isolated Windows fixtures and
+check physical Stop, the actual Calculator display and free-form Paint
+drawing with consent. Keep #3, #21, #22, #31 and #35 open pending evidence.
+
 ## Mission and UX
 Build a real, lightweight Windows desktop agent with the feel of Skydive:
 a top-center floating pill; click or global shortcut to expand; natural
