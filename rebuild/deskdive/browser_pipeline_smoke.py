@@ -294,6 +294,52 @@ def visible_marker_windows(nonce,stage=False):
 TITLE_KEYWORDS=("welcome","sign in","new tab","set up","restore","privacy","access denied","can't reach","127.0.0.1","localhost","microsoft edge","chrome","start without","complete setup","confirm","continue","import","profile","personalize")
 UIA_KEYWORDS=("welcome","sign in","start without","complete setup","confirm","continue","privacy","personalize","import","get started","not now","accept","close","new tab","address and search bar","microsoft edge","jayflow")
 ALLOWED_BROWSER_CLASSES={"Chrome_WidgetWin_1","Chrome_WidgetWin_0","MozillaWindowClass","IEFrame"}
+ALLOWED_LEDGER_ACTUATION_KEYS={"dispatch","refusal","reason","code","kind","action","observation_id","origin","step","error"}
+ALLOWED_LEDGER_FACT_KINDS={"turn_opened","turn_closed","actuation_settled","verification_settled","review_opened","review_settled","pause_entered","error_recorded","stop_requested","gap"}
+
+
+def gui_failure_category(reason):
+    text=str(reason or "").strip().lower()
+    if not text:return "empty"
+    for needle,cat in (
+        ("stale target","stale_target"),("staletarget","stale_target"),("target changed","stale_target"),
+        ("stale context","stale_context"),("stalecontext","stale_context"),("stale observation","stale_context"),
+        ("protected","protected_entry"),("password","protected_entry"),
+        ("entry evidence","entry_evidence_required"),("entryevidencerequired","entry_evidence_required"),("unknown focus","entry_evidence_required"),
+        ("policy","policy_denied"),("denied","policy_denied"),
+        ("input unavailable","input_unavailable"),("inputunavailable","input_unavailable"),("sendinput","input_unavailable"),("elevated","input_unavailable"),
+        ("preflight","preflight_unavailable"),
+        ("confirmation","confirmation_or_review_unavailable"),("review","confirmation_or_review_unavailable"),
+        ("surface","surface_revoked"),("expired","observation_expired"),
+        ("no longer a browser","not_browser"),("contradicted","contradicted"),
+        ("cancelled","cancelled"),("canceled","cancelled"),
+        ("timeout","timeout"),("deadline","timeout"),
+        ("foreground","window_or_focus"),("focus","window_or_focus"),("window","window_or_focus"),
+        ("chord","key_or_unsupported"),("unsupported","key_or_unsupported"),("key","key_or_unsupported"),
+    ):
+        if needle in text:return cat
+    return "other"
+
+
+def safe_ledger_summary(events):
+    acts=[e["fact"]["actuation_settled"] for e in events if "actuation_settled" in e.get("fact",{})]
+    opened=[e["fact"]["turn_opened"].get("origin") for e in events if "turn_opened" in e.get("fact",{})]
+    closed=[e["fact"]["turn_closed"].get("outcome") for e in events if "turn_closed" in e.get("fact",{}) and len(opened)==1 and e["fact"]["turn_closed"].get("origin")==opened[0]]
+    fact_kinds=[]
+    for e in events[:32]:
+        fact=e.get("fact",{})
+        if isinstance(fact,dict) and len(fact)==1:
+            k=next(iter(fact))
+            fact_kinds.append(k if k in ALLOWED_LEDGER_FACT_KINDS else "other")
+    return {
+        "dispatch_categories":[a.get("dispatch") if a.get("dispatch") in ("dispatched","not_dispatched","partial","uncertain","already_satisfied") else "other" for a in acts],
+        "ledger_actuation_keys":sorted({k for a in acts for k in a.keys() if k in ALLOWED_LEDGER_ACTUATION_KEYS}),
+        "ledger_refusals":[gui_failure_category(a.get("refusal") or a.get("reason") or a.get("code") or a.get("error") or "") for a in acts if any(k in a for k in ("refusal","reason","code","error"))],
+        "ledger_verification":[v.get("disposition") if v.get("disposition") in {"confirmed","contradicted","uncertain","unavailable","not_requested"} else "other" for e in events if (v:=e.get("fact",{}).get("verification_settled"))],
+        "ledger_fact_kinds":fact_kinds,
+        "no_gap":not any("gap" in e.get("fact",{}) for e in events),
+        "terminal_outcome":closed[0] if len(closed)==1 and closed[0] in {"completed","planned","cancelled","stopped","failed","applied_unverified"} else "missing_or_ambiguous",
+    }
 
 
 def uia_fg_categories(hwnd):
@@ -865,6 +911,9 @@ const intervalPair=setInterval(()=>{{
                         # actual receipt and independent omnibox verification.
                         if stage==0 and fixture_active() and not got_page.is_set():
                             started_at=time.monotonic()
+                            report["gui_stage0_fg_matches_staging"]=(foreground_browser_identity()==staging_identity)
+                            report["gui_stage0_title_has_staging_marker"]=bool(visible_marker_windows(nonce,stage=True))
+                            report["gui_stage0_chrome_alive"]=(browser_launcher is not None and browser_launcher.poll() is None)
                             stage=1;part={"functionCall":{"id":"gui-focus","name":"key","args":{"chord":["Ctrl","L"]}}}
                         elif stage in (1,2,3):
                             previous={1:"gui-focus",2:"gui-text",3:"gui-enter"}[stage]
@@ -875,7 +924,15 @@ const intervalPair=setInterval(()=>{{
                                     if fr.get("id")==previous:receipt=fr.get("response",{}).get("result",{})
                             status=receipt.get("status")
                             report[previous+"_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                            verdict=receipt.get("verdict")
+                            kind=next(iter(verdict),None) if isinstance(verdict,dict) and len(verdict)==1 else None
+                            report[previous+"_verdict"]=kind if kind in {"confirmed","contradicted","uncertain"} else "unavailable"
                             if status not in {"verified","executed","applied_unverified"}:
+                                report[previous+"_failure_category"]=gui_failure_category(receipt.get("reason") or receipt.get("error") or receipt.get("message") or "")
+                                report[previous+"_receipt_keys"]=sorted(k for k in receipt.keys() if k in {"status","reason","error","verdict","message","code","observation_id","dispatch"})
+                                report[previous+"_fg_matches_staging"]=(foreground_browser_identity()==staging_identity)
+                                report[previous+"_fg_is_browser"]=(foreground_browser_identity() is not None)
+                                report[previous+"_chrome_alive"]=(browser_launcher is not None and browser_launcher.poll() is None)
                                 self.send_error(409);return
                             if stage==1:
                                 report["gui_staging_address_exact"]=address_bar_exact(staging_identity,endpoint+staging_route,True)
@@ -996,6 +1053,7 @@ const intervalPair=setInterval(()=>{{
         if warm:
             # A verified warm browser is test setup, not a successful target
             # action. The distinct target route has never been requested.
+            preflight_t0=time.monotonic()
             if isolated:
                 browser_launcher=isolated_browser_preflight(endpoint+staging_route,root)
                 if not browser_launcher:
@@ -1029,6 +1087,7 @@ const intervalPair=setInterval(()=>{{
                         report.pop("blocked_reason",None)
                     report["fixture_ready"]=True;break
                 time.sleep(.25)
+            report["preflight_ms"]=round((time.monotonic()-preflight_t0)*1000)
             report["staging_get"]=got_staging.is_set()
             report["staging_browser_marker"]=bool(staging_pid)
             if not report["fixture_ready"]:
@@ -1062,6 +1121,7 @@ const intervalPair=setInterval(()=>{{
                 return True
         cfg=root/"stub.toml"
         cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "gemini-http"\nendpoint = "{endpoint}/v1beta"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[session_events]\nenabled = true\n[control]\nexecution_mode = "standard"\nreview_policy = "{review_policy}"\n',encoding="utf-8")
+        owner_t0=time.monotonic()
         owner=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,
                               stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(40):
@@ -1072,6 +1132,7 @@ const intervalPair=setInterval(()=>{{
                 if report["owner_verified"]:break
             except (OSError,ValueError,subprocess.TimeoutExpired):pass
             time.sleep(.5)
+        report["owner_start_ms"]=round((time.monotonic()-owner_t0)*1000)
         if not report["owner_verified"] or not fixture_active():
             report["blocked_reason"]="owner_or_foreground_unavailable"
             return False
@@ -1106,6 +1167,7 @@ const intervalPair=setInterval(()=>{{
             # the exact review_id appears while target page is unrequested,
             # then cancel via resident /stop and verify the event ledger.
             cursor=max((int(e["stamp"]["sequence"]) for e in read_events(exe,root,env)),default=0)
+            prompt_t0=time.monotonic()
             prompt_proc=subprocess.Popen(prompt_cmd,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             review_id=None
             deadline=time.monotonic()+35
@@ -1126,17 +1188,16 @@ const intervalPair=setInterval(()=>{{
                 report["stop_state_verified"]=((st.get("instance") or {}).get("pid")==owner.pid and session.get("state")=="terminated")
                 report["post_stop_hold_clear"]=((session.get("supervision") or {}).get("hold") in {"free","released"})
                 events=read_events(exe,root,env,cursor)
-                acts=[e["fact"]["actuation_settled"] for e in events if "actuation_settled" in e.get("fact",{})]
-                report["dispatch_categories"]=[a.get("dispatch") if a.get("dispatch") in ("dispatched","not_dispatched","partial","uncertain","already_satisfied") else "other" for a in acts]
-                report["no_gap"]=not any("gap" in e.get("fact",{}) for e in events)
-                opened=[e["fact"]["turn_opened"].get("origin") for e in events if "turn_opened" in e.get("fact",{})]
-                closed=[e["fact"]["turn_closed"].get("outcome") for e in events if "turn_closed" in e.get("fact",{}) and len(opened)==1 and e["fact"]["turn_closed"].get("origin")==opened[0]]
-                report["terminal_outcome"]=closed[0] if len(closed)==1 and closed[0] in {"completed","planned","cancelled","stopped","failed","applied_unverified"} else "missing_or_ambiguous"
+                report.update(safe_ledger_summary(events))
                 settled=[v for e in events if (v:=e.get("fact",{}).get("review_settled")) and str(v.get("review_id"))==review_id]
                 report["exact_review_rejected"]=(len(settled)==1 and isinstance(settled[0].get("disposition"),dict) and "rejected" in settled[0]["disposition"])
             else:
                 report["cli_exit_code"]=prompt_proc.poll()
+                events=read_events(exe,root,env,cursor)
+                report.update(safe_ledger_summary(events))
+            report["prompt_ms"]=round((time.monotonic()-prompt_t0)*1000)
             report["page_requested"]=got_page.is_set()
+            report.update(target_visibility(nonce))
             status=daemon_status(exe,root,env)
             session=status.get("session") or {}
             report["owner_state_after_prompt"]=session.get("state")
@@ -1148,9 +1209,14 @@ const intervalPair=setInterval(()=>{{
                                     stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
                 if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
             return passed()
+        cursor=max((int(e["stamp"]["sequence"]) for e in read_events(exe,root,env)),default=0) if reduced_review else None
+        prompt_t0=time.monotonic()
         result=subprocess.run(prompt_cmd,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
+        report["prompt_ms"]=round((time.monotonic()-prompt_t0)*1000)
         report["cli_exit_code"]=result.returncode
         report["page_requested"]=got_page.is_set()
+        if reduced_review:
+            report.update(safe_ledger_summary(read_events(exe,root,env,cursor)))
         final_pid=proven_page_pid()
         report["browser_marker_verified"]=bool(final_pid and (not isolated or foreground_browser_identity()==staging_identity))
         report["reused_browser_pid"]=bool(warm and final_pid==staging_pid and final_pid)
