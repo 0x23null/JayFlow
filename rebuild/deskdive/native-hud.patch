@@ -777,10 +777,10 @@ index d81c933..4bab939 100644
          let before = observation(1, &[]);
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
-index 0000000..31fb344
+index 0000000..a85fe71
 --- /dev/null
 +++ b/src/jayflow_setup.rs
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,437 @@
 +//! Experimental JayFlow native setup. No live provider calls happen here.
 +//! Credentials are session-only, never passed through argv or environment and
 +//! never serialized. The actual existing Owner still controls all desktop input.
@@ -799,19 +799,27 @@ index 0000000..31fb344
 +mod win32;
 +
 +const SESSION_REF: &str = "jayflow_session_only";
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 +enum Provider {
 +    Gemini,
 +    OpenAi,
++    Anthropic,
 +    OpenRouter,
 +    Ollama,
 +}
 +impl Provider {
-+    const ALL: [Self; 4] = [Self::Gemini, Self::OpenAi, Self::OpenRouter, Self::Ollama];
++    const ALL: [Self; 5] = [
++        Self::Gemini,
++        Self::OpenAi,
++        Self::Anthropic,
++        Self::OpenRouter,
++        Self::Ollama,
++    ];
 +    fn name(self) -> &'static str {
 +        match self {
 +            Self::Gemini => "Google Gemini",
 +            Self::OpenAi => "OpenAI",
++            Self::Anthropic => "Anthropic (Claude)",
 +            Self::OpenRouter => "OpenRouter",
 +            Self::Ollama => "Ollama (local)",
 +        }
@@ -827,6 +835,7 @@ index 0000000..31fb344
 +        let (kind, endpoint) = match self {
 +            Self::Gemini => ("gemini-http", None),
 +            Self::OpenAi => ("openai-responses", None),
++            Self::Anthropic => ("anthropic", None),
 +            Self::OpenRouter => ("openai-compat", Some("https://openrouter.ai/api/v1")),
 +            Self::Ollama => ("ollama", Some("http://127.0.0.1:11434")),
 +        };
@@ -839,6 +848,44 @@ index 0000000..31fb344
 +        };
 +        config.validate()?;
 +        Ok(config)
++    }
++}
++
++/// Only non-secret model text is retained while switching the provider selector.
++/// Consent and the masked key are cleared by the native UI on every change.
++struct ModelDrafts {
++    selected: Provider,
++    models: std::collections::HashMap<Provider, String>,
++}
++
++impl ModelDrafts {
++    fn new(prefill: Option<(Provider, String)>) -> Self {
++        let mut models = std::collections::HashMap::new();
++        // Editable convenience value for the already-verified Gemini option.
++        models.insert(Provider::Gemini, "gemini-3.5-flash-lite".into());
++        let selected = if let Some((provider, model)) = prefill {
++            models.insert(provider, model);
++            provider
++        } else {
++            Provider::Gemini
++        };
++        Self { selected, models }
++    }
++
++    fn current(&self) -> &str {
++        self.models
++            .get(&self.selected)
++            .map(String::as_str)
++            .unwrap_or_default()
++    }
++
++    fn switch(&mut self, next: Provider, previous: String) -> bool {
++        if next == self.selected {
++            return false;
++        }
++        self.models.insert(self.selected, previous);
++        self.selected = next;
++        true
 +    }
 +}
 +
@@ -1154,13 +1201,30 @@ index 0000000..31fb344
 +        );
 +    }
 +}
++
++#[test]
++fn jayflow_setup_preserves_only_nonsecret_per_provider_model_drafts() {
++    let mut drafts = ModelDrafts::new(None);
++    assert_eq!(drafts.selected, Provider::Gemini);
++    assert_eq!(drafts.current(), "gemini-3.5-flash-lite");
++    assert!(drafts.switch(Provider::Anthropic, "gemini-user-edit".into()));
++    assert_eq!(drafts.current(), "");
++    assert!(drafts.switch(Provider::Gemini, "claude-user-edit".into()));
++    assert_eq!(drafts.current(), "gemini-user-edit");
++    assert!(drafts.switch(Provider::Anthropic, "gemini-other-edit".into()));
++    assert_eq!(drafts.current(), "claude-user-edit");
++    assert!(!drafts.switch(Provider::Anthropic, "not-a-change".into()));
++    let config = Provider::Anthropic.provider("claude-test").unwrap();
++    assert_eq!(config.kind, "anthropic");
++    assert!(Provider::Anthropic.hosted());
++}
 diff --git a/src/jayflow_setup/win32.rs b/src/jayflow_setup/win32.rs
 new file mode 100644
-index 0000000..c8f0ed8
+index 0000000..92728e3
 --- /dev/null
 +++ b/src/jayflow_setup/win32.rs
-@@ -0,0 +1,392 @@
-+use super::{Choice, Provider};
+@@ -0,0 +1,409 @@
++use super::{Choice, ModelDrafts, Provider};
 +use crate::config::SecretValue;
 +use std::{
 +    ffi::c_void,
@@ -1190,7 +1254,7 @@ index 0000000..c8f0ed8
 +    key: HWND,
 +    consent: HWND,
 +    answer: Option<Choice>,
-+    prefill: Option<(Provider, String)>,
++    drafts: ModelDrafts,
 +}
 +impl Default for State {
 +    fn default() -> Self {
@@ -1200,7 +1264,7 @@ index 0000000..c8f0ed8
 +            key: null_mut(),
 +            consent: null_mut(),
 +            answer: None,
-+            prefill: None,
++            drafts: ModelDrafts::new(None),
 +        }
 +    }
 +}
@@ -1315,10 +1379,9 @@ index 0000000..c8f0ed8
 +                let name = wide(provider.name());
 +                SendMessageW(state.provider, CB_ADDSTRING, 0, name.as_ptr() as LPARAM);
 +            }
-+            let selected = state
-+                .prefill
-+                .as_ref()
-+                .and_then(|(provider, _)| Provider::ALL.iter().position(|p| p == provider))
++            let selected = Provider::ALL
++                .iter()
++                .position(|p| *p == state.drafts.selected)
 +                .unwrap_or(0);
 +            SendMessageW(state.provider, CB_SETCURSEL, selected, 0);
 +            child(
@@ -1344,10 +1407,8 @@ index 0000000..c8f0ed8
 +                27,
 +            );
 +            SendMessageW(state.model, EM_SETLIMITTEXT, 256, 0);
-+            if let Some((_, model)) = state.prefill.as_ref() {
-+                let value = wide(model);
-+                SetWindowTextW(state.model, value.as_ptr());
-+            }
++            let value = wide(state.drafts.current());
++            SetWindowTextW(state.model, value.as_ptr());
 +            child(
 +                hwnd,
 +                w!("STATIC"),
@@ -1427,6 +1488,26 @@ index 0000000..c8f0ed8
 +        },
 +        WM_COMMAND => {
 +            let id = wp & 0xffff;
++            let notification = (wp >> 16) & 0xffff;
++            if id == PROVIDER && notification == CBN_SELCHANGE as usize {
++                let index = unsafe { SendMessageW(state.provider, CB_GETCURSEL, 0, 0) };
++                if let Some(next) = Provider::ALL.get(index as usize).copied() {
++                    let previous = text(state.model, 256)
++                        .map(|v| v.to_string())
++                        .unwrap_or_default();
++                    if state.drafts.switch(next, previous) {
++                        let model = wide(state.drafts.current());
++                        unsafe {
++                            SetWindowTextW(state.model, model.as_ptr());
++                            // A key and consent selected for one destination
++                            // must never silently follow a different provider.
++                            SetWindowTextW(state.key, w!(""));
++                            SendMessageW(state.consent, BM_SETCHECK, 0, 0);
++                        }
++                    }
++                }
++                return 0;
++            }
 +            if id == CANCEL {
 +                unsafe {
 +                    SetWindowTextW(state.key, w!(""));
@@ -1499,7 +1580,7 @@ index 0000000..c8f0ed8
 +
 +pub(super) fn show(prefill: Option<(Provider, String)>) -> Result<Option<Choice>, &'static str> {
 +    let mut state = State {
-+        prefill,
++        drafts: ModelDrafts::new(prefill),
 +        ..Default::default()
 +    };
 +    unsafe {

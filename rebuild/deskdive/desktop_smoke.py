@@ -67,6 +67,54 @@ def visible_setup(pid):
     return api,target,seen
 
 
+
+def verify_provider_switch(pid,hwnd):
+    """Exercise owned native Settings controls only. The dummy key is never
+    read back, sent to a provider, or used to click Start/consent."""
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetDlgItem.argtypes=[wintypes.HWND,ctypes.c_int]
+    u.GetDlgItem.restype=wintypes.HWND
+    u.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
+    u.IsChild.argtypes=[wintypes.HWND,wintypes.HWND]
+    u.SendMessageTimeoutW.argtypes=[wintypes.HWND,wintypes.UINT,wintypes.WPARAM,wintypes.LPARAM,wintypes.UINT,wintypes.UINT,ctypes.POINTER(ctypes.c_size_t)]
+    u.SendMessageTimeoutW.restype=ctypes.c_ssize_t
+    def owned(control):
+        actual=wintypes.DWORD()
+        return bool(control and (control==hwnd or u.IsChild(hwnd,control)) and
+                    u.GetWindowThreadProcessId(control,ctypes.byref(actual)) and actual.value==pid)
+    def send(control,msg,wp=0,lp=0):
+        if not owned(control):raise RuntimeError("settings control ownership lost")
+        out=ctypes.c_size_t()
+        if not u.SendMessageTimeoutW(control,msg,wp,lp,0x0002,1000,ctypes.byref(out)):
+            raise RuntimeError("settings control timeout")
+        return out.value
+    combo,model,key,consent=[u.GetDlgItem(hwnd,i) for i in (103,104,105,106)]
+    def set_text(control,value):
+        buf=ctypes.create_unicode_buffer(value)
+        send(control,0x000C,0,ctypes.addressof(buf))
+    def model_text():
+        buf=ctypes.create_unicode_buffer(257)
+        send(model,0x000D,len(buf),ctypes.addressof(buf))
+        return buf.value
+    def select(index):
+        send(combo,0x014E,index,0)  # CB_SETCURSEL
+        send(hwnd,0x0111,103|(1<<16),combo) # WM_COMMAND/CBN_SELCHANGE
+    try:
+        if send(combo,0x0146)!=5 or send(combo,0x0147)!=0:return False
+        if model_text()!="gemini-3.5-flash-lite":return False
+        set_text(model,"fixture-gemini-model")
+        set_text(key,"fixture-not-a-real-secret")
+        select(2) # Anthropic selection, no consent or Start
+        if send(key,0x000E)!=0 or model_text()!="" or send(consent,0x00F0)!=0:return False
+        set_text(model,"fixture-claude-model")
+        set_text(key,"fixture-not-a-real-secret")
+        select(0)
+        if send(key,0x000E)!=0 or model_text()!="fixture-gemini-model" or send(consent,0x00F0)!=0:return False
+        select(2)
+        return send(key,0x000E)==0 and model_text()=="fixture-claude-model" and send(consent,0x00F0)==0
+    except (OSError,RuntimeError,ValueError):
+        return False
+
 def terminate(process):
     if process and process.poll() is None:
         process.terminate()
@@ -186,6 +234,7 @@ def run(exe, root):
             if hwnd:
                 report["setup_window"]=True
                 report["setup_controls"]=seen["combo"]==1 and seen["edit"]>=2 and seen["password_edit"]==1 and seen["buttons"]>=3
+                report["provider_switch_safe"]=verify_provider_switch(process.pid,hwnd)
                 # Cancel our own fixture, never click Start or submit consent.
                 api.PostMessageW(hwnd,0x10,0,0)
                 try: report["cancel_exit"]=process.wait(timeout=10)==0
@@ -194,7 +243,7 @@ def run(exe, root):
             time.sleep(.5)
         terminate(process)
         process=None
-        if not (report["setup_window"] and report["setup_controls"] and report["cancel_exit"]):
+        if not (report["setup_window"] and report["setup_controls"] and report.get("provider_switch_safe") and report["cancel_exit"]):
             raise RuntimeError("setup check failed")
         # A newly provisioned runner may have no foreground window after
         # Cancel. Establish an independent disposable real editor first.
@@ -264,7 +313,7 @@ $form.Add_Shown({{$form.Activate()}})
             report["owner_diagnostic_categories"]=[name for name in ("foreground","overlay","capture","mutex","access denied","already running","unavailable","permission","panic","error") if name in diagnostic]
         terminate(process)
         terminate(fixture)
-    required=("setup_window","setup_controls","cancel_exit","owner_identity_verified","native_hud_visible","standard_review","confirmation_available","owner_stopped","noarg_disconnected","noarg_no_modal","settings_cancel_reopens","settings_child_owned","settings_child_disconnected","settings_child_stopped")
+    required=("setup_window","setup_controls","provider_switch_safe","cancel_exit","owner_identity_verified","native_hud_visible","standard_review","confirmation_available","owner_stopped","noarg_disconnected","noarg_no_modal","settings_cancel_reopens","settings_child_owned","settings_child_disconnected","settings_child_stopped")
     report["desktop_entry"]="VERIFIED" if all(report.get(k) for k in required) else "BLOCKED_OR_FAIL"
     print(json.dumps(report,sort_keys=True))
     return report["desktop_entry"]=="VERIFIED"
