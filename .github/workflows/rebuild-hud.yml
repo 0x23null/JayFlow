@@ -11,6 +11,8 @@ jobs:
   windows-native-build:
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      baseline_ready: ${{ steps.baseline.outputs.ready }}
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -125,6 +127,10 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/notepad_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Record baseline native tests complete (browser gate still separate)
+        id: baseline
+        shell: pwsh
+        run: '"ready=true" >> $env:GITHUB_OUTPUT'
       - name: Check cold and warm native browser routes separately (BLOCKED if preflight unavailable)
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
@@ -137,6 +143,9 @@ jobs:
           if ($cold -ne 0 -or $warm -ne 0) { throw 'A qualified browser task failed' }
   optimized-portable-size:
     needs: windows-native-build
+    # Size/portable evidence remains useful if a qualified browser goal fails.
+    # The overall workflow still fails; do not treat this as release approval.
+    if: ${{ always() && needs.windows-native-build.outputs.baseline_ready == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:

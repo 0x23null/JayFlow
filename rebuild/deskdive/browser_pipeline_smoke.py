@@ -136,25 +136,32 @@ def browser_already_visible():
     return found if (ok or found) else None
 
 
-def target_visibility(nonce):
+def visible_marker_windows(nonce,stage=False):
+    """Only return windows uniquely attributable to this synthetic page.
+    Full window title stays inside the disposable model stub for exact focus."""
     u=ctypes.WinDLL("user32",use_last_error=True)
-    u.GetForegroundWindow.restype=wintypes.HWND
     u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
     cb_type=ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
     u.EnumWindows.argtypes=[cb_type,wintypes.LPARAM]
     u.IsWindowVisible.argtypes=[wintypes.HWND]
-    found=False
-    marker="JayFlow Local Page "+nonce
+    marker=("JayFlow Staging Page " if stage else "JayFlow Local Page ")+nonce
+    matches=[]
     @cb_type
     def cb(hwnd,_):
-        nonlocal found
         if u.IsWindowVisible(hwnd):
             title=ctypes.create_unicode_buffer(512)
-            u.GetWindowTextW(hwnd,title,len(title))
-            if marker in title.value and browser_window_pid(hwnd):
-                found=True;return False
+            n=u.GetWindowTextW(hwnd,title,len(title))
+            if 0<n<len(title)-1 and marker in title.value:
+                pid=browser_window_pid(hwnd)
+                if pid:matches.append((hwnd,pid,title.value))
         return True
-    ok=u.EnumWindows(cb,0)
+    return matches if u.EnumWindows(cb,0) else []
+
+
+def target_visibility(nonce):
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetForegroundWindow.restype=wintypes.HWND
+    u.GetWindowTextW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
     fg=u.GetForegroundWindow()
     categories=[]
     if fg and browser_window_pid(fg):
@@ -162,9 +169,22 @@ def target_visibility(nonce):
         u.GetWindowTextW(fg,title,len(title))
         lower=title.value.lower()
         categories=[k for k in ("welcome","sign in","new tab","set up","restore","privacy","access denied","can't reach","127.0.0.1","localhost","microsoft edge","chrome") if k in lower]
-    return {"marker_any_visible_browser_title":found if (ok or found) else None,
+    return {"marker_any_visible_browser_title":bool(visible_marker_windows(nonce)),
             "any_browser_foreground":bool(fg and browser_window_pid(fg)),
             "foreground_title_categories":categories}
+
+
+def prepare_warm_focus(nonce):
+    # Test setup only: the warm case explicitly requires an existing,
+    # foreground browser. No harness activation is permitted after prompt.
+    matches=visible_marker_windows(nonce,stage=True)
+    if len(matches)!=1:return False
+    hwnd,pid,_=matches[0]
+    if browser_window_pid(hwnd)!=pid:return False
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.SetForegroundWindow.argtypes=[wintypes.HWND]
+    u.SetForegroundWindow.restype=wintypes.BOOL
+    return bool(u.SetForegroundWindow(hwnd))
 
 
 def run(exe,root,warm):
@@ -178,7 +198,7 @@ def run(exe,root,warm):
     route="/test/"+nonce;staging_route="/staging/"+nonce
     got_page=threading.Event();got_staging=threading.Event()
     owner=fixture=server=None;stage=0;target=None;staging_pid=None
-    started_at=None;page_received_at=None;surface=None
+    started_at=None;page_received_at=None;surface=None;focus_pid=None
     lock=threading.Lock()
 
     def fixture_active():
@@ -210,7 +230,7 @@ def run(exe,root,warm):
                 if page_received_at is None:page_received_at=time.monotonic()
                 got_page.set()
         def do_POST(self):
-            nonlocal stage,started_at
+            nonlocal stage,started_at,focus_pid
             try:
                 size=int(self.headers.get("Content-Length","0"))
                 if self.path!="/v1beta/models/fixture-model:generateContent" or not 0<size<=12*1024*1024:
@@ -246,7 +266,7 @@ def run(exe,root,warm):
                         if status not in {"verified","executed","applied_unverified"}:
                             self.send_error(409);return
                         # A native dispatch receipt alone is not page success.
-                        deadline=time.monotonic()+18
+                        deadline=time.monotonic()+8
                         while time.monotonic()<deadline:
                             report["page_requested"]=got_page.is_set()
                             pid=browser_pid(nonce)
@@ -254,9 +274,49 @@ def run(exe,root,warm):
                             report["reused_browser_pid"]=bool(warm and pid==staging_pid)
                             if report["page_requested"] and report["browser_marker_verified"] and (not warm or report["reused_browser_pid"]):break
                             time.sleep(.25)
-                        if not (report["page_requested"] and report["browser_marker_verified"] and (not warm or report["reused_browser_pid"])):
+                        if report["page_requested"] and report["browser_marker_verified"] and (not warm or report["reused_browser_pid"]):
+                            stage=3;part={"text":"The local test webpage is open."}
+                        else:
+                            # Model-side recovery only: the requested page
+                            # exists in exactly one visible browser window,
+                            # but is not foreground. Ask the native engine
+                            # to focus that exact title, rather than stealing
+                            # focus inside the harness or claiming completion.
+                            matches=visible_marker_windows(nonce)
+                            if not report["page_requested"] or len(matches)!=1 or "focus_window" not in intents:
+                                self.send_error(409);return
+                            _,focus_pid,exact_title=matches[0]
+                            if warm and focus_pid!=staging_pid:
+                                self.send_error(409);return
+                            report["focus_recovery_requested"]=True
+                            stage=2;part={"functionCall":{"id":"browser-focus","name":"semantic_action","args":{
+                                "intent":"focus_window","target":exact_title,"expected_effect":"Focus the browser window containing the requested local page"}}}
+                    elif stage==2:
+                        receipt={}
+                        for msg in messages:
+                            for p in msg.get("parts",[]):
+                                fr=p.get("functionResponse",{})
+                                if fr.get("id")=="browser-focus":
+                                    receipt=fr.get("response",{}).get("result",{})
+                        status=receipt.get("status")
+                        verdict=receipt.get("verdict")
+                        kind=next(iter(verdict),None) if isinstance(verdict,dict) else None
+                        report["focus_receipt"]=status if status in {"verified","executed","applied_unverified","failed","nack"} else "unknown"
+                        report["focus_verdict"]=kind if kind in {"confirmed","contradicted","uncertain"} else None
+                        if status not in {"verified","executed","applied_unverified"}:
                             self.send_error(409);return
-                        stage=2;part={"text":"The local test webpage is open."}
+                        deadline=time.monotonic()+8
+                        while time.monotonic()<deadline:
+                            pid=browser_pid(nonce)
+                            if pid and pid==focus_pid and (not warm or pid==staging_pid):
+                                report["focus_recovery_verified"]=True
+                                report["browser_marker_verified"]=True
+                                report["reused_browser_pid"]=bool(warm and pid==staging_pid)
+                                break
+                            time.sleep(.25)
+                        if not report.get("focus_recovery_verified"):
+                            self.send_error(409);return
+                        stage=3;part={"text":"The requested local page is open and focused."}
                     else:
                         self.send_error(409);return
                     data=json.dumps({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]}).encode()
@@ -275,9 +335,13 @@ def run(exe,root,warm):
             # A verified warm browser is test setup, not a successful target
             # action. The distinct target route has never been requested.
             os.startfile(endpoint+staging_route)
-            deadline=time.monotonic()+20
+            deadline=time.monotonic()+20;activation_attempted=False
             while time.monotonic()<deadline:
                 staging_pid=browser_pid(nonce,stage=True)
+                if not staging_pid and got_staging.is_set() and not activation_attempted and visible_marker_windows(nonce,stage=True):
+                    activation_attempted=True
+                    report["staging_focus_attempted"]=True
+                    report["staging_focus_ack"]=prepare_warm_focus(nonce)
                 if staging_pid and got_staging.is_set() and not got_page.is_set():
                     report["fixture_ready"]=True;break
                 time.sleep(.25)
@@ -338,7 +402,7 @@ def run(exe,root,warm):
         report.update(target_visibility(nonce))
         if started_at is not None and page_received_at is not None and page_received_at>=started_at:
             report["first_effect_ms"]=round((page_received_at-started_at)*1000)
-        report["prompt_completed"]=result.returncode==0 and stage==2
+        report["prompt_completed"]=result.returncode==0 and stage==3
         status=daemon_status(exe,root,env)
         if (status.get("instance") or {}).get("pid")==owner.pid:
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
