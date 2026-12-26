@@ -1,0 +1,70 @@
+name: Native engine evaluation (read-only)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/engine-evaluation.yml'
+      - 'tools/engine_eval/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-readiness:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [deskdive, zerodrag]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect actual synthetic native window through pinned engine (no model or secrets)
+        env:
+          JAYFLOW_ENGINE_EVAL: '1'
+        run: python tools/engine_eval/probe_windows.py ${{ matrix.candidate }}
+  native-navigation:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [deskdive, zerodrag]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify two real loopback website opens (attended policy, no model)
+        env:
+          JAYFLOW_ENGINE_EVAL: '1'
+        run: python tools/engine_eval/action_windows.py ${{ matrix.candidate }}
+  native-focus:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [deskdive, zerodrag]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Switch between two actual synthetic Windows forms (attended, no model)
+        env:
+          JAYFLOW_ENGINE_EVAL: '1'
+        run: python tools/engine_eval/focus_windows.py ${{ matrix.candidate }}
+  native-input:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [deskdive]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Type Unicode and verify Enter in isolated native fixture (no model)
+        env:
+          JAYFLOW_ENGINE_EVAL: '1'
+        run: python tools/engine_eval/input_windows.py ${{ matrix.candidate }}
