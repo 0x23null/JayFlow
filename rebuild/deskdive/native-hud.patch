@@ -4142,6 +4142,163 @@ index 5715cde..7633db4 100644
          Err(ModelError::MissingEnv { .. }) => K::TuiMissing,
          Err(_) => K::ModelsKeyError,
      }
+diff --git a/tests/control_suite.rs b/tests/control_suite.rs
+index a8c8f5d..875d58d 100644
+--- a/tests/control_suite.rs
++++ b/tests/control_suite.rs
+@@ -1236,6 +1236,152 @@ async fn changing_the_focus_or_target_pixels_blocks_confirm_and_discards_the_pro
+     }
+ }
+ 
++// Review uses the production Owner/Work/ActionFeedback path with an isolated
++// in-memory desktop and trusted test overlay; never clicks a real review UI.
++#[tokio::test]
++async fn jayflow_named_button_rechecks_stale_native_proof_after_review() {
++    use deskdive::desktop::{WindowIdentity, semantic::NamedButtonProof};
++    use std::sync::atomic::AtomicU64;
++    struct ProofDesktop {
++        io: Arc<Harness>,
++        proof: Mutex<NamedButtonProof>,
++        queries: AtomicU64,
++    }
++    impl DesktopBackend for ProofDesktop {
++        fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
++            let mut window = WindowIdentity::from(frame.active_window.as_ref()?);
++            window.process_id = Some(7);
++            window.lifetime = Some("synthetic-owned".into());
++            Some(window)
++        }
++        fn hit_window(&self, _: (i32, i32), foreground: &WindowIdentity) -> Option<WindowIdentity> {
++            Some(foreground.clone())
++        }
++        fn named_button<'a>(
++            &'a self,
++            expected: &'a WindowIdentity,
++            label: &'a str,
++            _: &'a [String],
++        ) -> BoxFuture<'a, Result<NamedButtonProof, DesktopError>> {
++            self.queries.fetch_add(1, Ordering::SeqCst);
++            let p = self.proof.lock().unwrap().clone();
++            Box::pin(async move {
++                if &p.window != expected || label != "Delete QA fixture" {
++                    return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
++                }
++                Ok(p)
++            })
++        }
++        fn observe(
++            &self,
++            request: CaptureRequest,
++        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
++            self.io.observe(request)
++        }
++        fn preflight<'a>(
++            &'a self,
++            pin: &'a deskdive::desktop::TargetBinding,
++        ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
++            self.io.preflight(pin)
++        }
++        fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
++            self.io.text_entry_evidence()
++        }
++        fn apply(
++            &self,
++            id: u64,
++            p: Primitive,
++            token: tokio_util::sync::CancellationToken,
++        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
++            self.io.apply(id, p, token)
++        }
++        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
++            self.io.events()
++        }
++        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
++            self.io.release_all_inputs()
++        }
++        fn capabilities(&self) -> Capabilities {
++            self.io.capabilities()
++        }
++    }
++    for change_bounds in [false, true] {
++        let io = Arc::new(Harness::default());
++        let desktop = Arc::new(ProofDesktop {
++            io: io.clone(),
++            proof: Mutex::new(NamedButtonProof {
++                window: WindowIdentity {
++                    id: "0".into(),
++                    app: Some("Editor".into()),
++                    process_id: Some(7),
++                    lifetime: Some("synthetic-owned".into()),
++                },
++                bounds: Rect {
++                    x: 30,
++                    y: 40,
++                    width: 120,
++                    height: 40,
++                },
++                runtime_id: vec![42, 1],
++            }),
++            queries: AtomicU64::new(0),
++        });
++        let control = start_control(
++            config(),
++            desktop.clone(),
++            io.clone(),
++            Some(io.clone()),
++            ModelBundle {
++                decider: Arc::new(NoopDecider),
++                speech: io.clone(),
++                brain: io.clone(),
++                motor: io.clone(),
++                verify: io.clone(),
++                capabilities: io.capabilities,
++            },
++        )
++        .await
++        .unwrap();
++        let id = review(
++            &control,
++            Update::SemanticAction {
++                intent: "click_named_button".into(),
++                target: "Delete QA fixture".into(),
++                expected_effect: "Click the exact named native button".into(),
++            },
++        )
++        .await;
++        assert_eq!(
++            desktop.queries.load(Ordering::SeqCst),
++            1,
++            "admitted native proof"
++        );
++        assert!(io.applied.lock().unwrap().is_empty());
++        {
++            let mut proof = desktop.proof.lock().unwrap();
++            if change_bounds {
++                proof.bounds.x += 8;
++            } else {
++                proof.runtime_id[1] = 2;
++            }
++        }
++        let denied = click_confirm(&io, &control, id).await;
++        assert!(
++            matches!(denied, Err(ref e) if matches!(e.as_ref(), ControlError::Desktop(DesktopError::Preflight(RefusalCode::StaleTarget)))),
++            "changed proof must reject after review, before input"
++        );
++        assert_eq!(
++            desktop.queries.load(Ordering::SeqCst),
++            2,
++            "re-sampled native proof after review"
++        );
++        assert!(
++            io.applied.lock().unwrap().is_empty(),
++            "stale native proof must not dispatch"
++        );
++    }
++}
++
+ const fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
+     Rect {
+         x,
 diff --git a/tests/hud_overlay_suite.rs b/tests/hud_overlay_suite.rs
 index b4269c3..5bccd48 100644
 --- a/tests/hud_overlay_suite.rs

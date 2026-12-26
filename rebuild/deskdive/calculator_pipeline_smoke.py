@@ -119,12 +119,22 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new({int(self.hwnd)}))
-function ByProperty($property,$value){{
+$script:buttonSame=$false;$script:buttonDifferent=$false;$script:buttonUnknown=$false
+function ByProperty($property,$value,$trackOwner=$false){{
  $cond=[System.Windows.Automation.PropertyCondition]::new($property,$value)
- return @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond) | Where-Object {{-not $_.Current.IsOffscreen -and $_.Current.ProcessId -eq {self.pid}}})
+ return @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond) | Where-Object {{
+   if($_.Current.IsOffscreen){{return $false}}
+   $owner=$_.Current.ProcessId
+   if($trackOwner){{
+     if($owner -eq {self.pid}){{$script:buttonSame=$true}}
+     elseif($owner -gt 0){{$script:buttonDifferent=$true}}
+     else {{$script:buttonUnknown=$true}}
+   }}
+   $owner -eq {self.pid}
+ }})
 }}
-function Item($id){{
- $items=@(ByProperty ([System.Windows.Automation.AutomationElement]::AutomationIdProperty) $id)
+function Item($id,$trackOwner=$false){{
+ $items=@(ByProperty ([System.Windows.Automation.AutomationElement]::AutomationIdProperty) $id $trackOwner)
  if($items.Count -eq 1){{return $items[0]}}
  return $null
 }}
@@ -134,7 +144,7 @@ function IsButton($element){{
 function UniqueButton($labels){{
  $found=@()
  foreach($label in $labels){{
-  $found+=@(ByProperty ([System.Windows.Automation.AutomationElement]::NameProperty) $label | Where-Object {{(IsButton $_) -and $_.Current.IsEnabled}})
+  $found+=@(ByProperty ([System.Windows.Automation.AutomationElement]::NameProperty) $label $true | Where-Object {{(IsButton $_) -and $_.Current.IsEnabled}})
  }}
  if($found.Count -ne 1){{return $null}}
  return $found[0]
@@ -166,8 +176,12 @@ if($text -notmatch '^(?:Display is\s*)?(-?\d+)$'){{
 }}
 $r=@{{value=[int]$Matches[1]}}
 if('{ident}' -ne ''){{
- $el=Item '{ident}'
+ $el=Item '{ident}' $true
  if($null -eq $el -and $legacy){{$el=UniqueButton @({legacy_names})}}
+ # Fixed diagnostic categories only; mixed or absent ownership is unknown.
+ $r.button_owner='unknown'
+ if($script:buttonSame -and !$script:buttonDifferent -and !$script:buttonUnknown){{$r.button_owner='same'}}
+ elseif($script:buttonDifferent -and !$script:buttonSame -and !$script:buttonUnknown){{$r.button_owner='different'}}
  if($null -eq $el){{[Console]::Write(($r|ConvertTo-Json -Compress));exit 3}}
  $b=$el.Current.BoundingRectangle
  $rb=$root.Current.BoundingRectangle
@@ -185,9 +199,11 @@ if('{ident}' -ne ''){{
             result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
                                   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                   timeout=4,encoding="utf-8",errors="replace")
-            if result.returncode==3 and legacy and button and self.active():
+            if result.returncode==3 and button and self.active():
                 value=json.loads(result.stdout)
-                if isinstance(value,dict) and isinstance(value.get("value"),int):
+                category=value.get("button_owner") if isinstance(value,dict) else None
+                self.button_owner_category=category if category in {"same","different","unknown"} else "unknown"
+                if legacy and isinstance(value,dict) and isinstance(value.get("value"),int):
                     point=self.native_button(names[button])
                     if point:
                         self.read_reason="native_legacy_button_ok"
@@ -199,6 +215,9 @@ if('{ident}' -ne ''){{
                 self.read_reason=category if category in {"DISPLAY_NOT_FOUND","DISPLAY_TYPE_UNSUPPORTED","DISPLAY_VALUE_UNSUPPORTED","DISPLAY_BOUNDS_UNAVAILABLE","BUTTON_NOT_FOUND"} else "uia_read_unavailable"
                 return None
             value=json.loads(result.stdout)
+            if button:
+                category=value.get("button_owner") if isinstance(value,dict) else None
+                self.button_owner_category=category if category in {"same","different","unknown"} else "unknown"
             self.read_reason="ok"
             return value if isinstance(value,dict) and isinstance(value.get("value"),int) else None
         except (ValueError,OSError,subprocess.TimeoutExpired):return None
@@ -383,6 +402,7 @@ def run(exe,root,keys=False,launch_first=False,named=False,named_negative=False)
                             # printable keys and can stop. No generic Return.
                             part={"functionCall":{"id":f"calc-{stage}","name":"key","args":{"chord":[KEYS[stage-1]]}}}
                         elif named:
+                            report.setdefault("uia_button_owner_receipts",[]).append(getattr(calc,"button_owner_category","unknown"))
                             label=read.get("name")
                             if not isinstance(label,str) or not 1<=len(label)<=80 or label.strip()!=label:
                                 report["named_label_unavailable"]=True;self.send_error(409);return
@@ -451,6 +471,7 @@ def run(exe,root,keys=False,launch_first=False,named=False,named_negative=False)
                 report["foreground_image_category"]=getattr(calc,"image_category","unknown")
                 report["official_image_verified"]=getattr(calc,"official_image",False)
                 report["control_read_reason"]=getattr(calc,"read_reason","not_run")
+                if named:report["uia_button_owner"]=getattr(calc,"button_owner_category","unknown")
                 return True
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()

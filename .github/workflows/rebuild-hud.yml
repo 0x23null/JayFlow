@@ -131,6 +131,9 @@ jobs:
       - name: Verify named-button Guide tool suppression and destructive-label review class
         working-directory: engine
         run: cargo test --locked --lib --features jayflow-desktop jayflow_named_button_ -- --test-threads=1
+      - name: Verify stale named-button runtime identity and bounds reject after simulated review
+        working-directory: engine
+        run: cargo test --locked --test control_suite --features jayflow-desktop jayflow_named_button_rechecks_stale_native_proof_after_review -- --test-threads=1
       - name: Build actual Windows native executable with desktop setup (not released)
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive
