@@ -19,7 +19,7 @@ import threading
 import time
 
 from desktop_smoke import local_env, terminate
-from model_pipeline_smoke import daemon_status
+from model_pipeline_smoke import daemon_status, read_events
 from notepad_pipeline_smoke import NativeProcess
 from paint_pipeline_smoke import Surface, bitmap, locate, ink
 
@@ -119,12 +119,22 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new({int(self.hwnd)}))
-function ByProperty($property,$value){{
+$script:buttonSame=$false;$script:buttonDifferent=$false;$script:buttonUnknown=$false
+function ByProperty($property,$value,$trackOwner=$false){{
  $cond=[System.Windows.Automation.PropertyCondition]::new($property,$value)
- return @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond) | Where-Object {{-not $_.Current.IsOffscreen -and $_.Current.ProcessId -eq {self.pid}}})
+ return @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond) | Where-Object {{
+   if($_.Current.IsOffscreen){{return $false}}
+   $owner=$_.Current.ProcessId
+   if($trackOwner){{
+     if($owner -eq {self.pid}){{$script:buttonSame=$true}}
+     elseif($owner -gt 0){{$script:buttonDifferent=$true}}
+     else {{$script:buttonUnknown=$true}}
+   }}
+   $owner -eq {self.pid}
+ }})
 }}
-function Item($id){{
- $items=@(ByProperty ([System.Windows.Automation.AutomationElement]::AutomationIdProperty) $id)
+function Item($id,$trackOwner=$false){{
+ $items=@(ByProperty ([System.Windows.Automation.AutomationElement]::AutomationIdProperty) $id $trackOwner)
  if($items.Count -eq 1){{return $items[0]}}
  return $null
 }}
@@ -134,7 +144,7 @@ function IsButton($element){{
 function UniqueButton($labels){{
  $found=@()
  foreach($label in $labels){{
-  $found+=@(ByProperty ([System.Windows.Automation.AutomationElement]::NameProperty) $label | Where-Object {{(IsButton $_) -and $_.Current.IsEnabled}})
+  $found+=@(ByProperty ([System.Windows.Automation.AutomationElement]::NameProperty) $label $true | Where-Object {{(IsButton $_) -and $_.Current.IsEnabled}})
  }}
  if($found.Count -ne 1){{return $null}}
  return $found[0]
@@ -166,8 +176,12 @@ if($text -notmatch '^(?:Display is\s*)?(-?\d+)$'){{
 }}
 $r=@{{value=[int]$Matches[1]}}
 if('{ident}' -ne ''){{
- $el=Item '{ident}'
+ $el=Item '{ident}' $true
  if($null -eq $el -and $legacy){{$el=UniqueButton @({legacy_names})}}
+ # Fixed diagnostic categories only; mixed or absent ownership is unknown.
+ $r.button_owner='unknown'
+ if($script:buttonSame -and !$script:buttonDifferent -and !$script:buttonUnknown){{$r.button_owner='same'}}
+ elseif($script:buttonDifferent -and !$script:buttonSame -and !$script:buttonUnknown){{$r.button_owner='different'}}
  if($null -eq $el){{[Console]::Write(($r|ConvertTo-Json -Compress));exit 3}}
  $b=$el.Current.BoundingRectangle
  $rb=$root.Current.BoundingRectangle
@@ -176,6 +190,7 @@ if('{ident}' -ne ''){{
     $rb.IsEmpty -or -not $b.IntersectsWith($rb)){{throw 'unsupported button'}}
  $r.x=[int][Math]::Round($b.X+$b.Width/2)
  $r.y=[int][Math]::Round($b.Y+$b.Height/2)
+ $r.name=$el.Current.Name
  if(-not $rb.Contains([System.Windows.Point]::new($r.x,$r.y))){{throw 'button center outside calculator'}}
 }}
 [Console]::Write(($r|ConvertTo-Json -Compress))
@@ -184,13 +199,15 @@ if('{ident}' -ne ''){{
             result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
                                   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                   timeout=4,encoding="utf-8",errors="replace")
-            if result.returncode==3 and legacy and button and self.active():
+            if result.returncode==3 and button and self.active():
                 value=json.loads(result.stdout)
-                if isinstance(value,dict) and isinstance(value.get("value"),int):
+                category=value.get("button_owner") if isinstance(value,dict) else None
+                self.button_owner_category=category if category in {"same","different","unknown"} else "unknown"
+                if legacy and isinstance(value,dict) and isinstance(value.get("value"),int):
                     point=self.native_button(names[button])
                     if point:
                         self.read_reason="native_legacy_button_ok"
-                        return {**value,"x":point[0],"y":point[1]}
+                        return {**value,"x":point[0],"y":point[1],"name":point[2]}
                 self.read_reason="BUTTON_NOT_FOUND"
                 return None
             if result.returncode!=0 or not self.active():
@@ -198,6 +215,9 @@ if('{ident}' -ne ''){{
                 self.read_reason=category if category in {"DISPLAY_NOT_FOUND","DISPLAY_TYPE_UNSUPPORTED","DISPLAY_VALUE_UNSUPPORTED","DISPLAY_BOUNDS_UNAVAILABLE","BUTTON_NOT_FOUND"} else "uia_read_unavailable"
                 return None
             value=json.loads(result.stdout)
+            if button:
+                category=value.get("button_owner") if isinstance(value,dict) else None
+                self.button_owner_category=category if category in {"same","different","unknown"} else "unknown"
             self.read_reason="ok"
             return value if isinstance(value,dict) and isinstance(value.get("value"),int) else None
         except (ValueError,OSError,subprocess.TimeoutExpired):return None
@@ -233,7 +253,7 @@ if('{ident}' -ne ''){{
             rect=w.RECT()
             if u.GetWindowRect(hwnd,c.byref(rect)) and rect.right>rect.left and rect.bottom>rect.top:
                 x=(rect.left+rect.right)//2;y=(rect.top+rect.bottom)//2
-                if u.WindowFromPoint(w.POINT(x,y))==hwnd:found.append((x,y))
+                if u.WindowFromPoint(w.POINT(x,y))==hwnd:found.append((x,y,buf.value.replace("&","").strip()))
             return True
         u.EnumChildWindows(self.hwnd,cb,0)
         return found[0] if len(found)==1 and seen<=120 and self.active() else None
@@ -242,11 +262,13 @@ if('{ident}' -ne ''){{
         if self.handle:self.native.cleanup(self.handle);self.handle=None
 
 
-def run(exe,root,keys=False,launch_first=False):
+def run(exe,root,keys=False,launch_first=False,named=False,named_negative=False):
+    if named_negative:named=True
+    if named and (keys or launch_first):raise ValueError("named route is separate")
     if launch_first and not keys:raise ValueError("launch-first uses keyboard route")
     env=local_env(root);nonce=secrets.token_hex(8)
     report={"scope":"actual_calculator_arithmetic_with_scripted_gemini_wire",
-            "route":"native_launch_then_keyboard" if launch_first else "native_keyboard" if keys else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
+            "route":"native_launch_then_keyboard" if launch_first else "native_keyboard" if keys else "native_named_button_missing" if named_negative else "native_named_button" if named else "native_button_click","real_model_test":"NOT_RUN","calculator_available":False,"fixture_ready":False,
             "owner_verified":False,"owner_stopped":False,"steps":[],"prompt_completed":False}
     app=owner=server=calc=surface=paint=None;stage=0;lock=threading.Lock()
     launch_requested=False;launch_verified=False;launch_recovery=None
@@ -270,9 +292,18 @@ def run(exe,root,keys=False,launch_first=False):
                     self.send_error(400);return
                 body=json.loads(self.rfile.read(size));messages=body.get("contents",[])
                 tools=[d for t in body.get("tools",[]) for d in t.get("functionDeclarations",[])]
-                if nonce not in json.dumps(messages) or not any(d.get("name")==("key" if keys else "click") for d in tools):
+                if nonce not in json.dumps(messages) or not any(d.get("name")==("key" if keys else "click_named_button" if named else "click") for d in tools):
                     self.send_error(400);return
                 with lock:
+                    if named_negative:
+                        if stage==0:
+                            stage=1;part={"functionCall":{"id":"missing-button","name":"click_named_button","args":{"name":"Absent QA button "+nonce}}}
+                        else:
+                            stage=2;part={"text":"The exact requested control is absent."}
+                        data=encode_part(part)
+                        self.send_response(200);self.send_header("Content-Type","application/json")
+                        self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+                        return
                     initial=None
                     if launch_first and not launch_requested:
                         semantic=next((d for d in tools if d.get("name")=="semantic_action"),{})
@@ -370,6 +401,12 @@ def run(exe,root,keys=False,launch_first=False):
                             # foreground Calculator; policy still evaluates
                             # printable keys and can stop. No generic Return.
                             part={"functionCall":{"id":f"calc-{stage}","name":"key","args":{"chord":[KEYS[stage-1]]}}}
+                        elif named:
+                            report.setdefault("uia_button_owner_receipts",[]).append(getattr(calc,"button_owner_category","unknown"))
+                            label=read.get("name")
+                            if not isinstance(label,str) or not 1<=len(label)<=80 or label.strip()!=label:
+                                report["named_label_unavailable"]=True;self.send_error(409);return
+                            part={"functionCall":{"id":f"calc-{stage}","name":"click_named_button","args":{"name":label}}}
                         else:
                             point=norm((read["x"],read["y"]))
                             part={"functionCall":{"id":f"calc-{stage}","name":"click","args":{
@@ -412,11 +449,11 @@ def run(exe,root,keys=False,launch_first=False):
             deadline=time.monotonic()+20
             while time.monotonic()<deadline:
                 if calc.hwnd or calc.qualify():
-                    initial=calc.read(None if keys else BUTTONS[0])
+                    initial=calc.read(None if keys or named_negative else BUTTONS[0])
                     if initial and initial["value"]==0:
                         # Make sure all exact expected controls are present before
                         # allowing any input; unsupported localized/legacy UI BLOCKED.
-                        if keys or all(calc.read(button) is not None for button in BUTTONS):
+                        if keys or named_negative or all(calc.read(button) is not None for button in BUTTONS):
                             report["fixture_ready"]=True;break
                 time.sleep(.25)
             if not report["fixture_ready"]:
@@ -434,11 +471,12 @@ def run(exe,root,keys=False,launch_first=False):
                 report["foreground_image_category"]=getattr(calc,"image_category","unknown")
                 report["official_image_verified"]=getattr(calc,"official_image",False)
                 report["control_read_reason"]=getattr(calc,"read_reason","not_run")
+                if named:report["uia_button_owner"]=getattr(calc,"button_owner_category","unknown")
                 return True
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         cfg=root/"stub.toml"
-        cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "gemini-http"\nendpoint = "http://127.0.0.1:{server.server_address[1]}/v1beta"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
+        cfg.write_text(f'version = 1\n[providers.fixture]\nkind = "gemini-http"\nendpoint = "http://127.0.0.1:{server.server_address[1]}/v1beta"\nmodel = "fixture-model"\n[routing]\nbrain = "fixture"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[session_events]\nenabled = true\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
         owner=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(40):
             if owner.poll() is not None:break
@@ -449,12 +487,19 @@ def run(exe,root,keys=False,launch_first=False):
             except (OSError,ValueError,subprocess.TimeoutExpired):pass
             time.sleep(.5)
         if not report["owner_verified"] or not (surface.owned(paint.pid,nonce) if launch_first else calc.active()):raise RuntimeError("owner_or_start_fixture_unavailable")
+        cursor=max((int(e["stamp"]["sequence"]) for e in read_events(exe,root,env)),default=0) if named_negative else 0
         result=subprocess.run([str(exe),"--config",str(cfg),"run","--text-only","--prompt",
-                               (f"Mở Calculator và tính 25 + 17. Fixture {nonce}." if launch_first else f"Tính 25 + 17 bằng Calculator đang mở. Fixture {nonce}.")],
+                               (f"Kiểm tra nút không tồn tại trong Calculator. Fixture {nonce}." if named_negative else f"Mở Calculator và tính 25 + 17. Fixture {nonce}." if launch_first else f"Tính 25 + 17 bằng Calculator đang mở. Fixture {nonce}.")],
                               cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=120)
         report["cli_exit_code"]=result.returncode
         final=calc.read();report["result_exact_42"]=bool(final and final.get("value")==42)
         report["prompt_completed"]=result.returncode==0 and stage==len(BUTTONS)+1
+        if named_negative:
+            events=read_events(exe,root,env,cursor)
+            acts=[e["fact"]["actuation_settled"] for e in events if "actuation_settled" in e.get("fact",{})]
+            report["missing_button_zero_display"]=bool(final and final.get("value")==0)
+            report["missing_button_no_dispatch"]=bool(acts) and all(a.get("dispatch")=="not_dispatched" for a in acts) and not any("gap" in e.get("fact",{}) for e in events)
+            report["missing_button_refused"]=stage>=1 and report["missing_button_zero_display"] and report["missing_button_no_dispatch"]
         status=daemon_status(exe,root,env)
         session=status.get("session") or {}
         report["owner_state_after_prompt"]=session.get("state")
@@ -464,6 +509,7 @@ def run(exe,root,keys=False,launch_first=False):
             stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if stop.returncode==0:report["owner_stopped"]=owner.wait(timeout=10)==0
+        if named_negative:return report.get("missing_button_refused",False) and report["owner_stopped"]
         return ((not launch_first or launch_verified) and report["result_exact_42"] and report["prompt_completed"] and report["owner_stopped"] and len(report["steps"])==len(BUTTONS) and all(x["display_exact"] for x in report["steps"]))
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__;return not report["fixture_ready"]
@@ -484,6 +530,8 @@ def run(exe,root,keys=False,launch_first=False):
         if server:server.shutdown();server.server_close()
         report["calculator_pipeline"]=("BLOCKED" if not report["fixture_ready"] else
             "VERIFIED_WITH_SCRIPTED_STUB" if (not launch_first or launch_verified) and report.get("result_exact_42") and report["prompt_completed"] and report["owner_stopped"] and len(report["steps"])==len(BUTTONS) and all(x["display_exact"] for x in report["steps"]) else "FAIL")
+        if named_negative:
+            report["calculator_pipeline"]="BLOCKED" if not report["fixture_ready"] else "VERIFIED_WITH_SCRIPTED_STUB" if report.get("missing_button_refused") and report.get("owner_stopped") else "FAIL"
         print(json.dumps(report,sort_keys=True))
 
 
@@ -491,4 +539,4 @@ if __name__=="__main__":
     if sys.platform!="win32" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("JAYFLOW_DESKTOP_SMOKE")!="1":
         raise SystemExit("Disposable Windows CI only.")
     with tempfile.TemporaryDirectory(prefix="jayflow-calculator-",ignore_cleanup_errors=True) as folder:
-        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:],launch_first="--launch-first" in sys.argv[2:]):raise SystemExit(2)
+        if not run(Path(sys.argv[1]).resolve(strict=True),Path(folder),keys="--keys" in sys.argv[2:],launch_first="--launch-first" in sys.argv[2:],named="--named" in sys.argv[2:],named_negative="--named-negative" in sys.argv[2:]):raise SystemExit(2)
