@@ -424,6 +424,11 @@ def target_visibility(nonce):
         uia_cats,uia_status=uia_fg_categories(fg)
         facts["browser_foreground_uia_categories"]=uia_cats
         facts["browser_foreground_uia_status"]=uia_status
+        facts["default_browser_first_run_modal_detected"]=(
+            facts.get("browser_foreground_image")=="msedge.exe"
+            and facts.get("browser_foreground_title_empty") is True
+            and ({"microsoft edge","privacy"}<=set(uia_cats) or {"microsoft edge","welcome"}<=set(uia_cats))
+        )
     return {"marker_any_visible_browser_title":any_marker,
             "any_browser_foreground":bool(fg and fg_image),
             "foreground_title_categories":categories,

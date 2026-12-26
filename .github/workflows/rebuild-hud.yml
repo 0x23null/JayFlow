@@ -263,6 +263,29 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/calc_notepad_pipeline_smoke.py engine/target/debug/deskdive.exe
+      - name: Configure disposable CI Edge first-run policies (no telemetry, no browser launch)
+        if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Disposable CI only.' }
+          $edgePolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+          New-Item -Path $edgePolicy -Force | Out-Null
+          $settings = @{
+            HideFirstRunExperience          = 1
+            AutoImportAtFirstRun            = 4
+            DefaultBrowserSettingEnabled    = 0
+            BrowserSignin                   = 0
+            SyncDisabled                    = 1
+            PersonalizationReportingEnabled = 0
+            DiagnosticData                  = 0
+            PromotionalTabsEnabled          = 0
+            ShowRecommendationsEnabled      = 0
+          }
+          foreach ($kv in $settings.GetEnumerator()) {
+            New-ItemProperty -Path $edgePolicy -Name $kv.Key -PropertyType DWord -Value $kv.Value -Force | Out-Null
+          }
+          $running = @(Get-Process -Name msedge -ErrorAction SilentlyContinue).Count
+          Write-Host "Configured disposable CI Edge policies ($($settings.Count) DWORDs); running msedge processes=$running"
       - name: Check cold and warm native browser routes separately (BLOCKED if preflight unavailable)
         if: ${{ always() && steps.baseline.outputs.ready == 'true' }}
         env:

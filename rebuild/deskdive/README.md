@@ -82,10 +82,20 @@ against a personal desktop or real provider key.
   `calculator_pipeline_smoke.py --keys --launch-first`,
   `calc_notepad_pipeline_smoke.py`: actual owned apps with independent numeric
   and native edit readback. No personal documents, saving or clipboard.
-- `browser_pipeline_smoke.py --cold`, `--warm`, `--warm-gui`, `--warm-link`,
-  `--warm-new-tab-link`:
-  distinct default handler, existing isolated browser keyboard, and native
-  local hyperlink routes, with exact foreground outcome evidence.
+- `browser_pipeline_smoke.py --cold`, `--warm`, `--warm-gui`,
+  `--warm-gui-reduced`, `--warm-link`, `--warm-new-tab-link`:
+  all local scripted-stub checks (`real_model_test="NOT_RUN"`, not live AI
+  navigation). `--cold` and `--warm` exercise the default registered browser
+  (`open_url` + foreground outcome proof; disposable CI configures documented
+  privacy-preserving Edge first-run suppression DWORDs without launching Edge
+  or accepting telemetry). `--warm-gui` keeps `ReviewPolicy::Standard` and
+  proves standalone `Return` stays review-gated and cancels cleanly via
+  resident `/stop` and the event ledger (`VERIFIED_REVIEW_GATED_RETURN_STOP`,
+  technical review-gate proof, not navigation). `--warm-gui-reduced` uses
+  explicit `ReviewPolicy::Reduced` separately to verify end-to-end Chrome
+  omnibox `Ctrl+L` -> `text` -> `Return` navigation while preserving
+  `Standard` separately. `--warm-link` and `--warm-new-tab-link` verify
+  native local hyperlink routes with exact foreground outcome evidence.
 - `portable_smoke.py`: optimized standalone filename, metadata, size,
   digest, and credential-free launch smoke, **not published**.
 
