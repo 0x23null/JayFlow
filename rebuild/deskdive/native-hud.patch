@@ -136,6 +136,282 @@ index ccd1b7c..e32a64e 100644
 +    AppConfig::from_toml_str(&text).map_err(|_| io::ErrorKind::InvalidData)?;
 +    credentials::replace(path, text.as_bytes())
 +}
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index 449df60..4adf6fd 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -6,7 +6,7 @@ pub mod projection;
+ pub mod session;
+ 
+ pub use projection::{ContextHandover, HttpProjection, LiveContext, TaskOutcome};
+-pub use session::{Objective, PinnedAnchor, SessionContext, TaskRecord};
++pub use session::{Objective, PinnedAnchor, PlannerActionKind, SessionContext, TaskRecord};
+ 
+ /// Only a live occupancy limit or connection end can request a socket drain.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/src/context/projection.rs b/src/context/projection.rs
+index de3334d..2fd487d 100644
+--- a/src/context/projection.rs
++++ b/src/context/projection.rs
+@@ -1,5 +1,5 @@
+ //! Bounded projections carry neither authority nor raster references.
+-use super::{BudgetAction, SessionContext};
++use super::{BudgetAction, PlannerActionKind, SessionContext};
+ use crate::{
+     config::EpochSnapshot,
+     control::{DispatchDisposition, Effect, ExecutionMode, RefusalCode, VerificationDisposition},
+@@ -12,6 +12,9 @@ use crate::{
+ /// Only the outcome crosses exchanges. StepRef includes execution lineage.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct TaskOutcome {
++    pub action_kind: PlannerActionKind,
++    /// Previous objective receipts are context, never proof of this goal.
++    pub current_objective: bool,
+     pub effect: Effect,
+     pub dispatch: Option<DispatchDisposition>,
+     pub verification: Option<VerificationDisposition>,
+@@ -144,6 +147,11 @@ impl SessionContext {
+             tasks: tasks
+                 .iter()
+                 .map(|task| TaskOutcome {
++                    action_kind: task.action_kind,
++                    current_objective: self
++                        .objective
++                        .as_ref()
++                        .is_some_and(|objective| objective.turn_id == task.step.origin.turn_id),
+                     effect: task.effect,
+                     dispatch: task.dispatch,
+                     verification: task.verification,
+@@ -300,7 +308,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn handover_projects_outcomes_without_lineage_payload_or_executable_evidence() {
++    fn jayflow_planner_handover_projects_outcomes_without_lineage_payload_or_executable_evidence() {
+         let mut context = SessionContext::default();
+         context.set_objective(20, "current objective");
+         context.pin(AnchorKind::Fact, "explicit pin").unwrap();
+@@ -321,7 +329,25 @@ mod tests {
+             surface_id: 5,
+             observation_id: 98765.try_into().unwrap(),
+         });
++        task.action_kind = PlannerActionKind::Click;
+         context.record_task(task);
++        let mut active = TaskRecord::new(
++            StepRef {
++                origin: ProposalOrigin {
++                    session_id: "private session".into(),
++                    epoch: ExecutionEpoch(912),
++                    generation_id: 7,
++                    turn_id: 20,
++                },
++                proposal_id: 9,
++                step_index: 1,
++            },
++            Effect::DesktopInput,
++        );
++        active.action_kind = PlannerActionKind::Drag;
++        active.dispatch = Some(DispatchDisposition::Dispatched);
++        active.verification = Some(VerificationDisposition::Confirmed);
++        context.record_task(active);
+ 
+         // Exhaustive destructuring guards the handover's field allowlist.
+         let ContextHandover {
+@@ -350,12 +376,24 @@ mod tests {
+         assert_eq!(pins.entries(), &[(AnchorKind::Fact, "explicit pin".into())]);
+         assert_eq!(
+             tasks,
+-            [TaskOutcome {
+-                effect: Effect::ExternalInput,
+-                dispatch: Some(DispatchDisposition::Uncertain),
+-                verification: None,
+-                refusal: None,
+-            }]
++            [
++                TaskOutcome {
++                    action_kind: PlannerActionKind::Click,
++                    current_objective: false,
++                    effect: Effect::ExternalInput,
++                    dispatch: Some(DispatchDisposition::Uncertain),
++                    verification: None,
++                    refusal: None,
++                },
++                TaskOutcome {
++                    action_kind: PlannerActionKind::Drag,
++                    current_objective: true,
++                    effect: Effect::DesktopInput,
++                    dispatch: Some(DispatchDisposition::Dispatched),
++                    verification: Some(VerificationDisposition::Confirmed),
++                    refusal: None,
++                }
++            ]
+         );
+     }
+ }
+diff --git a/src/context/session.rs b/src/context/session.rs
+index f60a808..e4b8112 100644
+--- a/src/context/session.rs
++++ b/src/context/session.rs
+@@ -2,7 +2,8 @@ use super::BudgetAction;
+ use crate::{
+     config::{MemorySnapshot, MemoryStore},
+     control::{
+-        DispatchDisposition, Effect, EvidenceRefs, RefusalCode, StepRef, VerificationDisposition,
++        Action, DispatchDisposition, Effect, EvidenceRefs, RefusalCode, StepRef, Update,
++        VerificationDisposition,
+     },
+     models::brain::history::{AnchorKind, PinnedAnchors, SessionMemory},
+ };
+@@ -17,10 +18,106 @@ pub struct PinnedAnchor {
+     pub text: String,
+ }
+ 
++/// Provider-neutral action category. No target, coordinates, typed text,
++/// URL, window title, key chord or other private input is retained here.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum PlannerActionKind {
++    #[default]
++    Unknown,
++    Move,
++    Click,
++    Drag,
++    Scroll,
++    Key,
++    Text,
++    Inspect,
++    Wait,
++    Stop,
++    OpenUrl,
++    LaunchApp,
++    FocusWindow,
++    NamedButton,
++    ClipboardPaste,
++    ActionBlock,
++    StillExport,
++    Other,
++}
++
++impl PlannerActionKind {
++    pub fn from_update(update: &Update) -> Self {
++        match update {
++            Update::Ready(action) => match action {
++                Action::Move { .. } => Self::Move,
++                Action::Click { .. } => Self::Click,
++                Action::Drag { .. } => Self::Drag,
++                Action::Scroll { .. } => Self::Scroll,
++                Action::Key { .. } => Self::Key,
++                Action::Text(_) => Self::Text,
++                Action::Inspect { .. } => Self::Inspect,
++                Action::Wait(_) => Self::Wait,
++                Action::Stop => Self::Stop,
++                _ => Self::Other,
++            },
++            Update::Block(_) => Self::ActionBlock,
++            Update::StillExport => Self::StillExport,
++            Update::SemanticAction { intent, .. } => match intent.to_ascii_lowercase().as_str() {
++                "open_url" => Self::OpenUrl,
++                "launch_app" => Self::LaunchApp,
++                "focus_window" => Self::FocusWindow,
++                "click_named_button" => Self::NamedButton,
++                "clipboard_paste" => Self::ClipboardPaste,
++                "click" => Self::Click,
++                _ => Self::Other,
++            },
++            _ => Self::Other,
++        }
++    }
++}
++
++#[test]
++fn jayflow_planner_action_categories_never_serialize_payload() {
++    let samples = [
++        (
++            Update::Ready(Action::Text("PRIVATE_TEXT_SENTINEL".into())),
++            "text",
++        ),
++        (
++            Update::SemanticAction {
++                intent: "click_named_button".into(),
++                target: "PRIVATE_LABEL_SENTINEL".into(),
++                expected_effect: "PRIVATE_EFFECT_SENTINEL".into(),
++            },
++            "named_button",
++        ),
++        (
++            Update::SemanticAction {
++                intent: "open_url".into(),
++                target: "https://example.test/PRIVATE_URL_SENTINEL".into(),
++                expected_effect: String::new(),
++            },
++            "open_url",
++        ),
++        (
++            Update::Ready(Action::Key {
++                chord: vec!["PRIVATE_KEY_SENTINEL".into()],
++            }),
++            "key",
++        ),
++    ];
++    for (update, expected) in samples {
++        assert_eq!(
++            serde_json::to_value(PlannerActionKind::from_update(&update)).unwrap(),
++            serde_json::json!(expected)
++        );
++    }
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct TaskRecord {
+     pub step: StepRef,
+     pub effect: Effect,
++    pub action_kind: PlannerActionKind,
+     pub dispatch: Option<DispatchDisposition>,
+     pub verification: Option<VerificationDisposition>,
+     pub evidence: EvidenceRefs,
+@@ -32,6 +129,7 @@ impl TaskRecord {
+         Self {
+             step,
+             effect,
++            action_kind: PlannerActionKind::Unknown,
+             dispatch: None,
+             verification: None,
+             evidence: EvidenceRefs::default(),
+@@ -42,6 +140,9 @@ impl TaskRecord {
+     // A later verification often carries only the post-action observation.
+     fn retain_prior(&mut self, prior: &Self) {
+         self.effect = prior.effect;
++        if prior.action_kind != PlannerActionKind::Unknown {
++            self.action_kind = prior.action_kind;
++        }
+         self.dispatch = self.dispatch.or(prior.dispatch);
+         self.verification = self.verification.or(prior.verification);
+         self.refusal = self.refusal.or(prior.refusal);
+@@ -257,7 +358,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn mixed_session_evicts_locally_without_losing_pins_or_step_outcomes() {
++    fn jayflow_planner_mixed_session_evicts_locally_without_losing_pins_or_step_outcomes() {
+         let mut context = SessionContext::default();
+         context.set_objective(1, "first");
+         context
+@@ -268,6 +369,7 @@ mod tests {
+             observation_id: std::num::NonZeroU64::new(id).unwrap(),
+         };
+         let mut dispatch = TaskRecord::new(step(1), Effect::DesktopInput);
++        dispatch.action_kind = PlannerActionKind::Text;
+         dispatch.dispatch = Some(DispatchDisposition::Partial);
+         dispatch.evidence.dispatched_against = Some(observation(10));
+         dispatch.refusal = Some(RefusalCode::StaleTarget);
+@@ -297,6 +399,7 @@ mod tests {
+         assert!(context.objective.is_none());
+         assert_eq!(context.tasks.len(), 1);
+         let task = &context.tasks[0];
++        assert_eq!(task.action_kind, PlannerActionKind::Text);
+         assert_eq!(task.dispatch, Some(DispatchDisposition::Partial));
+         assert_eq!(
+             task.verification,
 diff --git a/src/control/execution.rs b/src/control/execution.rs
 index 321c7f8..5cb134e 100644
 --- a/src/control/execution.rs
@@ -412,10 +688,26 @@ index 7971788..7a7800d 100644
          self.desktop.capabilities()
      }
 diff --git a/src/control/owner/ledger.rs b/src/control/owner/ledger.rs
-index c8c7215..c490d24 100644
+index c8c7215..dc25b15 100644
 --- a/src/control/owner/ledger.rs
 +++ b/src/control/owner/ledger.rs
-@@ -392,6 +392,17 @@ impl Owner {
+@@ -189,6 +189,7 @@ impl Owner {
+         self.attempt = Some(Arc::new(attempt));
+         self.context.record_task(TaskRecord {
+             evidence,
++            action_kind: crate::context::PlannerActionKind::from_update(update),
+             ..TaskRecord::new(step.clone(), effect)
+         });
+         if !sensitive {
+@@ -369,6 +370,7 @@ impl Owner {
+         self.context.record_task(TaskRecord {
+             step: step.clone(),
+             effect: a.effect,
++            action_kind: crate::context::PlannerActionKind::Unknown,
+             dispatch: Some(receipt.dispatch),
+             verification: Some(verification),
+             evidence,
+@@ -392,6 +394,17 @@ impl Owner {
              {
                  Some(receipt.completed_at)
              }
@@ -433,7 +725,7 @@ index c8c7215..c490d24 100644
              _ => None,
          };
          let refreshed = self.held.clear()
-@@ -404,6 +415,15 @@ impl Owner {
+@@ -404,6 +417,15 @@ impl Owner {
                      .is_some_and(|frame| {
                          frame.captured_at >= at
                              && self.reference(frame.observation_id) != evidence.dispatched_against
@@ -449,7 +741,7 @@ index c8c7215..c490d24 100644
                      })
              });
          let needs_observation = pending.needs_observation() && !refreshed;
-@@ -548,6 +568,78 @@ mod tests {
+@@ -548,6 +570,78 @@ mod tests {
          }
      }
  
@@ -2120,10 +2412,10 @@ index d81c933..4bab939 100644
          let before = observation(1, &[]);
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
-index 0000000..a85fe71
+index 0000000..5465c37
 --- /dev/null
 +++ b/src/jayflow_setup.rs
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,581 @@
 +//! Experimental JayFlow native setup. No live provider calls happen here.
 +//! Credentials are session-only, never passed through argv or environment and
 +//! never serialized. The actual existing Owner still controls all desktop input.
@@ -2245,7 +2537,7 @@ index 0000000..a85fe71
 +                if !key.expose().trim().is_empty()
 +                    && !key.expose().chars().any(char::is_control) =>
 +            {
-+                Some(key)
++                Some(SecretValue::new(key.expose().trim()))
 +            }
 +            (true, _) => {
 +                return Err(ModelError::Config(
@@ -2281,29 +2573,56 @@ index 0000000..a85fe71
 +
 +// These flags are set only by the native GUI entry point, never by a model
 +// or IPC command. The idle GUI has no hosted route and no API credential.
-+static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
-+static GUI_IDLE: AtomicBool = AtomicBool::new(false);
-+static SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
++struct GuiHandoff {
++    active: AtomicBool,
++    idle: AtomicBool,
++    settings_requested: AtomicBool,
++}
++impl GuiHandoff {
++    const fn new() -> Self {
++        Self {
++            active: AtomicBool::new(false),
++            idle: AtomicBool::new(false),
++            settings_requested: AtomicBool::new(false),
++        }
++    }
++    fn enter_gui(&self, idle: bool) {
++        self.idle.store(idle, Ordering::Release);
++        self.active.store(true, Ordering::Release);
++    }
++    fn gui_active(&self) -> bool {
++        self.active.load(Ordering::Acquire)
++    }
++    fn gui_idle(&self) -> bool {
++        self.idle.load(Ordering::Acquire)
++    }
++    fn request_settings(&self) {
++        if self.gui_active() {
++            self.settings_requested.store(true, Ordering::Release);
++        }
++    }
++    fn take_settings_request(&self) -> bool {
++        self.settings_requested.swap(false, Ordering::AcqRel)
++    }
++}
++static GUI_HANDOFF: GuiHandoff = GuiHandoff::new();
 +
 +pub fn enter_gui(idle: bool) {
-+    GUI_IDLE.store(idle, Ordering::Release);
-+    GUI_ACTIVE.store(true, Ordering::Release);
++    GUI_HANDOFF.enter_gui(idle);
 +}
 +pub fn gui_active() -> bool {
-+    GUI_ACTIVE.load(Ordering::Acquire)
++    GUI_HANDOFF.gui_active()
 +}
 +pub fn gui_idle() -> bool {
-+    GUI_IDLE.load(Ordering::Acquire)
++    GUI_HANDOFF.gui_idle()
 +}
 +
 +/// Called by the resident's local panel only after input/Owner stopped.
 +pub fn request_settings() {
-+    if gui_active() {
-+        SETTINGS_REQUESTED.store(true, Ordering::Release);
-+    }
++    GUI_HANDOFF.request_settings();
 +}
 +pub fn take_settings_request() -> bool {
-+    SETTINGS_REQUESTED.swap(false, Ordering::AcqRel)
++    GUI_HANDOFF.take_settings_request()
 +}
 +
 +pub fn reopen(settings: bool) -> Result<(), &'static str> {
@@ -2532,6 +2851,123 @@ index 0000000..a85fe71
 +    }
 +
 +    #[test]
++    fn jayflow_setup_trims_pasted_key_and_preserves_control_rejection() {
++        let (_, bound) = Choice {
++            provider: Provider::Gemini,
++            model: "synthetic-test-model".into(),
++            key: Some(SecretValue::new("  synthetic-not-a-real-secret  ")),
++        }
++        .into_config()
++        .unwrap();
++        assert_eq!(
++            bound.key.as_ref().unwrap().expose(),
++            "synthetic-not-a-real-secret"
++        );
++        for invalid in ["  ", "synthetic\nsecret", "\tsecret"] {
++            let result = Choice {
++                provider: Provider::Gemini,
++                model: "synthetic-test-model".into(),
++                key: Some(SecretValue::new(invalid)),
++            }
++            .into_config();
++            assert!(result.is_err());
++        }
++    }
++
++    // The session static lives for a single resident process. Reset on
++    // entry and unwind. The Windows setup suite uses --test-threads=1.
++    #[test]
++    fn jayflow_setup_session_store_is_bound_and_fail_closed() {
++        struct Reset;
++        impl Drop for Reset {
++            fn drop(&mut self) {
++                clear_session();
++            }
++        }
++        clear_session();
++        let _reset = Reset;
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("synthetic-credentials.env");
++        let store = SessionStore::new(EnvFileStore::new(path.clone()));
++        let (app, bound) = Choice {
++            provider: Provider::Gemini,
++            model: "synthetic-test-model".into(),
++            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
++        }
++        .into_config()
++        .unwrap();
++        let selected = &app.providers["jayflow"];
++        assert!(store.resolve(selected).is_err());
++        assert!(
++            store
++                .store(SESSION_REF, &SecretValue::new("synthetic-denied"))
++                .is_err()
++        );
++        assert!(!path.exists());
++        *SESSION.lock().unwrap() = Some(bound);
++        let (key, source) = store.resolve(selected).unwrap();
++        assert_eq!(source, SecretSource::SessionOnly);
++        assert_eq!(
++            key.as_ref().unwrap().expose(),
++            "synthetic-not-a-real-secret"
++        );
++        let mut mismatch = selected.clone();
++        mismatch.model = Some("other-model".into());
++        assert!(store.resolve(&mismatch).is_err());
++        mismatch = selected.clone();
++        mismatch.credential_name = Some("other-reference".into());
++        assert!(store.resolve(&mismatch).is_err());
++        mismatch = selected.clone();
++        mismatch.endpoint = Some("https://example.invalid".into());
++        assert!(store.resolve(&mismatch).is_err());
++        assert!(
++            store
++                .store(SESSION_REF, &SecretValue::new("synthetic-denied"))
++                .is_err()
++        );
++        assert!(!path.exists());
++        store.remove(SESSION_REF).unwrap();
++        assert!(store.resolve(selected).is_err());
++        assert!(!path.exists());
++        let (_, bound) = Choice {
++            provider: Provider::Gemini,
++            model: "synthetic-test-model".into(),
++            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
++        }
++        .into_config()
++        .unwrap();
++        *SESSION.lock().unwrap() = Some(bound);
++        clear_session();
++        assert!(store.resolve(selected).is_err());
++        assert!(!path.exists());
++    }
++
++    #[test]
++    fn jayflow_setup_gui_handoff_is_local_and_one_shot() {
++        // Exercise the exact implementation, not the singleton, so the
++        // layout tests cannot see an active/idle GUI during parallel tests.
++        let handoff = GuiHandoff::new();
++        assert!(!handoff.gui_active());
++        assert!(!handoff.gui_idle());
++        handoff.request_settings();
++        assert!(!handoff.take_settings_request());
++        handoff.enter_gui(true);
++        assert!(handoff.gui_active());
++        assert!(handoff.gui_idle());
++        assert!(!handoff.take_settings_request());
++        handoff.request_settings();
++        handoff.request_settings();
++        assert!(handoff.take_settings_request());
++        assert!(!handoff.take_settings_request());
++        handoff.enter_gui(false);
++        assert!(handoff.gui_active());
++        assert!(!handoff.gui_idle());
++        handoff.request_settings();
++        assert!(handoff.take_settings_request());
++        assert!(!handoff.take_settings_request());
++    }
++
++    #[test]
 +    fn jayflow_setup_hosted_requires_key() {
 +        assert!(
 +            Choice {
@@ -2563,7 +2999,7 @@ index 0000000..a85fe71
 +}
 diff --git a/src/jayflow_setup/win32.rs b/src/jayflow_setup/win32.rs
 new file mode 100644
-index 0000000..92728e3
+index 0000000..fca08a8
 --- /dev/null
 +++ b/src/jayflow_setup/win32.rs
 @@ -0,0 +1,409 @@
@@ -2885,7 +3321,7 @@ index 0000000..92728e3
 +                    return 0;
 +                }
 +                // Key is never displayed, inserted into a command line, or saved.
-+                let key = provider.hosted().then(|| SecretValue::new(key.as_str()));
++                let key = provider.hosted().then(|| SecretValue::new(key.trim()));
 +                unsafe {
 +                    SetWindowTextW(state.key, w!(""));
 +                }
@@ -3620,6 +4056,79 @@ index 8a93f5c..037ad83 100644
 +        .is_err()
 +    );
 +}
+diff --git a/src/models/exchange/bounded.rs b/src/models/exchange/bounded.rs
+index 9d9b54f..bd2ec9b 100644
+--- a/src/models/exchange/bounded.rs
++++ b/src/models/exchange/bounded.rs
+@@ -282,14 +282,28 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
+         lines.push(format!(
+             "Task outcome: {}",
+             json!({
++                "action_kind":task.action_kind, "current_objective":task.current_objective,
+                 "effect":task.effect, "dispatch":task.dispatch,
+                 "verification":task.verification, "refusal":task.refusal,
++                "verification_scope":"single_action_only",
+             })
+         ));
+     }
+     (!lines.is_empty()).then(|| lines.join("\n"))
+ }
+ 
++/// Add a provider-neutral receipt scope at the immediate model boundary.
++/// No action arguments are copied, and no dispatch/review decision is changed.
++fn planner_tool_result(update: &Update, result: &ResultMsg) -> Value {
++    let mut payload = result.wire_payload();
++    if cfg!(feature = "jayflow-desktop") {
++        payload["action_kind"] = json!(crate::context::PlannerActionKind::from_update(update));
++        payload["verification_scope"] = json!("action_result_only");
++        payload["goal_completion"] = json!("not_evaluated");
++    }
++    payload
++}
++
+ enum AfterTools {
+     Pending,
+     Respond(Vec<Value>, u8),
+@@ -477,7 +491,9 @@ impl Transcript {
+             );
+         let answers = codec.answers(
+             batch
+-                .map(|((call, _), result)| codec.answer(call, &result.wire_payload()))
++                .map(|((call, update), result)| {
++                    codec.answer(call, &planner_tool_result(update, result))
++                })
+                 .collect(),
+         );
+         if finish {
+@@ -923,6 +939,28 @@ pub(in crate::models) mod tests {
+     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+     use tokio::net::TcpListener;
+ 
++    #[cfg(feature = "jayflow-desktop")]
++    #[test]
++    fn jayflow_planner_receipt_does_not_mistake_action_verification_for_goal_completion() {
++        let update = Update::Ready(crate::control::Action::Text("PRIVATE_TEXT_SENTINEL".into()));
++        let result = ResultMsg::Verified(Evidence {
++            observation_id: 17,
++            verdict: Verdict::Confirmed {
++                reason: "Single action verified".into(),
++            },
++            elapsed: Duration::from_millis(5),
++        });
++        let payload = planner_tool_result(&update, &result);
++        assert_eq!(payload["action_kind"], "text");
++        assert_eq!(payload["verification_scope"], "action_result_only");
++        assert_eq!(payload["goal_completion"], "not_evaluated");
++        assert_eq!(payload["status"], "verified");
++        assert!(!payload.to_string().contains("PRIVATE_TEXT_SENTINEL"));
++        let original = result.wire_payload();
++        assert_eq!(payload["verdict"], original["verdict"]);
++        assert_eq!(payload["observation_id"], original["observation_id"]);
++    }
++
+     fn context() -> Ctx {
+         Ctx {
+             session_id: "session".into(),
 diff --git a/src/models/routing.rs b/src/models/routing.rs
 index ee4fad0..7649009 100644
 --- a/src/models/routing.rs
