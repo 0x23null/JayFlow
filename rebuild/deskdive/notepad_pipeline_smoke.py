@@ -238,7 +238,11 @@ def run(exe,root):
             report["blocked_reason"]="notepad_not_installed";return True
         report["notepad_available"]=True
         native=NativeProcess();before=native.snapshot()
-        app=subprocess.Popen([str(app_exe),str(doc)],cwd=root,env=env,stdin=subprocess.DEVNULL,
+        # The modern System32 app launcher crashed under the artificial
+        # user-profile environment on this disposable Windows runner.
+        # Use its normal fixture environment (public CI has no real key);
+        # only the agent/engine gets an isolated per-test environment.
+        app=subprocess.Popen([str(app_exe),str(doc)],cwd=root,stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(40):
             # The System32 launcher may redirect to the modern Notepad
