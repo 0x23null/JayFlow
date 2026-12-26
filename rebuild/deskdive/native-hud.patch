@@ -11,6 +11,68 @@ index c5df437..ebfd18b 100644
  tray = ["dep:zbus", "zbus/service"]
  wayland = [
      "dep:bitflags",
+diff --git a/build.rs b/build.rs
+index 5b050b8..03947c1 100644
+--- a/build.rs
++++ b/build.rs
+@@ -73,11 +73,35 @@ fn embed_windows_version_info() {
+                 .parse::<u16>()
+                 .unwrap_or_else(|e| panic!("invalid {name}: {e}"))
+         };
+-        let major = parse_part("CARGO_PKG_VERSION_MAJOR");
+-        let minor = parse_part("CARGO_PKG_VERSION_MINOR");
+-        let patch = parse_part("CARGO_PKG_VERSION_PATCH");
++        let jayflow = std::env::var_os("CARGO_FEATURE_JAYFLOW_DESKTOP").is_some();
++        let (major, minor, patch) = if jayflow {
++            (0, 2, 4) // Development milestone only, not a released version.
++        } else {
++            (
++                parse_part("CARGO_PKG_VERSION_MAJOR"),
++                parse_part("CARGO_PKG_VERSION_MINOR"),
++                parse_part("CARGO_PKG_VERSION_PATCH"),
++            )
++        };
+         let num_ver = format!("{major},{minor},{patch},0");
+         let str_ver = format!("{major}.{minor}.{patch}.0");
++        let product_name = if jayflow { "JayFlow" } else { "DeskDive" };
++        let description = if jayflow {
++            "JayFlow Desktop (experimental, powered by DeskDive)"
++        } else {
++            "DeskDive"
++        };
++        let internal_name = if jayflow { "jayflow" } else { "deskdive" };
++        let filename = if jayflow {
++            "JayFlow.exe"
++        } else {
++            "deskdive.exe"
++        };
++        let product_version = if jayflow {
++            "0.2.4-dev".to_owned()
++        } else {
++            str_ver.clone()
++        };
+ 
+         let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("missing OUT_DIR"));
+         let rc_path = out_dir.join("deskdive.rc");
+@@ -97,13 +121,13 @@ BEGIN\n\
+   BEGIN\n\
+     BLOCK \"040904B0\"\n\
+     BEGIN\n\
+-      VALUE \"FileDescription\", \"DeskDive\\0\"\n\
++      VALUE \"FileDescription\", \"{description}\\0\"\n\
+       VALUE \"FileVersion\", \"{str_ver}\\0\"\n\
+-      VALUE \"InternalName\", \"deskdive\\0\"\n\
++      VALUE \"InternalName\", \"{internal_name}\\0\"\n\
+       VALUE \"LegalCopyright\", \"DeskDive contributors (MIT OR Apache-2.0)\\0\"\n\
+-      VALUE \"OriginalFilename\", \"deskdive.exe\\0\"\n\
+-      VALUE \"ProductName\", \"DeskDive\\0\"\n\
+-      VALUE \"ProductVersion\", \"{str_ver}\\0\"\n\
++      VALUE \"OriginalFilename\", \"{filename}\\0\"\n\
++      VALUE \"ProductName\", \"{product_name}\\0\"\n\
++      VALUE \"ProductVersion\", \"{product_version}\\0\"\n\
+     END\n\
+   END\n\
+   BLOCK \"VarFileInfo\"\n\
 diff --git a/src/config/credentials.rs b/src/config/credentials.rs
 index 4e59111..6cc42ae 100644
 --- a/src/config/credentials.rs
@@ -175,10 +237,10 @@ index c43122a..59b9356 100644
                  self.shell.resume = None;
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
-index 0000000..490bf2a
+index 0000000..338e1a0
 --- /dev/null
 +++ b/src/jayflow_setup.rs
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,282 @@
 +//! Experimental JayFlow native setup. No live provider calls happen here.
 +//! Credentials are session-only, never passed through argv or environment and
 +//! never serialized. The actual existing Owner still controls all desktop input.
@@ -264,6 +326,7 @@ index 0000000..490bf2a
 +        app.routing.speech = "disabled".into();
 +        app.control.review_policy = crate::control::ReviewPolicy::Standard;
 +        app.control.execution_mode = crate::control::ExecutionMode::Standard;
++        app.ui.onboarding_completed = true;
 +        RoutePlan::resolve(&app, &Catalog::builtin())?;
 +        Ok((
 +            app,
@@ -355,18 +418,35 @@ index 0000000..490bf2a
 +/// Returns an app-owned non-secret config path only after explicit local
 +/// Start and consent. This is not the trusted physical action-review card;
 +/// existing Owner review and target checks remain unchanged.
++fn profile_path() -> Result<PathBuf, &'static str> {
++    let root = crate::private_fs::account_home()
++        .map_err(|_| "Cannot resolve the account directory.")?
++        .join(".config")
++        .join("deskdive");
++    Ok(root.join("jayflow-native.toml"))
++}
++fn last_choice(path: &std::path::Path) -> Option<(Provider, String)> {
++    // Read only the dedicated, validated, non-secret profile. No credential is loaded.
++    let app = AppConfig::from_file(path).ok()?;
++    let saved = app.providers.get("jayflow")?;
++    let model = saved.model.as_ref()?;
++    for provider in Provider::ALL {
++        let expected = provider.provider(model).ok()?.resolved_access().ok()?;
++        if session_matches(&expected, saved).ok()? {
++            return Some((provider, model.clone()));
++        }
++    }
++    None
++}
++
 +pub fn show() -> Result<Option<PathBuf>, &'static str> {
-+    let Some(choice) = win32::show()? else {
++    let path = profile_path()?;
++    let Some(choice) = win32::show(last_choice(&path))? else {
 +        return Ok(None);
 +    };
 +    let (app, bound) = choice
 +        .into_config()
 +        .map_err(|_| "The provider settings could not be validated.")?;
-+    let root = crate::private_fs::account_home()
-+        .map_err(|_| "Cannot resolve the account directory.")?
-+        .join(".config")
-+        .join("deskdive");
-+    let path = root.join("jayflow-native.toml");
 +    persist::save_jayflow_profile(&path, &app)
 +        .map_err(|_| "Could not save the dedicated JayFlow configuration.")?;
 +    *SESSION
@@ -408,6 +488,29 @@ index 0000000..490bf2a
 +        }
 +    }
 +    #[test]
++    fn jayflow_setup_prefills_nonsecret_model_only() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("jayflow-native.toml");
++        let (app, _) = Choice {
++            provider: Provider::Gemini,
++            model: "synthetic-model".into(),
++            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
++        }
++        .into_config()
++        .unwrap();
++        persist::save_jayflow_profile(&path, &app).unwrap();
++        assert_eq!(
++            last_choice(&path),
++            Some((Provider::Gemini, "synthetic-model".into()))
++        );
++        assert!(
++            !std::fs::read_to_string(path)
++                .unwrap()
++                .contains("synthetic-not-a-real-secret")
++        );
++    }
++
++    #[test]
 +    fn jayflow_setup_hosted_requires_key() {
 +        assert!(
 +            Choice {
@@ -422,10 +525,10 @@ index 0000000..490bf2a
 +}
 diff --git a/src/jayflow_setup/win32.rs b/src/jayflow_setup/win32.rs
 new file mode 100644
-index 0000000..81ed503
+index 0000000..42f1766
 --- /dev/null
 +++ b/src/jayflow_setup/win32.rs
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,392 @@
 +use super::{Choice, Provider};
 +use crate::config::SecretValue;
 +use std::{
@@ -456,6 +559,7 @@ index 0000000..81ed503
 +    key: HWND,
 +    consent: HWND,
 +    answer: Option<Choice>,
++    prefill: Option<(Provider, String)>,
 +}
 +impl Default for State {
 +    fn default() -> Self {
@@ -465,6 +569,7 @@ index 0000000..81ed503
 +            key: null_mut(),
 +            consent: null_mut(),
 +            answer: None,
++            prefill: None,
 +        }
 +    }
 +}
@@ -579,7 +684,12 @@ index 0000000..81ed503
 +                let name = wide(provider.name());
 +                SendMessageW(state.provider, CB_ADDSTRING, 0, name.as_ptr() as LPARAM);
 +            }
-+            SendMessageW(state.provider, CB_SETCURSEL, 0, 0);
++            let selected = state
++                .prefill
++                .as_ref()
++                .and_then(|(provider, _)| Provider::ALL.iter().position(|p| p == provider))
++                .unwrap_or(0);
++            SendMessageW(state.provider, CB_SETCURSEL, selected, 0);
 +            child(
 +                hwnd,
 +                w!("STATIC"),
@@ -603,6 +713,10 @@ index 0000000..81ed503
 +                27,
 +            );
 +            SendMessageW(state.model, EM_SETLIMITTEXT, 256, 0);
++            if let Some((_, model)) = state.prefill.as_ref() {
++                let value = wide(model);
++                SetWindowTextW(state.model, value.as_ptr());
++            }
 +            child(
 +                hwnd,
 +                w!("STATIC"),
@@ -752,8 +866,11 @@ index 0000000..81ed503
 +    }
 +}
 +
-+pub(super) fn show() -> Result<Option<Choice>, &'static str> {
-+    let mut state = State::default();
++pub(super) fn show(prefill: Option<(Provider, String)>) -> Result<Option<Choice>, &'static str> {
++    let mut state = State {
++        prefill,
++        ..Default::default()
++    };
 +    unsafe {
 +        let instance = GetModuleHandleW(null());
 +        let class = WNDCLASSW {

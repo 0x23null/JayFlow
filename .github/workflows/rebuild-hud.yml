@@ -89,3 +89,43 @@ jobs:
         env:
           JAYFLOW_DESKTOP_SMOKE: '1'
         run: python jayflow/rebuild/deskdive/model_pipeline_smoke.py engine/target/debug/deskdive.exe
+  optimized-portable-size:
+    needs: windows-native-build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: jayflow
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lymvista/DeskDive
+          ref: 9a5fb9011aed3fc96e622193b4cd1970949c69d7
+          persist-credentials: false
+          path: engine
+      - name: Verify source and apply exact patch
+        shell: pwsh
+        working-directory: engine
+        run: |
+          if ((git rev-parse HEAD) -ne '9a5fb9011aed3fc96e622193b4cd1970949c69d7') { throw 'Source mismatch' }
+          git config core.autocrlf false
+          git checkout-index --all --force
+          git apply --check ../jayflow/rebuild/deskdive/native-hud.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
+          git apply ../jayflow/rebuild/deskdive/native-hud.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch apply failed' }
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a
+      - name: Build optimized unsigned desktop EXE (not published)
+        working-directory: engine
+        run: cargo build --release --locked --features jayflow-desktop --bin deskdive
+      - name: Check executable metadata, size and digest (no binary upload)
+        shell: pwsh
+        working-directory: engine
+        run: |
+          $binary = Get-Item target/release/deskdive.exe
+          $meta = $binary.VersionInfo
+          $digest = (Get-FileHash -Algorithm SHA256 $binary.FullName).Hash
+          Write-Host "JayFlow development EXE bytes=$($binary.Length) SHA256=$digest Product=$($meta.ProductName) Version=$($meta.ProductVersion)"
+          if ($binary.Length -gt 22020096) { throw 'EXE exceeds the upstream 21 MiB size ceiling' }
+          if ($meta.ProductName -ne 'JayFlow' -or $meta.ProductVersion -ne '0.2.4-dev' -or $meta.OriginalFilename -ne 'JayFlow.exe') { throw 'Unexpected development metadata' }

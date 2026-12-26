@@ -66,3 +66,10 @@ prompt through the actual resident Owner, waits for both tool-result receipts,
 checks Unicode text plus append against independent native field readback, and
 verifies owned shutdown. No real provider/model inference or credentials; a pass
 proves the transport/control loop only, not natural-language planning quality.
+
+The setup pre-fills the last saved non-secret provider/model only; the API
+key remains session-only. The dedicated draft PE identifies itself as
+JayFlow 0.2.4-dev (development version, not a tag/release), retaining upstream
+copyright attribution and a single executable. The optimized CI build checks
+an unsigned native EXE's exact version metadata and upstream 21 MiB size
+ceiling; it reports the digest but does **not** upload or publish the binary.
