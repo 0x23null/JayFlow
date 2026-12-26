@@ -1,0 +1,76 @@
+# Copy to .github/workflows/live-qa.yml inside a dedicated PRIVATE repository
+# (for example 0x23null/JayFlow-LiveQA, forks disabled, no PR triggers).
+# Do NOT enable this workflow in the public 0x23null/JayFlow repository.
+name: Private live-model Windows QA
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: '40-char immutable commit SHA from 0x23null/JayFlow'
+        required: true
+        type: string
+      engine:
+        description: 'Engine candidate'
+        required: true
+        default: 'deskdive'
+        type: choice
+        options:
+          - deskdive
+          - freefall
+      model:
+        description: 'Exact Gemini model ID'
+        required: true
+        default: 'gemini-2.5-flash'
+        type: string
+      repeats:
+        description: 'Trials per goal (3-5 recommended)'
+        required: true
+        default: '3'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  live-windows-qa:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    environment: live-qa
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: 0x23null/JayFlow
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+          path: jayflow
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: engine -> target
+          key: jayflow-private-live-qa
+      # Add your approved build step here (for DeskDive rebuild branches, check out
+      # the pinned upstream commit and run jayflow/rebuild/deskdive/apply_pinned_patch.py
+      # before building engine/target/release/deskdive.exe).
+      - name: Run isolated live-model Windows QA (key scoped to this step only)
+        env:
+          GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+          JAYFLOW_LIVE_QA_PRIVATE: '1'
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: >
+          python jayflow/tools/live_qa/runner.py
+          --mode live
+          --engine "${{ inputs.engine }}"
+          --exe engine/target/release/deskdive.exe
+          --target-sha "${{ inputs.target_sha }}"
+          --model "${{ inputs.model }}"
+          --repeats "${{ inputs.repeats }}"
+          --out live-qa-report.json
+      - name: Upload redacted JSON summary only (no screenshots or secrets)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: live-qa-report
+          path: live-qa-report.json
+          if-no-files-found: warn
+          retention-days: 1

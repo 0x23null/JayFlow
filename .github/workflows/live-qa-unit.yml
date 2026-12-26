@@ -1,0 +1,27 @@
+name: Live QA harness unit tests (offline)
+on:
+  pull_request:
+    paths:
+      - 'tools/live_qa/**'
+      - '.github/workflows/live-qa-unit.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/live_qa/**'
+      - '.github/workflows/live-qa-unit.yml'
+permissions:
+  contents: read
+jobs:
+  unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Offline live QA guardrail and evaluator tests (no keys or live calls)
+        run: python -m unittest discover -s tools/live_qa -v
