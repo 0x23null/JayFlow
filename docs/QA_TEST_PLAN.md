@@ -53,7 +53,7 @@ maintainer's UX milestone check.
 | D9 | Click target behind the collapsed pill (browser tab at top edge) | Not falsely blocked, or planner avoids the pill zone |
 | D10 | Repeat D1 five times in a row | 5/5 pass; timings recorded |
 | D11 | Return/Space after typing in a verified text field | Fresh focus check at the action boundary; Return executes only with explicit per-action approval when it may submit/send/execute; never auto-confirmed |
-| D12 | Focus unknown or stale (focus changed after last report) before typing/Return | Action pauses for a fresh report or explicit approval; unknown focus is never treated as safe |
+| D12 | Focus unknown or stale (focus changed after last report) before typing/Return | No action executes while focus is unverified, even if the user approves; approval is bound to the verified target, so the action waits for a fresh verified focus report before any approval can apply; unknown focus is never treated as safe |
 | D13 | Cancel/timeout during consent or per-action approval | Deny on timeout; task stops safely; held keys released; no partial input |
 | D14 | Remembered consent reuse (same recipient/scope) vs changed recipient | Reuse only within the remembered scope; changed recipient/scope asks again |
 
@@ -70,7 +70,9 @@ maintainer's UX milestone check.
 ## Where each tier runs
 
 - GitHub Actions `windows-latest`: G/B/D/R cases that need no real provider
-  (fake brain fixture). Artifacts: logs + screenshots, kept per run.
+  (fake brain fixture). Artifacts: sanitized logs per run; screenshots only
+  when explicitly scoped to a harmless isolated fixture — no image upload
+  by default.
 - Maintainer machine: real-provider runs and UX feel, at milestones only.
   Results are pasted into #3 with version/commit, never full private logs.
 
