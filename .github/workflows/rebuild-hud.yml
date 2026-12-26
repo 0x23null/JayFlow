@@ -75,6 +75,9 @@ jobs:
       - name: Validate setup routing and session-only credential scoping (no provider calls)
         working-directory: engine
         run: cargo test --locked --lib --features jayflow-desktop jayflow_setup -- --test-threads=1
+      - name: Check real Owner foreground reply projection with scripted internal Brain events
+        working-directory: engine
+        run: cargo test --locked --test hud_overlay_suite --features jayflow-desktop jayflow_reply_owner -- --test-threads=1
       - name: Build actual Windows native executable with desktop setup (not released)
         working-directory: engine
         run: cargo build --locked --features jayflow-desktop --bin deskdive

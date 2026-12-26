@@ -1642,3 +1642,79 @@ index 5715cde..7633db4 100644
          Err(ModelError::MissingEnv { .. }) => K::TuiMissing,
          Err(_) => K::ModelsKeyError,
      }
+diff --git a/tests/hud_overlay_suite.rs b/tests/hud_overlay_suite.rs
+index b4269c3..6071b31 100644
+--- a/tests/hud_overlay_suite.rs
++++ b/tests/hud_overlay_suite.rs
+@@ -457,6 +457,71 @@ async fn scoped_guide_turn_keeps_annotations_after_finish_without_execution_gran
+     control.stop().await.unwrap();
+ }
+ 
++// Scripted model events through the real Owner; no live provider or desktop.
++#[tokio::test]
++async fn jayflow_reply_owner_local_text_completion_and_clear() {
++    let hud = Arc::new(Recorder::default());
++    let control = hud.start().await;
++    assert!(hud.last().1.foreground.is_none());
++    control.begin_edit().await.unwrap();
++    hud.io.hud.push(OverlayEvent::SubmitCommand(
++        "Describe the synthetic fixture".into(),
++    ));
++    until(|| !hud.io.brains.lock().unwrap().is_empty()).await;
++    let sender = hud.io.brains.lock().unwrap()[0].1.clone();
++    sender
++        .unbounded_send(BrainEvent::TextDelta("synthetic private answer".into()))
++        .unwrap();
++    sender.unbounded_send(BrainEvent::Finished).unwrap();
++    until(|| hud.last().0.pill == PillState::Ready).await;
++    let view = hud
++        .last()
++        .1
++        .foreground
++        .expect("terminal local native reply must project to HUD");
++    assert!(!format!("{view:?}").contains("synthetic private answer"));
++    control.begin_edit().await.unwrap();
++    assert_eq!(hud.last().0.pill, PillState::Editing);
++    assert!(
++        hud.last().1.foreground.is_none(),
++        "reply not shown over a new edit"
++    );
++    control.stop().await.unwrap();
++    assert!(hud.last().1.foreground.is_none());
++}
++
++#[tokio::test]
++async fn jayflow_reply_owner_external_cli_not_projected_as_local_text() {
++    let hud = Arc::new(Recorder::default());
++    let control = hud.start().await;
++    let command = control.clone();
++    let task = tokio::spawn(async move {
++        command
++            .command_with_origin(CommandOrigin::Cli, "Describe the synthetic fixture".into())
++            .await
++    });
++    until(|| !hud.io.brains.lock().unwrap().is_empty()).await;
++    let sender = hud.io.brains.lock().unwrap()[0].1.clone();
++    sender
++        .unbounded_send(BrainEvent::TextDelta("external synthetic answer".into()))
++        .unwrap();
++    sender.unbounded_send(BrainEvent::Finished).unwrap();
++    assert_eq!(
++        tokio::time::timeout(Duration::from_secs(4), task)
++            .await
++            .unwrap()
++            .unwrap()
++            .unwrap(),
++        CommandOutcome::Completed
++    );
++    until(|| hud.last().0.pill == PillState::Ready).await;
++    assert!(
++        hud.last().1.foreground.is_none(),
++        "external CLI replies are not local HUD text replies"
++    );
++    control.stop().await.unwrap();
++}
++
+ #[tokio::test]
+ async fn accepted_editor_command_survives_annotations_and_retires_with_the_turn() {
+     let hud = Arc::new(Recorder::default());
