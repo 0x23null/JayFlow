@@ -47,7 +47,7 @@ def visible_setup(pid):
         if owner.value==pid and api.IsWindowVisible(hwnd):
             title=ctypes.create_unicode_buffer(256)
             api.GetWindowTextW(hwnd,title,len(title))
-            if title.value=="JayFlow - Setup": target=hwnd
+            if title.value=="JayFlow - Settings": target=hwnd
         return True
     api.EnumWindows(collect,0)
     if target is None: return None,None,None
@@ -67,6 +67,54 @@ def visible_setup(pid):
     return api,target,seen
 
 
+
+def verify_provider_switch(pid,hwnd):
+    """Exercise owned native Settings controls only. The dummy key is never
+    read back, sent to a provider, or used to click Start/consent."""
+    u=ctypes.WinDLL("user32",use_last_error=True)
+    u.GetDlgItem.argtypes=[wintypes.HWND,ctypes.c_int]
+    u.GetDlgItem.restype=wintypes.HWND
+    u.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
+    u.IsChild.argtypes=[wintypes.HWND,wintypes.HWND]
+    u.SendMessageTimeoutW.argtypes=[wintypes.HWND,wintypes.UINT,wintypes.WPARAM,wintypes.LPARAM,wintypes.UINT,wintypes.UINT,ctypes.POINTER(ctypes.c_size_t)]
+    u.SendMessageTimeoutW.restype=ctypes.c_ssize_t
+    def owned(control):
+        actual=wintypes.DWORD()
+        return bool(control and (control==hwnd or u.IsChild(hwnd,control)) and
+                    u.GetWindowThreadProcessId(control,ctypes.byref(actual)) and actual.value==pid)
+    def send(control,msg,wp=0,lp=0):
+        if not owned(control):raise RuntimeError("settings control ownership lost")
+        out=ctypes.c_size_t()
+        if not u.SendMessageTimeoutW(control,msg,wp,lp,0x0002,1000,ctypes.byref(out)):
+            raise RuntimeError("settings control timeout")
+        return out.value
+    combo,model,key,consent=[u.GetDlgItem(hwnd,i) for i in (103,104,105,106)]
+    def set_text(control,value):
+        buf=ctypes.create_unicode_buffer(value)
+        send(control,0x000C,0,ctypes.addressof(buf))
+    def model_text():
+        buf=ctypes.create_unicode_buffer(257)
+        send(model,0x000D,len(buf),ctypes.addressof(buf))
+        return buf.value
+    def select(index):
+        send(combo,0x014E,index,0)  # CB_SETCURSEL
+        send(hwnd,0x0111,103|(1<<16),combo) # WM_COMMAND/CBN_SELCHANGE
+    try:
+        if send(combo,0x0146)!=5 or send(combo,0x0147)!=0:return False
+        if model_text()!="gemini-3.5-flash-lite":return False
+        set_text(model,"fixture-gemini-model")
+        set_text(key,"fixture-not-a-real-secret")
+        select(2) # Anthropic selection, no consent or Start
+        if send(key,0x000E)!=0 or model_text()!="" or send(consent,0x00F0)!=0:return False
+        set_text(model,"fixture-claude-model")
+        set_text(key,"fixture-not-a-real-secret")
+        select(0)
+        if send(key,0x000E)!=0 or model_text()!="fixture-gemini-model" or send(consent,0x00F0)!=0:return False
+        select(2)
+        return send(key,0x000E)==0 and model_text()=="fixture-claude-model" and send(consent,0x00F0)==0
+    except (OSError,RuntimeError,ValueError):
+        return False
+
 def terminate(process):
     if process and process.poll() is None:
         process.terminate()
@@ -74,20 +122,119 @@ def terminate(process):
         except subprocess.TimeoutExpired: process.kill();process.wait(timeout=5)
 
 
+
+def owned_settings_child(parent_pid,child_pid,exe):
+    """Verify the child came directly from our Settings process and is the
+    exact executable, before waiting on or stopping it. Never borrow another
+    daemon's PID or use process-name-only matching."""
+    class Entry(ctypes.Structure):
+        _fields_=[("size",wintypes.DWORD),("usage",wintypes.DWORD),
+                  ("pid",wintypes.DWORD),("heap",ctypes.c_size_t),
+                  ("module",wintypes.DWORD),("threads",wintypes.DWORD),
+                  ("parent",wintypes.DWORD),("priority",wintypes.LONG),
+                  ("flags",wintypes.DWORD),("name",wintypes.WCHAR*260)]
+    api=ctypes.WinDLL("kernel32",use_last_error=True)
+    api.CreateToolhelp32Snapshot.argtypes=[wintypes.DWORD,wintypes.DWORD]
+    api.CreateToolhelp32Snapshot.restype=wintypes.HANDLE
+    api.Process32FirstW.argtypes=[wintypes.HANDLE,ctypes.POINTER(Entry)]
+    api.Process32FirstW.restype=wintypes.BOOL
+    api.Process32NextW.argtypes=[wintypes.HANDLE,ctypes.POINTER(Entry)]
+    api.Process32NextW.restype=wintypes.BOOL
+    api.CloseHandle.argtypes=[wintypes.HANDLE]
+    api.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+    api.OpenProcess.restype=wintypes.HANDLE
+    api.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+    api.QueryFullProcessImageNameW.restype=wintypes.BOOL
+    api.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
+    api.WaitForSingleObject.restype=wintypes.DWORD
+    api.TerminateProcess.argtypes=[wintypes.HANDLE,wintypes.UINT]
+    api.TerminateProcess.restype=wintypes.BOOL
+    if not isinstance(child_pid,int) or child_pid<=0 or child_pid==parent_pid:return None,None
+    snap=api.CreateToolhelp32Snapshot(2,0)
+    if not snap or snap==ctypes.c_void_p(-1).value:return None,None
+    matched=False
+    try:
+        entry=Entry();entry.size=ctypes.sizeof(Entry)
+        ok=api.Process32FirstW(snap,ctypes.byref(entry))
+        while ok:
+            if entry.pid==child_pid:
+                matched=entry.parent==parent_pid;break
+            ok=api.Process32NextW(snap,ctypes.byref(entry))
+    finally:
+        api.CloseHandle(snap)
+    if not matched:return None,None
+    handle=api.OpenProcess(0x101001,False,child_pid) # query, synchronize, terminate owned fixture
+    if not handle:return None,None
+    buffer=ctypes.create_unicode_buffer(32768);length=wintypes.DWORD(len(buffer))
+    if not api.QueryFullProcessImageNameW(handle,0,buffer,ctypes.byref(length)) or os.path.normcase(os.path.abspath(buffer.value))!=os.path.normcase(os.path.abspath(str(exe))):
+        api.CloseHandle(handle);return None,None
+    return api,handle
+
+
+def settings_cancel_roundtrip(exe,root,env):
+    report={"settings_cancel_reopens":False,"settings_child_owned":False,
+            "settings_child_disconnected":False,"settings_child_stopped":False}
+    parent=None;api=handle=None;child_pid=None
+    def status():
+        result=subprocess.run([str(exe),"daemon","status","--json"],cwd=root,env=env,
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,encoding="utf-8",errors="replace")
+        return json.loads(result.stdout).get("status",{}) if result.returncode==0 else {}
+    try:
+        parent=subprocess.Popen([str(exe),"--jayflow-settings"],cwd=root,env=env,
+            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(30):
+            if parent.poll() is not None:break
+            win,hwnd,seen=visible_setup(parent.pid)
+            if hwnd and seen["password_edit"]==1:
+                win.PostMessageW(hwnd,0x10,0,0)
+                report["settings_cancel_reopens"]=parent.wait(timeout=10)==0
+                break
+            time.sleep(.5)
+        if not report["settings_cancel_reopens"]:return report
+        for _ in range(40):
+            data=status()
+            pid=(data.get("instance") or {}).get("pid")
+            if pid:
+                if child_pid is None:
+                    api,handle=owned_settings_child(parent.pid,pid,exe)
+                    if not handle:break
+                    child_pid=pid
+                    report["settings_child_owned"]=True
+                elif pid!=child_pid:
+                    break
+                sup=(data.get("session") or {}).get("supervision") or {}
+                _,modal,_=visible_setup(pid)
+                report["settings_child_disconnected"]=data.get("active_route") is None and sup.get("hud_visible") is True and (sup.get("review") or {}).get("review_policy")=="standard" and modal is None
+                if report["settings_child_disconnected"]:break
+            time.sleep(.5)
+        if handle and report["settings_child_disconnected"] and (status().get("instance") or {}).get("pid")==child_pid:
+            stop=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+            report["settings_child_stopped"]=stop.returncode==0 and api.WaitForSingleObject(handle,10000)==0
+    except (OSError,ValueError,subprocess.TimeoutExpired):
+        pass
+    finally:
+        terminate(parent)
+        if handle:
+            if api.WaitForSingleObject(handle,0)!=0:api.TerminateProcess(handle,1)
+            api.CloseHandle(handle)
+    return report
+
 def run(exe, root):
     env=local_env(root)
-    report={"setup_window":False,"setup_controls":False,"cancel_exit":False,"owner_identity_verified":False,"native_hud_visible":False,"standard_review":False,"confirmation_available":False,"owner_stopped":False,"provider_test":"NOT_RUN"}
+    report={"setup_window":False,"setup_controls":False,"cancel_exit":False,"owner_identity_verified":False,"native_hud_visible":False,"standard_review":False,"confirmation_available":False,"owner_stopped":False,"provider_test":"NOT_RUN","noarg_disconnected":False,"noarg_no_modal":False}
     process=None
     fixture=None
     owner_stderr=root/"owner-stderr.txt"
     try:
-        process=subprocess.Popen([str(exe)],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        process=subprocess.Popen([str(exe),"--jayflow-setup"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(30):
             if process.poll() is not None: break
             api,hwnd,seen=visible_setup(process.pid)
             if hwnd:
                 report["setup_window"]=True
                 report["setup_controls"]=seen["combo"]==1 and seen["edit"]>=2 and seen["password_edit"]==1 and seen["buttons"]>=3
+                report["provider_switch_safe"]=verify_provider_switch(process.pid,hwnd)
                 # Cancel our own fixture, never click Start or submit consent.
                 api.PostMessageW(hwnd,0x10,0,0)
                 try: report["cancel_exit"]=process.wait(timeout=10)==0
@@ -96,7 +243,7 @@ def run(exe, root):
             time.sleep(.5)
         terminate(process)
         process=None
-        if not (report["setup_window"] and report["setup_controls"] and report["cancel_exit"]):
+        if not (report["setup_window"] and report["setup_controls"] and report.get("provider_switch_safe") and report["cancel_exit"]):
             raise RuntimeError("setup check failed")
         # A newly provisioned runner may have no foreground window after
         # Cancel. Establish an independent disposable real editor first.
@@ -125,10 +272,9 @@ $form.Add_Shown({{$form.Activate()}})
             if fixture.poll() is not None: break
             time.sleep(.5)
         if not report["fixture_foreground"]: raise RuntimeError("No verified disposable foreground")
-        cfg=root/"no-model.toml"
-        cfg.write_text('version = 1\n[routing]\nbrain = "disabled"\nspeech = "disabled"\ndecide = "local"\nmotor = "direct"\nverify = "os"\n[control]\nexecution_mode = "standard"\nreview_policy = "standard"\n',encoding="utf-8")
+        # No arguments must launch a disconnected HUD, not a modal dialog.
         with owner_stderr.open("wb") as err:
-            process=subprocess.Popen([str(exe),"--config",str(cfg),"daemon","run"],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=err)
+            process=subprocess.Popen([str(exe)],cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=err)
         for _ in range(30):
             if process.poll() is not None: break
             try:
@@ -142,7 +288,10 @@ $form.Add_Shown({{$form.Activate()}})
                         report["native_hud_visible"]=supervision.get("hud_visible") is True
                         report["standard_review"]=(supervision.get("review") or {}).get("review_policy")=="standard"
                         report["confirmation_available"]=supervision.get("confirmation_available") is True
-                        if report["native_hud_visible"] and report["standard_review"] and report["confirmation_available"]: break
+                        report["noarg_disconnected"]=data.get("active_route") is None
+                        _,settings_hwnd,_=visible_setup(process.pid)
+                        report["noarg_no_modal"]=settings_hwnd is None
+                        if report["native_hud_visible"] and report["standard_review"] and report["confirmation_available"] and report["noarg_disconnected"] and report["noarg_no_modal"]: break
             except (OSError,ValueError,subprocess.TimeoutExpired): pass
             time.sleep(.5)
         if report["owner_identity_verified"]:
@@ -151,6 +300,8 @@ $form.Add_Shown({{$form.Activate()}})
             if st.returncode==0 and (json.loads(st.stdout).get("status",{}).get("instance") or {}).get("pid")==process.pid:
                 stopped=subprocess.run([str(exe),"daemon","stop","--json"],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
                 if stopped.returncode==0: report["owner_stopped"]=process.wait(timeout=10)==0
+        if report["owner_stopped"]:
+            report.update(settings_cancel_roundtrip(exe,root,env))
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["blocked_reason"]=type(exc).__name__
     finally:
@@ -162,8 +313,8 @@ $form.Add_Shown({{$form.Activate()}})
             report["owner_diagnostic_categories"]=[name for name in ("foreground","overlay","capture","mutex","access denied","already running","unavailable","permission","panic","error") if name in diagnostic]
         terminate(process)
         terminate(fixture)
-    required=("setup_window","setup_controls","cancel_exit","owner_identity_verified","native_hud_visible","standard_review","confirmation_available","owner_stopped")
-    report["desktop_entry"]="VERIFIED" if all(report[k] for k in required) else "BLOCKED_OR_FAIL"
+    required=("setup_window","setup_controls","provider_switch_safe","cancel_exit","owner_identity_verified","native_hud_visible","standard_review","confirmation_available","owner_stopped","noarg_disconnected","noarg_no_modal","settings_cancel_reopens","settings_child_owned","settings_child_disconnected","settings_child_stopped")
+    report["desktop_entry"]="VERIFIED" if all(report.get(k) for k in required) else "BLOCKED_OR_FAIL"
     print(json.dumps(report,sort_keys=True))
     return report["desktop_entry"]=="VERIFIED"
 

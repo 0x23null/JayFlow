@@ -109,10 +109,10 @@ index 00d03ce..56351eb 100644
          if [
              Some(self.kind.as_str()),
 diff --git a/src/config/persist.rs b/src/config/persist.rs
-index ccd1b7c..b9b2bdd 100644
+index ccd1b7c..e32a64e 100644
 --- a/src/config/persist.rs
 +++ b/src/config/persist.rs
-@@ -642,3 +642,18 @@ macos_stream_idle_secs = 3
+@@ -642,3 +642,23 @@ macos_stream_idle_secs = 3
          assert!(!text.contains("max_disk_mb"));
      }
  }
@@ -121,8 +121,13 @@ index ccd1b7c..b9b2bdd 100644
 +/// normal settings file or write any API secret into TOML.
 +#[cfg(all(windows, feature = "jayflow-desktop"))]
 +pub fn save_jayflow_profile(path: &Path, app: &AppConfig) -> io::Result<()> {
-+    if path.file_name().and_then(|s| s.to_str()) != Some("jayflow-native.toml") {
-+        return Err(io::ErrorKind::InvalidInput.into());
++    match path.file_name().and_then(|s| s.to_str()) {
++        Some("jayflow-native.toml") => {}
++        Some("jayflow-idle.toml")
++            if app.providers.is_empty()
++                && app.routing.brain.provider() == "disabled"
++                && app.routing.speech.provider() == "disabled" => {}
++        _ => return Err(io::ErrorKind::InvalidInput.into()),
 +    }
 +    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
 +    crate::private_fs::create_private_dir(dir)?;
@@ -132,7 +137,7 @@ index ccd1b7c..b9b2bdd 100644
 +    credentials::replace(path, text.as_bytes())
 +}
 diff --git a/src/control/execution.rs b/src/control/execution.rs
-index 321c7f8..f5cd6df 100644
+index 321c7f8..5cb134e 100644
 --- a/src/control/execution.rs
 +++ b/src/control/execution.rs
 @@ -184,6 +184,9 @@ pub(super) struct Progress {
@@ -145,7 +150,23 @@ index 321c7f8..f5cd6df 100644
  }
  
  pub(super) struct Attempt {
-@@ -234,6 +237,7 @@ impl Attempt {
+@@ -196,6 +199,7 @@ pub(super) struct Attempt {
+     drag_drop: OnceLock<BoundDecision>,
+     wheel: Mutex<Option<Result<BoundDecision, RefusalCode>>>,
+     pub resolved: OnceLock<ResolvedAction>,
++    pub named_button: OnceLock<crate::desktop::semantic::NamedButtonProof>,
+     #[cfg(any(windows, target_os = "macos"))]
+     pub launch: OnceLock<native::ResolvedLaunch>,
+     pub semantic: Option<Arc<work::SemanticBinding>>,
+@@ -221,6 +225,7 @@ impl Attempt {
+             drag_drop: OnceLock::new(),
+             wheel: Mutex::default(),
+             resolved: OnceLock::new(),
++            named_button: OnceLock::new(),
+             #[cfg(any(windows, target_os = "macos"))]
+             launch: OnceLock::new(),
+             semantic: None,
+@@ -234,6 +239,7 @@ impl Attempt {
                  received: None,
                  application: None,
                  held: None,
@@ -153,6 +174,30 @@ index 321c7f8..f5cd6df 100644
              }),
          }
      }
+diff --git a/src/control/gate.rs b/src/control/gate.rs
+index 4ddd946..7cdb377 100644
+--- a/src/control/gate.rs
++++ b/src/control/gate.rs
+@@ -906,6 +906,19 @@ pub(super) fn recheck(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn jayflow_named_button_destructive_labels_preserve_high_impact_review() {
++        let named = |label: &str| Update::SemanticAction {
++            intent: "click_named_button".into(),
++            target: label.into(),
++            expected_effect: String::new(),
++        };
++        assert_eq!(risk_band(&named("Seven")), None);
++        for label in ["Delete", "Remove", "rm", "MKFS"] {
++            assert_eq!(risk_band(&named(label)), Some(RiskBand::HighImpact));
++        }
++    }
++
+     #[test]
+     fn del_depends_on_the_field_but_unambiguous_shell_verbs_always_escalate() {
+         use RiskBand::{HighImpact, RoutineEdit};
 diff --git a/src/control/instant.rs b/src/control/instant.rs
 index 3c2a7bd..b1baac5 100644
 --- a/src/control/instant.rs
@@ -218,7 +263,7 @@ index 3c2a7bd..b1baac5 100644
 +    assert_eq!(parse_browser("mở tab mới", None), None);
 +}
 diff --git a/src/control/owner.rs b/src/control/owner.rs
-index 98a82e6..893c192 100644
+index 98a82e6..96966ee 100644
 --- a/src/control/owner.rs
 +++ b/src/control/owner.rs
 @@ -407,6 +407,8 @@ pub(super) struct Owner {
@@ -271,7 +316,34 @@ index 98a82e6..893c192 100644
              review: Some(self.review_status()),
              handoff_stop_failed: self.handoff_stop_failed,
              annotations: self.annotations.clone(),
-@@ -1902,6 +1918,8 @@ impl Owner {
+@@ -1607,8 +1623,16 @@ impl Owner {
+                 Ok(AdmissionDecision::Plan(action)) => {
+                     self.attempt = None;
+                     let work = self.work_for(&reply);
+-                    let frame = work.last.as_ref().expect("plan needs a source frame");
+-                    let mut step = Step::new(&update, false).expect("admitted desktop action");
++                    let Some(frame) = work.last.as_ref() else {
++                        self.finish_step(reply, None, Err(DesktopError::Preflight(RefusalCode::StaleContext).into()));
++                        return;
++                    };
++                    let Some(mut step) = Step::new(&update, false) else {
++                        // A newly admitted mode/tool must not crash the owner or
++                        // silently execute when its history preview is unsupported.
++                        self.finish_step(reply, None, Err(ControlError::InvalidRequest("Unsupported dry-run action preview".into())));
++                        return;
++                    };
+                     let mut preview = action.preview();
+                     if let Some(preview) = &preview {
+                         let (from, to) = match preview.geometry {
+@@ -1886,6 +1910,7 @@ impl Owner {
+             attempt: self.attempt.clone(),
+             binding: self.binding,
+             topology: self.topology,
++            excluded_apps: self.config.privacy.excluded_apps.clone(),
+             semantic: match &self.attempt {
+                 Some(attempt) => attempt.semantic.clone(),
+                 None => self.remote.semantic.clone(),
+@@ -1902,6 +1927,8 @@ impl Owner {
              continuous: self.models.capabilities.continuous_motor,
              marker: None,
              location: None,
@@ -280,7 +352,7 @@ index 98a82e6..893c192 100644
              desktop: self.desktop.clone(),
              overlay: self.overlay.clone(),
              capture_request: self.capture_request.clone(),
-@@ -2622,7 +2640,8 @@ impl Owner {
+@@ -2622,7 +2649,8 @@ impl Owner {
                              reply.post_frame = Some(Box::new(after.clone()));
                          }
                          if progress.is_none() {
@@ -290,11 +362,43 @@ index 98a82e6..893c192 100644
                              progress = Some(gate::ActionProgress::Compared(made_progress));
                          }
                      }
+diff --git a/src/control/owner/admission.rs b/src/control/owner/admission.rs
+index d456435..eded54f 100644
+--- a/src/control/owner/admission.rs
++++ b/src/control/owner/admission.rs
+@@ -102,7 +102,7 @@ impl SafetyAdmission {
+         // sending an otherwise admissible proposal to optional risk advice.
+         let resolve_first = work.entry.is_some()
+             || (!streaming_drag && *policy != Default::default())
+-            || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app"));
++            || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app") || intent.eq_ignore_ascii_case("click_named_button"));
+         if !resolve_first && base == AdmissionDecision::Allow {
+             base = self.advice(update, work, None).await?;
+         }
 diff --git a/src/control/owner/feedback.rs b/src/control/owner/feedback.rs
-index 7971788..2de99e1 100644
+index 7971788..7a7800d 100644
 --- a/src/control/owner/feedback.rs
 +++ b/src/control/owner/feedback.rs
-@@ -401,6 +401,12 @@ impl DesktopBackend for ActionFeedback {
+@@ -278,6 +278,18 @@ impl DesktopBackend for ActionFeedback {
+         self.desktop.text_entry_evidence()
+     }
+ 
++    // The passive HUD wrapper must preserve the read-only native proof path.
++    // Work rechecks the same proof after admission; the normal apply/preflight
++    // path below still enforces the workflow, cancellation and policy checks.
++    fn named_button<'a>(
++        &'a self,
++        expected: &'a crate::desktop::WindowIdentity,
++        label: &'a str,
++        excluded_apps: &'a [String],
++    ) -> BoxFuture<'a, Result<crate::desktop::semantic::NamedButtonProof, DesktopError>> {
++        self.desktop.named_button(expected, label, excluded_apps)
++    }
++
+     fn binding(&self) -> SurfaceBinding {
+         self.desktop.binding()
+     }
+@@ -401,6 +413,12 @@ impl DesktopBackend for ActionFeedback {
          self.desktop.release_all_inputs()
      }
  
@@ -425,7 +529,7 @@ index c8c7215..c490d24 100644
      async fn confirmed_release_reconciles_only_its_step_and_preserves_published_receipt() {
          let mut owner = test_owner();
 diff --git a/src/control/owner/session.rs b/src/control/owner/session.rs
-index 6a7beb0..2c70301 100644
+index 6a7beb0..8bb1426 100644
 --- a/src/control/owner/session.rs
 +++ b/src/control/owner/session.rs
 @@ -33,6 +33,46 @@ impl<T: std::fmt::Display> From<T> for ErrorReport<'_> {
@@ -560,6 +664,37 @@ index 6a7beb0..2c70301 100644
              self.motion.clear();
              self.still_notice = None;
              self.turn_id += 1;
+@@ -1101,6 +1160,7 @@ impl Step {
+                 "open_url" | "launch_app" => A::Launch,
+                 "focus_window" => A::Focus,
+                 "clipboard_paste" => A::Text,
++                "click_named_button" => A::Click,
+                 name if name == "click" || gate::destructive(name) => A::Click,
+                 _ => return None,
+             },
+@@ -1114,6 +1174,22 @@ impl Step {
+     }
+ }
+ 
++#[test]
++fn jayflow_named_button_history_supports_dry_run_without_storing_label() {
++    let update = Update::SemanticAction {
++        intent: "click_named_button".into(),
++        target: "Synthetic private-looking label".into(),
++        expected_effect: "Click the exact named native button".into(),
++    };
++    let planned = Step::new(&update, false).expect("named button must support a plan");
++    assert!(matches!(planned.action, HistoryAction::Click));
++    assert!(planned.location.is_none());
++    assert!(!planned.confirmed);
++    let reviewed = Step::new(&update, true).expect("named button must support history");
++    assert!(matches!(reviewed.action, HistoryAction::Click));
++    assert!(reviewed.confirmed);
++}
++
+ #[derive(Clone, Copy)]
+ pub(in crate::control) struct Location {
+     display_ref: u32,
 diff --git a/src/control/owner/shell.rs b/src/control/owner/shell.rs
 index c43122a..59b9356 100644
 --- a/src/control/owner/shell.rs
@@ -573,10 +708,18 @@ index c43122a..59b9356 100644
                  self.shell.generation += 1;
                  self.shell.resume = None;
 diff --git a/src/control/policy/tests.rs b/src/control/policy/tests.rs
-index de124dc..42aa8e5 100644
+index de124dc..7b03dbc 100644
 --- a/src/control/policy/tests.rs
 +++ b/src/control/policy/tests.rs
-@@ -884,6 +884,8 @@ async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
+@@ -870,6 +870,7 @@ async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
+         attempt: Some(attempt.clone()),
+         binding: desktop.binding(),
+         topology: 1,
++        excluded_apps: Vec::new(),
+         semantic: None,
+         policy: Arc::new(Policy::new(&config, desktop.as_ref())),
+         review_policy: config.review_policy,
+@@ -884,6 +885,8 @@ async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
          continuous: false,
          marker: None,
          location: None,
@@ -585,11 +728,36 @@ index de124dc..42aa8e5 100644
          overlay: Arc::new(FakeOverlay::new()),
          capture_request: Default::default(),
          client_frame: false,
+diff --git a/src/control/validation.rs b/src/control/validation.rs
+index 297ea72..55e33a4 100644
+--- a/src/control/validation.rs
++++ b/src/control/validation.rs
+@@ -74,6 +74,12 @@ impl ControlValidation {
+                         "target must be a nonblank string",
+                     )?;
+                 }
++                if intent.eq_ignore_ascii_case("click_named_button") {
++                    require(
++                        crate::desktop::semantic::valid_button_label(target),
++                        "Expected one exact native button label",
++                    )?;
++                }
+                 require(
+                     !expected_effect.trim().is_empty(),
+                     "expected_effect must describe the expected change",
 diff --git a/src/control/work.rs b/src/control/work.rs
-index 34e1a81..3233c04 100644
+index 34e1a81..be32947 100644
 --- a/src/control/work.rs
 +++ b/src/control/work.rs
-@@ -63,6 +63,8 @@ pub(super) struct Work {
+@@ -48,6 +48,7 @@ pub(super) struct Work {
+     pub attempt: Option<Arc<execution::Attempt>>,
+     pub binding: SurfaceBinding,
+     pub topology: u64,
++    pub excluded_apps: Vec<String>,
+     pub semantic: Option<Arc<SemanticBinding>>,
+     pub policy: Arc<execution::Policy>,
+     #[allow(dead_code)]
+@@ -63,6 +64,8 @@ pub(super) struct Work {
      pub continuous: bool,
      pub marker: Option<OverlayShape>,
      pub location: Option<Location>,
@@ -598,7 +766,75 @@ index 34e1a81..3233c04 100644
      pub overlay: Arc<dyn Overlay>,
      pub capture_request: CaptureRequest,
      /// Client captures return to their own slot and never become Brain feedback.
-@@ -561,11 +563,12 @@ impl Work {
+@@ -109,6 +112,67 @@ impl Work {
+             .map_or(self.ctx.deadline, |a| a.deadline.min(self.ctx.deadline))
+     }
+ 
++    /// Resolve one separately declared, exact native button label. The
++    /// isolated UIA helper returns no tree or other names. Only the same
++    /// observed foreground and full visible bounds are accepted.
++    async fn named_button_proof(
++        &self,
++        frame: &Observation,
++        label: &str,
++    ) -> Result<crate::desktop::semantic::NamedButtonProof, ControlError> {
++        let stale = || DesktopError::Preflight(RefusalCode::StaleTarget);
++        if self.binding.kind != SurfaceKind::Native
++            || self.desktop.binding() != self.binding
++            || !crate::desktop::semantic::valid_button_label(label)
++        {
++            return Err(stale().into());
++        }
++        let window = self.desktop.window_identity(frame).ok_or_else(stale)?;
++        let app = window.app.as_deref().ok_or_else(stale)?;
++        let settings = &self.policy.gate.settings;
++        if (!settings.allowed_apps.is_empty()
++            && !settings
++                .allowed_apps
++                .iter()
++                .any(|id| id.eq_ignore_ascii_case(app)))
++            || settings
++                .denied_apps
++                .iter()
++                .any(|id| id.eq_ignore_ascii_case(app))
++            || crate::desktop::semantic::app_excluded(&self.excluded_apps, || Some(app))
++        {
++            return Err(DesktopError::Preflight(RefusalCode::PolicyDenied).into());
++        }
++        let geometry =
++            execution::window_geometry(self.desktop.as_ref(), frame).ok_or_else(stale)?;
++        let visible = geometry
++            .visible_frame_bounds
++            .unwrap_or(geometry.outer_bounds);
++        let probe = self
++            .wait(
++                self.desktop
++                    .named_button(&window, label, &self.excluded_apps),
++            )
++            .await?;
++        if probe.window != window
++            || crate::models::motor::center(probe.bounds, frame.bounds).is_err()
++            || crate::models::motor::center(probe.bounds, visible).is_err()
++        {
++            return Err(stale().into());
++        }
++        let point = probe.point().ok_or_else(stale)?;
++        if self
++            .hit_window(point, &window)
++            .await
++            .map_err(DesktopError::Preflight)?
++            .as_ref()
++            != Some(&window)
++        {
++            return Err(stale().into());
++        }
++        Ok(probe)
++    }
++
+     /// Node numbers are local to a traversal. They are never motor queries.
+     pub(super) fn node_location(
+         &self,
+@@ -561,11 +625,12 @@ impl Work {
          from: Option<NormPoint>,
          to: NormPoint,
      ) -> Result<(), DesktopError> {
@@ -616,7 +852,87 @@ index 34e1a81..3233c04 100644
          Ok(())
      }
  
-@@ -1192,6 +1195,24 @@ impl Work {
+@@ -639,6 +704,31 @@ impl Work {
+                         ResolvedStep::LaunchApp(native::resolve_launch(self, target).await?)
+                     }
+                     "focus_window" => ResolvedStep::FocusWindow(target.clone()),
++                    "click_named_button" => {
++                        let proof = self.named_button_proof(frame, target).await?;
++                        let point = proof
++                            .point()
++                            .ok_or(DesktopError::Preflight(RefusalCode::StaleTarget))?;
++                        let bounds = proof.bounds;
++                        if let Some(attempt) = &self.attempt {
++                            if attempt.named_button.get().is_some_and(|p| p != &proof) {
++                                return Err(attempt.refuse(RefusalCode::StaleTarget));
++                            }
++                            let _ = attempt.named_button.set(proof);
++                        } else if self.ctx.execution_mode != ExecutionMode::DryRun {
++                            // DryRun is read-only and never gets an attempt.
++                            // Real actuation still requires a pinned proof.
++                            return Err(DesktopError::Preflight(RefusalCode::StaleContext).into());
++                        }
++                        ResolvedStep::Click {
++                            target: HudTarget {
++                                point,
++                                bounds: Some(bounds),
++                            },
++                            button: MouseButton::Left,
++                            count: 1,
++                        }
++                    }
+                     "clipboard_paste" if target.is_empty() => ResolvedStep::Key {
+                         chord: self.desktop.paste_chord(),
+                     },
+@@ -1131,6 +1221,47 @@ impl Work {
+                         }
+                         (receipt, None)
+                     }
++                    "click_named_button" => {
++                        let attempt = self.attempt.as_ref().expect("admitted step");
++                        let expected = attempt
++                            .named_button
++                            .get()
++                            .ok_or_else(|| attempt.refuse(RefusalCode::StaleContext))?;
++                        // Re-sample after policy or review and use precisely
++                        // the native proof that was admitted. No visual fallback.
++                        let proof = self.named_button_proof(&before, &target).await?;
++                        if &proof != expected {
++                            return Err(attempt.refuse(RefusalCode::StaleTarget));
++                        }
++                        let point = proof
++                            .point()
++                            .ok_or_else(|| attempt.refuse(RefusalCode::StaleTarget))?;
++                        let Some(policy::PolicyAction::Native(ResolvedStep::Click {
++                            target: bound,
++                            button: MouseButton::Left,
++                            count: 1,
++                        })) = attempt.bound.get().map(|b| &b.request().action)
++                        else {
++                            return Err(attempt.refuse(RefusalCode::StaleTarget));
++                        };
++                        if bound.point != point || bound.bounds != Some(proof.bounds) {
++                            return Err(attempt.refuse(RefusalCode::StaleTarget));
++                        }
++                        let target = NormPoint::from_pixel(before.bounds, point.0, point.1)?;
++                        let roi = motion::target_roi(before.bounds, *bound, None);
++                        (
++                            self.apply(
++                                &before,
++                                Primitive::Click {
++                                    point: target,
++                                    button: MouseButton::Left,
++                                    count: 1,
++                                },
++                            )
++                            .await?,
++                            roi,
++                        )
++                    }
+                     name if name == "click" || gate::destructive(name) => {
+                         let query = if target.trim().is_empty() {
+                             intent
+@@ -1192,6 +1323,24 @@ impl Work {
              Err(failure) => return Ok(failure),
          };
          let observation_id = after.observation_id;
@@ -641,7 +957,7 @@ index 34e1a81..3233c04 100644
          let check = Check {
              target_roi,
              before,
-@@ -1200,7 +1221,7 @@ impl Work {
+@@ -1200,7 +1349,7 @@ impl Work {
              predicate,
              stop_condition: None,
          };
@@ -650,7 +966,7 @@ index 34e1a81..3233c04 100644
              native::verify_focused_window_id(&check.after, expected_id)
          } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
              && native::focused(&check.after, target)
-@@ -1213,7 +1234,7 @@ impl Work {
+@@ -1213,7 +1362,7 @@ impl Work {
                  deadline: self.deadline(),
                  ..self.ctx.clone()
              };
@@ -659,7 +975,7 @@ index 34e1a81..3233c04 100644
                  Ok(verdict) => verdict,
                  Err(error) => {
                      return Ok(ResultMsg::AppliedUnverified {
-@@ -1223,6 +1244,66 @@ impl Work {
+@@ -1223,6 +1372,66 @@ impl Work {
                  }
              }
          };
@@ -726,7 +1042,7 @@ index 34e1a81..3233c04 100644
          Ok(ResultMsg::Verified(Evidence {
              observation_id,
              verdict,
-@@ -1235,7 +1316,10 @@ impl execution::Attempt {
+@@ -1235,7 +1444,10 @@ impl execution::Attempt {
      fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
          use DispatchDisposition::*;
          match result {
@@ -839,11 +1155,53 @@ index 850dd12..e947c9b 100644
 +        );
 +    }
 +}
+diff --git a/src/daemon/server.rs b/src/daemon/server.rs
+index b95146a..93fd25f 100644
+--- a/src/daemon/server.rs
++++ b/src/daemon/server.rs
+@@ -899,6 +899,18 @@ impl DaemonServer {
+                 return IpcResponse::Accepted;
+             }
+             OpenConsole => {
++                #[cfg(all(windows, feature = "jayflow-desktop"))]
++                if crate::jayflow_setup::gui_active() {
++                    // This is the local HUD/tray action, not a provider command.
++                    // Never open a credential dialog while the old Owner can
++                    // capture or hold input. Require successful ordered Stop.
++                    if let Err(error) = self.stop().await {
++                        return error.into();
++                    }
++                    crate::jayflow_setup::request_settings();
++                    self.0.cancel.cancel();
++                    return IpcResponse::Accepted;
++                }
+                 let spawned = std::env::current_exe()
+                     .is_ok_and(|exe| spawn_console(&exe, &self.0.config, self.0.config_explicit));
+                 return if spawned {
 diff --git a/src/desktop/driver.rs b/src/desktop/driver.rs
-index b2d6459..332e7b0 100644
+index b2d6459..3131494 100644
 --- a/src/desktop/driver.rs
 +++ b/src/desktop/driver.rs
-@@ -611,6 +611,47 @@ impl<D: Driver> Drop for Action<'_, D> {
+@@ -303,6 +303,18 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
+     fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
+         None
+     }
++    fn named_button<'a>(
++        &'a self,
++        _expected: &'a WindowIdentity,
++        _label: &'a str,
++        _excluded_apps: &'a [String],
++    ) -> impl Future<Output = Result<semantic::NamedButtonProof, DesktopError>> + Send {
++        async {
++            Err(DesktopError::Unavailable(
++                "Exact native button unavailable".into(),
++            ))
++        }
++    }
+     fn text_entry_evidence(
+         &self,
+     ) -> impl Future<Output = Result<TextEntryEvidence, DesktopError>> + Send {
+@@ -611,6 +623,47 @@ impl<D: Driver> Drop for Action<'_, D> {
      }
  }
  
@@ -891,7 +1249,7 @@ index b2d6459..332e7b0 100644
  impl<D: Driver> Action<'_, D> {
      pub(crate) fn check(&self) -> Result<(), DesktopError> {
          if self.token.is_cancelled()
-@@ -791,6 +832,12 @@ impl<D: Driver> Action<'_, D> {
+@@ -791,6 +844,12 @@ impl<D: Driver> Action<'_, D> {
          let steps = ticks - u32::from(destination.is_some());
          let arrival = started + duration * steps / ticks;
          let release = started + duration;
@@ -904,7 +1262,7 @@ index b2d6459..332e7b0 100644
          let stale = DesktopError::Preflight(crate::control::RefusalCode::StaleTarget);
          // Keep a single monitor alive across ticks, including skipped samples.
          let mut lost = std::pin::pin!(async {
-@@ -845,9 +892,16 @@ impl<D: Driver> Action<'_, D> {
+@@ -845,9 +904,16 @@ impl<D: Driver> Action<'_, D> {
              biased;
              result = self.preflight_for(pin) => {
                  result?;
@@ -923,8 +1281,437 @@ index b2d6459..332e7b0 100644
                  result?;
                  Err(stale)
              }
+@@ -1247,6 +1313,15 @@ impl<D: Driver> DesktopBackend for D {
+         Driver::review_scroll_owner(self, event)
+     }
+ 
++    fn named_button<'a>(
++        &'a self,
++        expected: &'a WindowIdentity,
++        label: &'a str,
++        excluded_apps: &'a [String],
++    ) -> BoxFuture<'a, Result<semantic::NamedButtonProof, DesktopError>> {
++        Box::pin(Driver::named_button(self, expected, label, excluded_apps))
++    }
++
+     fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+         Box::pin(Driver::text_entry_evidence(self))
+     }
+diff --git a/src/desktop/mod.rs b/src/desktop/mod.rs
+index 2942c6f..b2af233 100644
+--- a/src/desktop/mod.rs
++++ b/src/desktop/mod.rs
+@@ -265,6 +265,19 @@ pub trait DesktopBackend: Send + Sync {
+         None
+     }
+ 
++    fn named_button<'a>(
++        &'a self,
++        _expected: &'a WindowIdentity,
++        _label: &'a str,
++        _excluded_apps: &'a [String],
++    ) -> BoxFuture<'a, Result<semantic::NamedButtonProof, DesktopError>> {
++        Box::pin(async {
++            Err(DesktopError::Unavailable(
++                "Exact native button unavailable".into(),
++            ))
++        })
++    }
++
+     fn preflight<'a>(&'a self, _target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+         Box::pin(std::future::ready(CheckResult::Unavailable))
+     }
+diff --git a/src/desktop/semantic.rs b/src/desktop/semantic.rs
+index e020feb..0f45328 100644
+--- a/src/desktop/semantic.rs
++++ b/src/desktop/semantic.rs
+@@ -67,6 +67,47 @@ pub enum EntryReason {
+     Excluded,
+ }
+ 
++/// A read-only native button identity; never includes UI text or editable
++/// values. Kept local to the admitted action, never rendered or logged.
++#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct NamedButtonProof {
++    pub window: WindowIdentity,
++    pub bounds: Rect,
++    pub runtime_id: Vec<i32>,
++}
++
++impl NamedButtonProof {
++    pub(crate) fn point(&self) -> Option<(i32, i32)> {
++        let x = i32::try_from(self.bounds.width.checked_sub(1)? / 2).ok()?;
++        let y = i32::try_from(self.bounds.height.checked_sub(1)? / 2).ok()?;
++        Some((self.bounds.x.checked_add(x)?, self.bounds.y.checked_add(y)?))
++    }
++}
++
++pub(crate) fn valid_button_label(label: &str) -> bool {
++    !label.trim().is_empty()
++        && label.trim() == label
++        && label.chars().count() <= 80
++        && !label.contains(crate::config::policy::prohibited_identity_char)
++}
++
++pub(crate) fn exact_button_label(requested: &str, actual: &str) -> bool {
++    valid_button_label(requested) && actual.trim().eq_ignore_ascii_case(requested)
++}
++
++#[test]
++fn exact_button_labels_reject_ambiguity_and_control_text() {
++    assert!(exact_button_label("Seven", "seven"));
++    assert!(!exact_button_label("Seven", "Seventeen"));
++    assert!(!exact_button_label("Seven", "Seven dollars"));
++    assert!(!valid_button_label(" Send"));
++    assert!(!valid_button_label(
++        "Send
++now"
++    ));
++    assert!(!valid_button_label(&"x".repeat(81)));
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct EntryEvidence {
+     pub window: Option<WindowIdentity>,
+diff --git a/src/desktop/semantic/uia.rs b/src/desktop/semantic/uia.rs
+index 2255528..ec9231b 100644
+--- a/src/desktop/semantic/uia.rs
++++ b/src/desktop/semantic/uia.rs
+@@ -22,7 +22,9 @@ use crate::{
+     desktop::{
+         DesktopError, EntryEvidence, EntryReason, EntrySource, EntryState, Rect, SemanticSnapshot,
+         WindowIdentity,
+-        semantic::{SemanticNode, SemanticProvider, SnapshotBuilder, SnapshotLimits},
++        semantic::{
++            NamedButtonProof, SemanticNode, SemanticProvider, SnapshotBuilder, SnapshotLimits,
++        },
+     },
+     subprocess::{
+         HelperConfig, HelperError, HelperKind, OsSupervisor, STATELESS_TIMEOUT, Supervisor,
+@@ -54,6 +56,13 @@ enum Query {
+     Editor {
+         classify: bool,
+     },
++    #[cfg(windows)]
++    NamedButton {
++        expected: WindowIdentity,
++        label: String,
++        excluded_apps: Vec<String>,
++        timeout: Duration,
++    },
+     Snapshot {
+         binding: SurfaceBindingRef,
+         topology_revision: u64,
+@@ -63,6 +72,28 @@ enum Query {
+     },
+ }
+ 
++/// Fixed diagnostic only; no UIA names, text, handles, paths or values.
++#[cfg(windows)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++enum NamedButtonFailure {
++    WindowIdentity,
++    Excluded,
++    Root,
++    Walker,
++    Budget,
++    ProtectionUnknown,
++    ControlType,
++    Availability,
++    Process,
++    LabelRead,
++    Ambiguous,
++    Bounds,
++    RuntimeIdentity,
++    Traversal,
++    NotFound,
++    HitMismatch,
++}
++
+ #[derive(Serialize, Deserialize)]
+ enum Reply {
+     Entry {
+@@ -72,6 +103,10 @@ enum Reply {
+         element: Option<Element>,
+     },
+     Snapshot(SemanticSnapshot),
++    #[cfg(windows)]
++    NamedButton(NamedButtonProof),
++    #[cfg(windows)]
++    NamedButtonUnavailable(NamedButtonFailure),
+     Unavailable(EntryReason),
+ }
+ 
+@@ -134,6 +169,8 @@ impl Client {
+             #[cfg(windows)]
+             Query::Editor { .. } => (HelperKind::SemanticEntry, STATELESS_TIMEOUT),
+             Query::Snapshot { limits, .. } => (HelperKind::SemanticSnapshot, limits.timeout),
++            #[cfg(windows)]
++            Query::NamedButton { timeout, .. } => (HelperKind::SemanticSnapshot, *timeout),
+         };
+         let mut config = HelperConfig::new(kind, self.executable.clone(), MAX_REQUEST, MAX_REPLY);
+         config.args.push(HELPER_ARG.into());
+@@ -147,6 +184,14 @@ impl Client {
+             let remaining = timeout.saturating_sub(started.elapsed());
+             limits.timeout = remaining - remaining / 10;
+         }
++        #[cfg(windows)]
++        if let Query::NamedButton {
++            timeout: budget, ..
++        } = &mut query
++        {
++            let remaining = timeout.saturating_sub(started.elapsed());
++            *budget = remaining - remaining / 10;
++        }
+         let request = serde_json::to_vec(&query).map_err(|_| transport_error(HelperError::Io))?;
+         // A conservative local sampling epoch just before handoff. The child
+         // measures only its own elapsed time. Never compare process Instants.
+@@ -161,6 +206,58 @@ impl Client {
+ 
+ #[cfg(windows)]
+ impl super::SemanticCoordinator {
++    /// Resolve one named button in the isolated helper. Only the selected
++    /// geometry and identity return, never the names of any other controls.
++    pub(crate) async fn named_button(
++        &self,
++        expected: &WindowIdentity,
++        label: &str,
++        excluded_apps: &[String],
++    ) -> Result<NamedButtonProof, DesktopError> {
++        let unavailable = || DesktopError::Unavailable("Exact native button unavailable".into());
++        if !super::valid_button_label(label)
++            || expected.process_id.is_none()
++            || expected.lifetime.is_none()
++            || super::app_excluded(excluded_apps, || expected.app.as_deref())
++        {
++            return Err(unavailable());
++        }
++        let client = Client {
++            executable: HELPER_EXE.get().ok_or_else(unavailable)?,
++            clock_origin: Instant::now(),
++        };
++        let timeout = Duration::from_millis(1500);
++        let (_, reply) = self
++            .traversal
++            .run(timeout, || {
++                Box::pin(client.query(Query::NamedButton {
++                    expected: expected.clone(),
++                    label: label.to_owned(),
++                    excluded_apps: excluded_apps.to_vec(),
++                    timeout,
++                }))
++            })
++            .await?;
++        match reply {
++            Reply::NamedButton(proof)
++                if &proof.window == expected
++                    && !proof.runtime_id.is_empty()
++                    && proof.runtime_id.len() <= 64
++                    && proof.bounds.width > 0
++                    && proof.bounds.height > 0 =>
++            {
++                Ok(proof)
++            }
++            Reply::NamedButtonUnavailable(category) => Err(DesktopError::Unavailable(format!(
++                "NamedButton:{category:?}"
++            ))),
++            Reply::Unavailable(category) => Err(DesktopError::Unavailable(format!(
++                "NamedButton:Helper{category:?}"
++            ))),
++            _ => Err(unavailable()),
++        }
++    }
++
+     /// Reuse the supervised entry slot and timeout. The child never returns
+     /// Name, Value, TextPattern data or the raw ARIA property string.
+     pub(crate) async fn focused_editor(
+@@ -312,7 +409,7 @@ mod native {
+     use super::*;
+     use crate::desktop::win32;
+     use windows::Win32::{
+-        Foundation::{E_ACCESSDENIED, HWND},
++        Foundation::{E_ACCESSDENIED, HWND, POINT},
+         System::{
+             Com::{
+                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+@@ -322,8 +419,9 @@ mod native {
+         },
+         UI::Accessibility::{
+             CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+-            UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_E_NOTSUPPORTED,
+-            UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
++            UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
++            UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
++            UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+             UIA_PROPERTY_ID,
+         },
+     };
+@@ -359,6 +457,15 @@ mod native {
+         let reply = match request {
+             Query::FocusedEntry => focused_entry(&uia, None),
+             Query::Editor { classify } => focused_entry(&uia, Some(classify)),
++            Query::NamedButton {
++                expected,
++                label,
++                excluded_apps,
++                timeout,
++            } => Ok(
++                named_button(&uia, started, &expected, &label, &excluded_apps, timeout)
++                    .unwrap_or_else(Reply::NamedButtonUnavailable),
++            ),
+             Query::Snapshot {
+                 binding,
+                 topology_revision,
+@@ -376,6 +483,147 @@ mod native {
+         (sampled, reply.unwrap_or_else(Reply::Unavailable))
+     }
+ 
++    /// A bounded, parent-first raw traversal. Never query Name for a protected
++    /// or non-button control. No hidden/disabled/foreign-process button is
++    /// eligible. Any incomplete traversal refuses, rather than guessing.
++    fn named_button(
++        uia: &IUIAutomation,
++        started: Instant,
++        expected: &WindowIdentity,
++        label: &str,
++        excluded_apps: &[String],
++        timeout: Duration,
++    ) -> Result<Reply, NamedButtonFailure> {
++        let (hwnd, window) =
++            win32::foreground_identity().ok_or(NamedButtonFailure::WindowIdentity)?;
++        if &window != expected || window.process_id.is_none() || window.lifetime.is_none() {
++            return Err(NamedButtonFailure::WindowIdentity);
++        }
++        if !super::super::valid_button_label(label)
++            || win32::excluded_class(hwnd, excluded_apps)
++            || super::super::app_excluded(excluded_apps, || window.app.as_deref())
++        {
++            return Err(NamedButtonFailure::Excluded);
++        }
++        let budget = || started.elapsed() < timeout;
++        let root =
++            unsafe { uia.ElementFromHandle(HWND(hwnd)) }.map_err(|_| NamedButtonFailure::Root)?;
++        let walker = unsafe { uia.RawViewWalker() }.map_err(|_| NamedButtonFailure::Walker)?;
++        let mut stack = vec![(root, 0usize)];
++        let mut count = 0usize;
++        let mut found: Option<(IUIAutomationElement, NamedButtonProof)> = None;
++        while let Some((element, depth)) = stack.pop() {
++            count += 1;
++            if !budget() || count > 256 || depth > 16 {
++                return Err(NamedButtonFailure::Budget);
++            }
++            // Unknown protection fails the complete-match proof. A known
++            // protected element is an opaque leaf, as in the snapshot path.
++            let protected = boolean(uia, &element, UIA_IsPasswordPropertyId, budget)
++                .map_err(|_| NamedButtonFailure::ProtectionUnknown)?;
++            if !protected {
++                if !budget() {
++                    return Err(NamedButtonFailure::Budget);
++                }
++                let kind = unsafe { element.CurrentControlType() }
++                    .map_err(|_| NamedButtonFailure::ControlType)?;
++                if kind == UIA_ButtonControlTypeId {
++                    let enabled = boolean(uia, &element, UIA_IsEnabledPropertyId, budget)
++                        .map_err(|_| NamedButtonFailure::Availability)?;
++                    let offscreen = boolean(uia, &element, UIA_IsOffscreenPropertyId, budget)
++                        .map_err(|_| NamedButtonFailure::Availability)?;
++                    if enabled
++                        && !offscreen
++                        && Some(
++                            unsafe { element.CurrentProcessId() }
++                                .map_err(|_| NamedButtonFailure::Process)?
++                                as u32,
++                        ) == window.process_id
++                    {
++                        if !budget() {
++                            return Err(NamedButtonFailure::Budget);
++                        }
++                        let name = unsafe { element.CurrentName() }
++                            .map_err(|_| NamedButtonFailure::LabelRead)?;
++                        if name.len() <= 256
++                            && super::super::exact_button_label(
++                                label,
++                                &String::from_utf16_lossy(&name),
++                            )
++                        {
++                            if found.is_some() {
++                                return Err(NamedButtonFailure::Ambiguous);
++                            }
++                            let r = unsafe { element.CurrentBoundingRectangle() }
++                                .map_err(|_| NamedButtonFailure::Bounds)?;
++                            if r.left >= r.right || r.top >= r.bottom {
++                                return Err(NamedButtonFailure::Bounds);
++                            }
++                            let bounds = Rect {
++                                x: r.left,
++                                y: r.top,
++                                width: r.right.abs_diff(r.left),
++                                height: r.bottom.abs_diff(r.top),
++                            };
++                            let id =
++                                runtime_id(&element).ok_or(NamedButtonFailure::RuntimeIdentity)?;
++                            if id.is_empty() {
++                                return Err(NamedButtonFailure::RuntimeIdentity);
++                            }
++                            found = Some((
++                                element.clone(),
++                                NamedButtonProof {
++                                    window: window.clone(),
++                                    bounds,
++                                    runtime_id: id,
++                                },
++                            ));
++                        }
++                    }
++                }
++                if !budget() {
++                    return Err(NamedButtonFailure::Budget);
++                }
++                match unsafe { walker.GetFirstChildElement(&element) } {
++                    Ok(child) => {
++                        // Siblings are queued together with the child level.
++                        let mut next = Some(child);
++                        while let Some(child) = next {
++                            if !budget() || count + stack.len() >= 256 {
++                                return Err(NamedButtonFailure::Budget);
++                            }
++                            next = match unsafe { walker.GetNextSiblingElement(&child) } {
++                                Ok(sibling) => Some(sibling),
++                                Err(err) if !err.code().is_err() => None,
++                                Err(_) => return Err(NamedButtonFailure::Traversal),
++                            };
++                            stack.push((child, depth + 1));
++                        }
++                    }
++                    Err(err) if !err.code().is_err() => {}
++                    Err(_) => return Err(NamedButtonFailure::Traversal),
++                }
++            }
++        }
++        let (element, proof) = found.ok_or(NamedButtonFailure::NotFound)?;
++        if !budget() || !same_foreground(&window) {
++            return Err(NamedButtonFailure::WindowIdentity);
++        }
++        let (x, y) = proof.point().ok_or(NamedButtonFailure::Bounds)?;
++        let p = POINT { x, y };
++        let hit =
++            unsafe { uia.ElementFromPoint(p) }.map_err(|_| NamedButtonFailure::HitMismatch)?;
++        if !unsafe { uia.CompareElements(&element, &hit) }
++            .map_err(|_| NamedButtonFailure::HitMismatch)?
++            .as_bool()
++            || !same_foreground(&window)
++            || !budget()
++        {
++            return Err(NamedButtonFailure::HitMismatch);
++        }
++        Ok(Reply::NamedButton(proof))
++    }
++
+     fn snapshot(
+         uia: &IUIAutomation,
+         started: Instant,
 diff --git a/src/desktop/win32.rs b/src/desktop/win32.rs
-index 1d7247d..40372cc 100644
+index 1d7247d..753a56a 100644
 --- a/src/desktop/win32.rs
 +++ b/src/desktop/win32.rs
 @@ -349,6 +349,45 @@ fn focused_editable(hwnd: HWND, probe_scintilla: bool) -> Option<(Option<usize>,
@@ -973,6 +1760,26 @@ index 1d7247d..40372cc 100644
  pub(crate) fn enumerate_monitors() -> Result<Vec<MonitorInfo>, DesktopError> {
      enumerate_topology().map(|(monitors, _)| monitors)
  }
+@@ -626,6 +665,19 @@ impl Driver for Win32Desktop {
+         Box::pin(launcher::dispatch_url(url, cancel))
+     }
+ 
++    async fn named_button(
++        &self,
++        expected: &WindowIdentity,
++        label: &str,
++        excluded_apps: &[String],
++    ) -> Result<semantic::NamedButtonProof, DesktopError> {
++        let provider = self
++            .semantics
++            .as_ref()
++            .ok_or_else(|| DesktopError::Unavailable("Exact native button unavailable".into()))?;
++        provider.named_button(expected, label, excluded_apps).await
++    }
++
+     async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+         use semantic::SemanticProvider;
+         if let Ok((step, multiline)) =
 diff --git a/src/desktop/win32/launcher.rs b/src/desktop/win32/launcher.rs
 index 105e2ed..64dad6e 100644
 --- a/src/desktop/win32/launcher.rs
@@ -1313,10 +2120,10 @@ index d81c933..4bab939 100644
          let before = observation(1, &[]);
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
-index 0000000..338e1a0
+index 0000000..a85fe71
 --- /dev/null
 +++ b/src/jayflow_setup.rs
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,437 @@
 +//! Experimental JayFlow native setup. No live provider calls happen here.
 +//! Credentials are session-only, never passed through argv or environment and
 +//! never serialized. The actual existing Owner still controls all desktop input.
@@ -1324,24 +2131,38 @@ index 0000000..338e1a0
 +    AppConfig, CredentialsStore, EnvFileStore, ProviderConfig, SecretSource, SecretValue, persist,
 +};
 +use crate::models::{Catalog, ModelError, RoutePlan};
-+use std::{path::PathBuf, sync::Mutex};
++use std::{
++    path::PathBuf,
++    sync::{
++        Mutex,
++        atomic::{AtomicBool, Ordering},
++    },
++};
 +
 +mod win32;
 +
 +const SESSION_REF: &str = "jayflow_session_only";
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 +enum Provider {
 +    Gemini,
 +    OpenAi,
++    Anthropic,
 +    OpenRouter,
 +    Ollama,
 +}
 +impl Provider {
-+    const ALL: [Self; 4] = [Self::Gemini, Self::OpenAi, Self::OpenRouter, Self::Ollama];
++    const ALL: [Self; 5] = [
++        Self::Gemini,
++        Self::OpenAi,
++        Self::Anthropic,
++        Self::OpenRouter,
++        Self::Ollama,
++    ];
 +    fn name(self) -> &'static str {
 +        match self {
 +            Self::Gemini => "Google Gemini",
 +            Self::OpenAi => "OpenAI",
++            Self::Anthropic => "Anthropic (Claude)",
 +            Self::OpenRouter => "OpenRouter",
 +            Self::Ollama => "Ollama (local)",
 +        }
@@ -1357,6 +2178,7 @@ index 0000000..338e1a0
 +        let (kind, endpoint) = match self {
 +            Self::Gemini => ("gemini-http", None),
 +            Self::OpenAi => ("openai-responses", None),
++            Self::Anthropic => ("anthropic", None),
 +            Self::OpenRouter => ("openai-compat", Some("https://openrouter.ai/api/v1")),
 +            Self::Ollama => ("ollama", Some("http://127.0.0.1:11434")),
 +        };
@@ -1369,6 +2191,44 @@ index 0000000..338e1a0
 +        };
 +        config.validate()?;
 +        Ok(config)
++    }
++}
++
++/// Only non-secret model text is retained while switching the provider selector.
++/// Consent and the masked key are cleared by the native UI on every change.
++struct ModelDrafts {
++    selected: Provider,
++    models: std::collections::HashMap<Provider, String>,
++}
++
++impl ModelDrafts {
++    fn new(prefill: Option<(Provider, String)>) -> Self {
++        let mut models = std::collections::HashMap::new();
++        // Editable convenience value for the already-verified Gemini option.
++        models.insert(Provider::Gemini, "gemini-3.5-flash-lite".into());
++        let selected = if let Some((provider, model)) = prefill {
++            models.insert(provider, model);
++            provider
++        } else {
++            Provider::Gemini
++        };
++        Self { selected, models }
++    }
++
++    fn current(&self) -> &str {
++        self.models
++            .get(&self.selected)
++            .map(String::as_str)
++            .unwrap_or_default()
++    }
++
++    fn switch(&mut self, next: Provider, previous: String) -> bool {
++        if next == self.selected {
++            return false;
++        }
++        self.models.insert(self.selected, previous);
++        self.selected = next;
++        true
 +    }
 +}
 +
@@ -1418,6 +2278,46 @@ index 0000000..338e1a0
 +    key: Option<SecretValue>,
 +}
 +static SESSION: Mutex<Option<BoundSession>> = Mutex::new(None);
++
++// These flags are set only by the native GUI entry point, never by a model
++// or IPC command. The idle GUI has no hosted route and no API credential.
++static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
++static GUI_IDLE: AtomicBool = AtomicBool::new(false);
++static SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
++
++pub fn enter_gui(idle: bool) {
++    GUI_IDLE.store(idle, Ordering::Release);
++    GUI_ACTIVE.store(true, Ordering::Release);
++}
++pub fn gui_active() -> bool {
++    GUI_ACTIVE.load(Ordering::Acquire)
++}
++pub fn gui_idle() -> bool {
++    GUI_IDLE.load(Ordering::Acquire)
++}
++
++/// Called by the resident's local panel only after input/Owner stopped.
++pub fn request_settings() {
++    if gui_active() {
++        SETTINGS_REQUESTED.store(true, Ordering::Release);
++    }
++}
++pub fn take_settings_request() -> bool {
++    SETTINGS_REQUESTED.swap(false, Ordering::AcqRel)
++}
++
++pub fn reopen(settings: bool) -> Result<(), &'static str> {
++    let exe = std::env::current_exe().map_err(|_| "Cannot resolve JayFlow.exe.")?;
++    let mut command = std::process::Command::new(exe);
++    if settings {
++        command.arg("--jayflow-settings");
++    }
++    // No key in argv, environment or profile passed across processes.
++    command
++        .spawn()
++        .map(drop)
++        .map_err(|_| "Could not reopen JayFlow.")
++}
 +
 +/// Only the exact selected provider/model/destination can resolve this key.
 +/// Route projection may normalize the endpoint; compare canonical access.
@@ -1501,6 +2401,24 @@ index 0000000..338e1a0
 +        .join("deskdive");
 +    Ok(root.join("jayflow-native.toml"))
 +}
++/// The default launch is a visible, disconnected HUD. It cannot reuse a
++/// hosted profile or resolve a previously entered session-only key.
++pub fn idle_profile() -> Result<PathBuf, &'static str> {
++    let path = profile_path()?.with_file_name("jayflow-idle.toml");
++    let app = idle_config();
++    persist::save_jayflow_profile(&path, &app)
++        .map_err(|_| "Could not create the disconnected JayFlow profile.")?;
++    Ok(path)
++}
++
++fn idle_config() -> AppConfig {
++    let mut app = AppConfig::default();
++    app.ui.onboarding_completed = true;
++    app.control.review_policy = crate::control::ReviewPolicy::Standard;
++    app.control.execution_mode = crate::control::ExecutionMode::Standard;
++    app
++}
++
 +fn last_choice(path: &std::path::Path) -> Option<(Provider, String)> {
 +    // Read only the dedicated, validated, non-secret profile. No credential is loaded.
 +    let app = AppConfig::from_file(path).ok()?;
@@ -1537,6 +2455,33 @@ index 0000000..338e1a0
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    #[test]
++    fn jayflow_setup_idle_has_no_provider_or_credential_route() {
++        let app = idle_config();
++        assert!(app.providers.is_empty());
++        assert_eq!(app.routing.brain.provider(), "disabled");
++        assert_eq!(app.routing.speech.provider(), "disabled");
++        assert_eq!(
++            app.control.review_policy,
++            crate::control::ReviewPolicy::Standard
++        );
++        assert!(matches!(
++            RoutePlan::resolve(&app, &Catalog::builtin()).unwrap().brain,
++            crate::models::BrainPlan::Disabled
++        ));
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("jayflow-idle.toml");
++        let (hosted, _) = Choice {
++            provider: Provider::Gemini,
++            model: "synthetic-test-model".into(),
++            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
++        }
++        .into_config()
++        .unwrap();
++        assert!(persist::save_jayflow_profile(&path, &hosted).is_err());
++        assert!(!path.exists());
++    }
++
 +    #[test]
 +    fn jayflow_setup_route_and_secret_are_separate() {
 +        for p in Provider::ALL {
@@ -1599,13 +2544,30 @@ index 0000000..338e1a0
 +        );
 +    }
 +}
++
++#[test]
++fn jayflow_setup_preserves_only_nonsecret_per_provider_model_drafts() {
++    let mut drafts = ModelDrafts::new(None);
++    assert_eq!(drafts.selected, Provider::Gemini);
++    assert_eq!(drafts.current(), "gemini-3.5-flash-lite");
++    assert!(drafts.switch(Provider::Anthropic, "gemini-user-edit".into()));
++    assert_eq!(drafts.current(), "");
++    assert!(drafts.switch(Provider::Gemini, "claude-user-edit".into()));
++    assert_eq!(drafts.current(), "gemini-user-edit");
++    assert!(drafts.switch(Provider::Anthropic, "gemini-other-edit".into()));
++    assert_eq!(drafts.current(), "claude-user-edit");
++    assert!(!drafts.switch(Provider::Anthropic, "not-a-change".into()));
++    let config = Provider::Anthropic.provider("claude-test").unwrap();
++    assert_eq!(config.kind, "anthropic");
++    assert!(Provider::Anthropic.hosted());
++}
 diff --git a/src/jayflow_setup/win32.rs b/src/jayflow_setup/win32.rs
 new file mode 100644
-index 0000000..42f1766
+index 0000000..92728e3
 --- /dev/null
 +++ b/src/jayflow_setup/win32.rs
-@@ -0,0 +1,392 @@
-+use super::{Choice, Provider};
+@@ -0,0 +1,409 @@
++use super::{Choice, ModelDrafts, Provider};
 +use crate::config::SecretValue;
 +use std::{
 +    ffi::c_void,
@@ -1635,7 +2597,7 @@ index 0000000..42f1766
 +    key: HWND,
 +    consent: HWND,
 +    answer: Option<Choice>,
-+    prefill: Option<(Provider, String)>,
++    drafts: ModelDrafts,
 +}
 +impl Default for State {
 +    fn default() -> Self {
@@ -1645,7 +2607,7 @@ index 0000000..42f1766
 +            key: null_mut(),
 +            consent: null_mut(),
 +            answer: None,
-+            prefill: None,
++            drafts: ModelDrafts::new(None),
 +        }
 +    }
 +}
@@ -1760,10 +2722,9 @@ index 0000000..42f1766
 +                let name = wide(provider.name());
 +                SendMessageW(state.provider, CB_ADDSTRING, 0, name.as_ptr() as LPARAM);
 +            }
-+            let selected = state
-+                .prefill
-+                .as_ref()
-+                .and_then(|(provider, _)| Provider::ALL.iter().position(|p| p == provider))
++            let selected = Provider::ALL
++                .iter()
++                .position(|p| *p == state.drafts.selected)
 +                .unwrap_or(0);
 +            SendMessageW(state.provider, CB_SETCURSEL, selected, 0);
 +            child(
@@ -1789,10 +2750,8 @@ index 0000000..42f1766
 +                27,
 +            );
 +            SendMessageW(state.model, EM_SETLIMITTEXT, 256, 0);
-+            if let Some((_, model)) = state.prefill.as_ref() {
-+                let value = wide(model);
-+                SetWindowTextW(state.model, value.as_ptr());
-+            }
++            let value = wide(state.drafts.current());
++            SetWindowTextW(state.model, value.as_ptr());
 +            child(
 +                hwnd,
 +                w!("STATIC"),
@@ -1872,6 +2831,26 @@ index 0000000..42f1766
 +        },
 +        WM_COMMAND => {
 +            let id = wp & 0xffff;
++            let notification = (wp >> 16) & 0xffff;
++            if id == PROVIDER && notification == CBN_SELCHANGE as usize {
++                let index = unsafe { SendMessageW(state.provider, CB_GETCURSEL, 0, 0) };
++                if let Some(next) = Provider::ALL.get(index as usize).copied() {
++                    let previous = text(state.model, 256)
++                        .map(|v| v.to_string())
++                        .unwrap_or_default();
++                    if state.drafts.switch(next, previous) {
++                        let model = wide(state.drafts.current());
++                        unsafe {
++                            SetWindowTextW(state.model, model.as_ptr());
++                            // A key and consent selected for one destination
++                            // must never silently follow a different provider.
++                            SetWindowTextW(state.key, w!(""));
++                            SendMessageW(state.consent, BM_SETCHECK, 0, 0);
++                        }
++                    }
++                }
++                return 0;
++            }
 +            if id == CANCEL {
 +                unsafe {
 +                    SetWindowTextW(state.key, w!(""));
@@ -1944,7 +2923,7 @@ index 0000000..42f1766
 +
 +pub(super) fn show(prefill: Option<(Provider, String)>) -> Result<Option<Choice>, &'static str> {
 +    let mut state = State {
-+        prefill,
++        drafts: ModelDrafts::new(prefill),
 +        ..Default::default()
 +    };
 +    unsafe {
@@ -1963,7 +2942,7 @@ index 0000000..42f1766
 +        let hwnd = CreateWindowExW(
 +            WS_EX_APPWINDOW,
 +            CLASS,
-+            w!("JayFlow - Setup"),
++            w!("JayFlow - Settings"),
 +            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
 +            CW_USEDEFAULT,
 +            CW_USEDEFAULT,
@@ -2011,7 +2990,7 @@ index 19f93e5..5b9ed0f 100644
  pub mod mcp;
  pub mod models;
 diff --git a/src/main.rs b/src/main.rs
-index 1454b04..ceb1952 100644
+index 1454b04..3a618b9 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -1,3 +1,7 @@
@@ -2049,7 +3028,7 @@ index 1454b04..ceb1952 100644
      let min_execution_mode = if local {
          configure_host_roles(&mut app, &store, command)?
      } else {
-@@ -1744,7 +1750,37 @@ fn main() -> ExitCode {
+@@ -1744,7 +1750,51 @@ fn main() -> ExitCode {
          );
          ExitStatusCode::Usage.into()
      };
@@ -2058,16 +3037,30 @@ index 1454b04..ceb1952 100644
 +    let (arguments, gui_launch) = {
 +        use std::ffi::OsString;
 +        let original: Vec<OsString> = std::env::args_os().collect();
-+        let gui = original.len() == 1 || (original.len() == 2 && original[1] == "--jayflow-setup");
-+        if gui {
-+            let config = match deskdive::jayflow_setup::show() {
++        let idle = original.len() == 1;
++        let settings = original.len() == 2 && original[1] == "--jayflow-settings";
++        let explicit_setup = original.len() == 2 && original[1] == "--jayflow-setup";
++        if idle || settings || explicit_setup {
++            let selection = if idle {
++                deskdive::jayflow_setup::idle_profile().map(Some)
++            } else {
++                deskdive::jayflow_setup::show()
++            };
++            let config = match selection {
 +                Ok(Some(config)) => config,
-+                Ok(None) => return ExitCode::SUCCESS,
++                Ok(None) => {
++                    if settings && let Err(message) = deskdive::jayflow_setup::reopen(false) {
++                        deskdive::jayflow_setup::alert(message);
++                        return ExitStatusCode::Runtime.into();
++                    }
++                    return ExitCode::SUCCESS;
++                }
 +                Err(message) => {
 +                    deskdive::jayflow_setup::alert(message);
 +                    return ExitStatusCode::Config.into();
 +                }
 +            };
++            deskdive::jayflow_setup::enter_gui(idle);
 +            (
 +                vec![
 +                    original[0].clone(),
@@ -2088,13 +3081,21 @@ index 1454b04..ceb1952 100644
          Ok(cli) => cli,
          Err(error)
              if error.exit_code() == 2
-@@ -1839,6 +1875,15 @@ fn main() -> ExitCode {
+@@ -1839,6 +1889,23 @@ fn main() -> ExitCode {
          }
          Err(error)
      });
 +    #[cfg(all(windows, feature = "jayflow-desktop"))]
 +    if gui_launch {
++        let settings = deskdive::jayflow_setup::take_settings_request();
 +        deskdive::jayflow_setup::clear_session();
++        if settings
++            && result.is_ok()
++            && let Err(message) = deskdive::jayflow_setup::reopen(true)
++        {
++            deskdive::jayflow_setup::alert(message);
++            return ExitStatusCode::Runtime.into();
++        }
 +        if result.is_err() {
 +            deskdive::jayflow_setup::alert(
 +                "JayFlow could not start its native session. Check that another desktop agent is not already running, then try your settings again.",
@@ -2407,6 +3408,31 @@ index 3d4eb2c..9afc2d4 100644
 +        json!({"target":{"query":"Pencil"}})
 +    );
 +}
+diff --git a/src/models/brain/history.rs b/src/models/brain/history.rs
+index 4bc2302..76eab54 100644
+--- a/src/models/brain/history.rs
++++ b/src/models/brain/history.rs
+@@ -44,6 +44,20 @@ impl UsageMeter {
+     }
+ }
+ 
++#[test]
++fn jayflow_named_button_modes_keep_guide_read_only() {
++    use crate::models::brain::MotorMode;
++    let offered = |mode| {
++        declarations_for_mode(MotorMode::Direct, mode, true, true)
++            .iter()
++            .any(|tool| tool["name"] == "click_named_button")
++    };
++    assert!(!offered(ExecutionMode::Guide));
++    assert!(offered(ExecutionMode::DryRun));
++    assert!(offered(ExecutionMode::StepConfirm));
++    assert!(offered(ExecutionMode::Standard));
++}
++
+ pub(in crate::models) fn declarations_for_mode(
+     motor: super::MotorMode,
+     mode: ExecutionMode,
 diff --git a/src/models/brain/mod.rs b/src/models/brain/mod.rs
 index 587581c..1de3b30 100644
 --- a/src/models/brain/mod.rs
@@ -2436,7 +3462,7 @@ index 587581c..1de3b30 100644
      }
  
 diff --git a/src/models/brain/tools.rs b/src/models/brain/tools.rs
-index 8a93f5c..c90f6fc 100644
+index 8a93f5c..037ad83 100644
 --- a/src/models/brain/tools.rs
 +++ b/src/models/brain/tools.rs
 @@ -33,6 +33,8 @@ impl FinishOnSuccess {
@@ -2448,7 +3474,7 @@ index 8a93f5c..c90f6fc 100644
  pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
      let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
      let point = json!({
-@@ -102,14 +104,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -102,14 +104,20 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          ),
          function(
              "click",
@@ -2458,6 +3484,12 @@ index 8a93f5c..c90f6fc 100644
              "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
              &["target"],
          ),
++        function(
++            "click_named_button",
++            "On Windows, click one visible native button by its exact accessible label when known (e.g. Seven, OK, or a button's visible text). This is a local read-only UI Automation lookup followed by a normal reviewed pointer click; no coordinate guess or UIA invoke. Use ordinary click only for controls not represented by a named button. If the exact button is unavailable, hidden, ambiguous, or stale, inspect and report rather than blindly guessing.",
++            json!({"name":{"type":"string","description":"Exact visible/accessibility button label, not an instruction, up to 80 characters."}}),
++            &["name"],
++        ),
          function(
              "drag",
 -            "Drag from one target to another. After acting, inspect the updated screenshot before repeating.",
@@ -2465,7 +3497,7 @@ index 8a93f5c..c90f6fc 100644
              json!({"from":target,"to":target}),
              &["from", "to"],
          ),
-@@ -121,14 +123,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -121,14 +129,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          ),
          function(
              "key",
@@ -2482,7 +3514,7 @@ index 8a93f5c..c90f6fc 100644
              json!({"target":target}),
              &[],
          ),
-@@ -206,9 +208,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -206,9 +214,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          function("clear", &drawing("Clear the annotations."), json!({}), &[]),
          function(
              "semantic_action",
@@ -2494,9 +3526,21 @@ index 8a93f5c..c90f6fc 100644
                  "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
                  "expected_effect":{"type":"string","description":"Describe the expected change for verification."}
              }),
-@@ -759,8 +761,14 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+@@ -758,9 +766,26 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+                 changes,
              });
          }
++        "click_named_button" => {
++            let label = string("name")?;
++            if !crate::desktop::semantic::valid_button_label(&label) {
++                return Err(invalid("Expected one exact native button label"));
++            }
++            return Ok(Update::SemanticAction {
++                intent: "click_named_button".into(),
++                target: label,
++                expected_effect: "Click the exact named native button".into(),
++            });
++        }
          "semantic_action" => {
 +            let intent = string("intent")?.to_ascii_lowercase();
 +            if !NATIVE_INTENTS.contains(&intent.as_str()) {
@@ -2510,7 +3554,7 @@ index 8a93f5c..c90f6fc 100644
                  target: string("target")?,
                  expected_effect: string("expected_effect")?,
              });
-@@ -1076,3 +1084,26 @@ mod tests {
+@@ -1076,3 +1101,65 @@ mod tests {
          );
      }
  }
@@ -2536,6 +3580,45 @@ index 8a93f5c..c90f6fc 100644
 +    let (update, _) = checked(super::MotorMode::Direct, "semantic_action", args, false)
 +        .unwrap_or_else(|_| panic!("valid intent"));
 +    assert!(matches!(update,Update::SemanticAction{intent,..} if intent=="open_url"));
++}
++
++#[test]
++fn named_button_tool_maps_to_one_scoped_action() {
++    let (update, _) = checked(
++        super::MotorMode::Direct,
++        "click_named_button",
++        json!({"name":"Seven"}),
++        false,
++    )
++    .unwrap_or_else(|_| panic!("named button"));
++    assert!(
++        matches!(update, Update::SemanticAction{intent,target,..} if intent=="click_named_button" && target=="Seven")
++    );
++    for label in [
++        "",
++        " Seven",
++        "Seven
++Eight",
++    ] {
++        assert!(
++            checked(
++                super::MotorMode::Direct,
++                "click_named_button",
++                json!({"name":label}),
++                false
++            )
++            .is_err()
++        );
++    }
++    assert!(
++        checked(
++            super::MotorMode::Direct,
++            "click_named_button",
++            json!({"name":"Seven","point":{"x":0.1,"y":0.2}}),
++            false
++        )
++        .is_err()
++    );
 +}
 diff --git a/src/models/routing.rs b/src/models/routing.rs
 index ee4fad0..7649009 100644
@@ -2686,7 +3769,7 @@ index 75dba99..ebcbb6b 100644
 +    }
 +}
 diff --git a/src/overlay/layout.rs b/src/overlay/layout.rs
-index c73d7e5..0564591 100644
+index c73d7e5..89e0c78 100644
 --- a/src/overlay/layout.rs
 +++ b/src/overlay/layout.rs
 @@ -212,6 +212,7 @@ pub struct PillLayout {
@@ -2697,15 +3780,35 @@ index c73d7e5..0564591 100644
      pub(super) status: Rect,
      pub(super) notice: Option<MsgKey>,
      pub(super) review: Option<(Rect, String)>,
-@@ -368,6 +369,7 @@ impl PillLayout {
+@@ -219,6 +220,7 @@ pub struct PillLayout {
+     pub(super) host: Rect,
+     pub(super) locale: Locale,
+     pub(super) muted: bool,
++    pub(super) disconnected: bool,
+     pub(super) sharing: bool,
+     pub(super) recording: Option<RecordingMark>,
+     live_width: u32,
+@@ -368,8 +370,19 @@ impl PillLayout {
              confirm: None,
              cancel: None,
              card: None,
 +            reply_card: None,
              locale: options.locale,
              muted: false,
++            disconnected: {
++                #[cfg(all(windows, feature = "jayflow-desktop"))]
++                {
++                    crate::jayflow_setup::gui_idle() && *state == PillState::Ready && !trusted
++                }
++                #[cfg(not(all(windows, feature = "jayflow-desktop")))]
++                {
++                    false
++                }
++            },
              sharing: false,
-@@ -393,6 +395,7 @@ impl PillLayout {
+             recording: None,
+             live_width: 0,
+@@ -393,6 +406,7 @@ impl PillLayout {
              let paused = *state == PillState::Paused;
              let mut labels = [
                  StatusReady,
@@ -2713,7 +3816,7 @@ index c73d7e5..0564591 100644
                  StatusListening,
                  StatusMicMuted,
                  StatusRunning,
-@@ -594,10 +597,56 @@ impl PillLayout {
+@@ -594,10 +608,56 @@ impl PillLayout {
          );
      }
  
@@ -2773,7 +3876,7 @@ index c73d7e5..0564591 100644
      }
  
      pub(super) fn update_recording(&mut self, recording: &RecordingStatus) {
-@@ -810,6 +859,27 @@ impl PillLayout {
+@@ -810,6 +870,27 @@ impl PillLayout {
          }
      }
  
@@ -2801,7 +3904,7 @@ index c73d7e5..0564591 100644
      pub(super) fn interactive(&self, state: &PillState) -> InteractiveLayout {
          let local_and_screen = |r: Rect| {
              (
-@@ -823,7 +893,7 @@ impl PillLayout {
+@@ -823,7 +904,7 @@ impl PillLayout {
          };
          InteractiveLayout {
              bounds: self.bounds,
@@ -2810,7 +3913,7 @@ index c73d7e5..0564591 100644
              resume: self.resume,
              orb: self.orb,
              stop: self.stop.map(local_and_screen),
-@@ -878,6 +948,12 @@ impl PillLayout {
+@@ -878,6 +959,12 @@ impl PillLayout {
          if *state != PillState::Editing && hit(self.editor) {
              return Some(BeginEdit);
          }
@@ -2823,7 +3926,7 @@ index c73d7e5..0564591 100644
          None
      }
  }
-@@ -919,6 +995,60 @@ mod tests {
+@@ -919,6 +1006,60 @@ mod tests {
          }
      }
  
@@ -2885,7 +3988,7 @@ index c73d7e5..0564591 100644
      fn top_offset_moves_the_pill_below_a_notch() {
          let workspace = Rect {
 diff --git a/src/overlay/native.rs b/src/overlay/native.rs
-index acc33d5..84b9623 100644
+index acc33d5..203b0a8 100644
 --- a/src/overlay/native.rs
 +++ b/src/overlay/native.rs
 @@ -1842,6 +1842,23 @@ impl<S: Surfaces> Hud<S> {
@@ -2933,11 +4036,75 @@ index acc33d5..84b9623 100644
              self.chrome.ensure_panel_view(
                  layout,
                  &self.options,
+@@ -2067,6 +2089,11 @@ impl<S: Surfaces> Hud<S> {
+                 self.events.send(event);
+                 return result.map(drop);
+             }
++            #[cfg(all(windows, feature = "jayflow-desktop"))]
++            OverlayEvent::BeginEdit if crate::jayflow_setup::gui_idle() => {
++                self.shared.actions.send(PanelAction::OpenConsole);
++                return Ok(());
++            }
+             OverlayEvent::BeginEdit if self.desired_editing => return Ok(()),
+             _ => {}
+         }
+diff --git a/src/overlay/panel/render.rs b/src/overlay/panel/render.rs
+index 0846036..5df8850 100644
+--- a/src/overlay/panel/render.rs
++++ b/src/overlay/panel/render.rs
+@@ -408,7 +408,17 @@ impl Sheet<'_> {
+         );
+         let quit_left = self.right - quit.width - 16.;
+         let console = self.label(
+-            self.locale.text(MsgKey::PanelOpenConsole),
++            {
++                let label = self.locale.text(MsgKey::PanelOpenConsole);
++                #[cfg(all(windows, feature = "jayflow-desktop"))]
++                if crate::jayflow_setup::gui_active() {
++                    "AI settings"
++                } else {
++                    label
++                }
++                #[cfg(not(all(windows, feature = "jayflow-desktop")))]
++                label
++            },
+             Type::Value,
+             quit_left - 44.,
+         );
 diff --git a/src/overlay/render.rs b/src/overlay/render.rs
-index 2032d67..5b7f2f1 100644
+index 2032d67..8d25bf9 100644
 --- a/src/overlay/render.rs
 +++ b/src/overlay/render.rs
-@@ -1223,7 +1223,11 @@ impl Renderer {
+@@ -1128,6 +1128,28 @@ impl Renderer {
+                 if *state == PillState::Editing {
+                     pencil(&mut p, x, y);
+                     self.editor(&mut p, r, editor, c.text(PlaceholderInput), s);
++                } else if layout.disconnected {
++                    let gx = r.x as f32 + r.width as f32 / 2.;
++                    let gy = center;
++                    // A gear identifies the local settings action. Do not show
++                    // a writing icon when no model can receive a prompt.
++                    stroke(
++                        &mut p,
++                        &PathBuilder::from_circle(gx, gy, 4.8 * s).unwrap(),
++                        INK,
++                        1.8 * s,
++                    );
++                    for tooth in 0..8 {
++                        let angle = tooth as f32 * std::f32::consts::FRAC_PI_4;
++                        let (sin, cos) = angle.sin_cos();
++                        segment(
++                            &mut p,
++                            (gx + cos * 5.2 * s, gy + sin * 5.2 * s),
++                            (gx + cos * 7.3 * s, gy + sin * 7.3 * s),
++                            INK,
++                            2.2,
++                        );
++                    }
+                 } else {
+                     pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
+                 }
+@@ -1223,7 +1245,11 @@ impl Renderer {
                          StatusStopped
                      } else {
                          stroke(&mut p, &path, INK, 1.8 * s);
@@ -2950,8 +4117,11 @@ index 2032d67..5b7f2f1 100644
                      }
                  }
                  PillState::Editing | PillState::Reviewing(_) => StatusEditing,
-@@ -1264,7 +1268,13 @@ impl Renderer {
+@@ -1262,9 +1288,16 @@ impl Renderer {
+                     true,
+                 );
              } else if matches!(state, PillState::Ready | PillState::Listening)
++                && !layout.disconnected
                  && !layout.muted
                  && layout.notice.is_none()
 +                && layout.reply_card.is_none()
@@ -2964,7 +4134,24 @@ index 2032d67..5b7f2f1 100644
              {
                  let target = c.text(foreground::target_key(view.target));
                  let detail = view
-@@ -1306,6 +1316,77 @@ impl Renderer {
+@@ -1299,13 +1332,93 @@ impl Renderer {
+                 self.wrapped(
+                     &mut p,
+                     status,
+-                    c.text(layout.notice.unwrap_or(key)),
++                    {
++                        if layout.disconnected
++                            && *state == PillState::Ready
++                            && layout.notice.is_none()
++                        {
++                            "AI settings"
++                        } else {
++                            c.text(layout.notice.unwrap_or(key))
++                        }
++                    },
+                     s,
+                     Weight::SEMIBOLD,
+                     Align::Left,
                  );
              }
          }
@@ -3042,7 +4229,7 @@ index 2032d67..5b7f2f1 100644
          if let Some((area, text)) = &layout.review {
              let mut buffer =
                  wrap_text(&mut self.fonts, text, Some(area.width), s, Weight::SEMIBOLD);
-@@ -1620,6 +1701,99 @@ impl Renderer {
+@@ -1620,6 +1733,105 @@ impl Renderer {
  
  #[cfg(test)]
  mod tests {
@@ -3076,6 +4263,7 @@ index 2032d67..5b7f2f1 100644
 +                Some(reply(CommandOutcome::AppliedUnverified)),
 +            ),
 +            ("stopped", PillState::Terminated, None),
++            ("disconnected", PillState::Ready, None),
 +        ];
 +        let mut rendered = Vec::new();
 +        for (name, state, view) in cases {
@@ -3092,6 +4280,10 @@ index 2032d67..5b7f2f1 100644
 +                &HudPresentation::None,
 +                &mut renderer.fonts,
 +            );
++            if name == "disconnected" {
++                layout.disconnected = true;
++                assert!(layout.editor.is_some());
++            }
 +            if let Some(reply) = view.as_ref().and_then(|v| v.reply.as_ref()) {
 +                layout.speech_width(1.);
 +                layout.reserve_reply(reply, &mut renderer.fonts);
@@ -3137,6 +4329,7 @@ index 2032d67..5b7f2f1 100644
 +        }
 +        assert!(rendered[3].height() > rendered[0].height());
 +        assert_ne!(rendered[3].data(), rendered[4].data());
++        assert_ne!(rendered[0].data(), rendered[6].data());
 +    }
 +
      use super::*;
@@ -3269,6 +4462,29 @@ index c65a277..0c62882 100644
      #[test]
      fn canvas_none_never_uploads_a_blank_desktop() {
          let mut windows = Windows::new().unwrap();
+diff --git a/src/tray/win32.rs b/src/tray/win32.rs
+index d81406c..cb38f2b 100644
+--- a/src/tray/win32.rs
++++ b/src/tray/win32.rs
+@@ -10,7 +10,17 @@ pub(crate) fn labels(panel: &QuickPanel) -> [&'static str; 3] {
+     let catalog = I18nCatalog::new(panel.settings.locale);
+     [
+         catalog.text(MsgKey::PanelTitle),
+-        catalog.text(MsgKey::PanelOpenConsole),
++        {
++            let label = catalog.text(MsgKey::PanelOpenConsole);
++            #[cfg(all(windows, feature = "jayflow-desktop"))]
++            if crate::jayflow_setup::gui_active() {
++                "AI settings"
++            } else {
++                label
++            }
++            #[cfg(not(all(windows, feature = "jayflow-desktop")))]
++            label
++        },
+         catalog.text(MsgKey::PanelQuit),
+     ]
+ }
 diff --git a/src/tui/models.rs b/src/tui/models.rs
 index 5715cde..7633db4 100644
 --- a/src/tui/models.rs
@@ -3281,6 +4497,166 @@ index 5715cde..7633db4 100644
          Err(ModelError::MissingEnv { .. }) => K::TuiMissing,
          Err(_) => K::ModelsKeyError,
      }
+diff --git a/tests/control_suite.rs b/tests/control_suite.rs
+index a8c8f5d..00c79a1 100644
+--- a/tests/control_suite.rs
++++ b/tests/control_suite.rs
+@@ -1236,6 +1236,155 @@ async fn changing_the_focus_or_target_pixels_blocks_confirm_and_discards_the_pro
+     }
+ }
+ 
++// Review uses the production Owner/Work/ActionFeedback path with an isolated
++// in-memory desktop and trusted test overlay; never clicks a real review UI.
++#[tokio::test]
++async fn jayflow_named_button_rechecks_stale_native_proof_after_review() {
++    use deskdive::desktop::{WindowIdentity, semantic::NamedButtonProof};
++    use std::sync::atomic::AtomicU64;
++    struct ProofDesktop {
++        io: Arc<Harness>,
++        proof: Mutex<NamedButtonProof>,
++        queries: AtomicU64,
++    }
++    impl DesktopBackend for ProofDesktop {
++        fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
++            let mut window = WindowIdentity::from(frame.active_window.as_ref()?);
++            window.process_id = Some(7);
++            window.lifetime = Some("synthetic-owned".into());
++            Some(window)
++        }
++        fn hit_window(&self, _: (i32, i32), foreground: &WindowIdentity) -> Option<WindowIdentity> {
++            Some(foreground.clone())
++        }
++        fn named_button<'a>(
++            &'a self,
++            expected: &'a WindowIdentity,
++            label: &'a str,
++            _: &'a [String],
++        ) -> BoxFuture<'a, Result<NamedButtonProof, DesktopError>> {
++            self.queries.fetch_add(1, Ordering::SeqCst);
++            let p = self.proof.lock().unwrap().clone();
++            Box::pin(async move {
++                if &p.window != expected || label != "Delete QA fixture" {
++                    return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
++                }
++                Ok(p)
++            })
++        }
++        fn observe(
++            &self,
++            request: CaptureRequest,
++        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
++            self.io.observe(request)
++        }
++        fn preflight<'a>(
++            &'a self,
++            pin: &'a deskdive::desktop::TargetBinding,
++        ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
++            self.io.preflight(pin)
++        }
++        fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
++            self.io.text_entry_evidence()
++        }
++        fn apply(
++            &self,
++            id: u64,
++            p: Primitive,
++            token: tokio_util::sync::CancellationToken,
++        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
++            self.io.apply(id, p, token)
++        }
++        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
++            self.io.events()
++        }
++        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
++            self.io.release_all_inputs()
++        }
++        fn capabilities(&self) -> Capabilities {
++            self.io.capabilities()
++        }
++    }
++    for change_bounds in [false, true] {
++        let io = Arc::new(Harness::default());
++        let desktop = Arc::new(ProofDesktop {
++            io: io.clone(),
++            proof: Mutex::new(NamedButtonProof {
++                window: WindowIdentity {
++                    id: "0".into(),
++                    app: Some("Editor".into()),
++                    process_id: Some(7),
++                    lifetime: Some("synthetic-owned".into()),
++                },
++                bounds: Rect {
++                    x: 30,
++                    y: 40,
++                    width: 120,
++                    height: 40,
++                },
++                runtime_id: vec![42, 1],
++            }),
++            queries: AtomicU64::new(0),
++        });
++        let control = start_control(
++            config(),
++            desktop.clone(),
++            io.clone(),
++            Some(io.clone()),
++            ModelBundle {
++                decider: Arc::new(NoopDecider),
++                speech: io.clone(),
++                brain: io.clone(),
++                motor: io.clone(),
++                verify: io.clone(),
++                capabilities: io.capabilities,
++            },
++        )
++        .await
++        .unwrap();
++        let id = review(
++            &control,
++            Update::SemanticAction {
++                intent: "click_named_button".into(),
++                target: "Delete QA fixture".into(),
++                expected_effect: "Click the exact named native button".into(),
++            },
++        )
++        .await;
++        assert_eq!(
++            desktop.queries.load(Ordering::SeqCst),
++            1,
++            "admitted native proof"
++        );
++        assert!(io.applied.lock().unwrap().is_empty());
++        {
++            let mut proof = desktop.proof.lock().unwrap();
++            if change_bounds {
++                proof.bounds.x += 8;
++            } else {
++                proof.runtime_id[1] = 2;
++            }
++        }
++        let denied = click_confirm(&io, &control, id).await.unwrap();
++        assert_eq!(denied, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
++        let status = control.status().await.unwrap();
++        assert_eq!(status.state, SessionState::Paused);
++        assert_eq!(
++            status.pause_cause,
++            Some(PauseCause::Review(ReviewRejection::TargetChanged))
++        );
++        assert_eq!(
++            desktop.queries.load(Ordering::SeqCst),
++            2,
++            "re-sampled native proof after review"
++        );
++        assert!(
++            io.applied.lock().unwrap().is_empty(),
++            "stale native proof must not dispatch"
++        );
++    }
++}
++
+ const fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
+     Rect {
+         x,
 diff --git a/tests/hud_overlay_suite.rs b/tests/hud_overlay_suite.rs
 index b4269c3..5bccd48 100644
 --- a/tests/hud_overlay_suite.rs

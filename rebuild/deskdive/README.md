@@ -89,6 +89,19 @@ against a personal desktop or real provider key.
 - `portable_smoke.py`: optimized standalone filename, metadata, size,
   digest, and credential-free launch smoke, **not published**.
 
+The experimental `click_named_button` tool requires a single visible enabled
+same-process native Button with an exact label. Case-insensitive comparison
+covers ASCII letters only; other scripts must match exactly. Multi-process
+hosts (including some modern Calculator versions) may refuse because an
+embedded control has a different process identity. Unknown protection,
+ambiguity, unavailable semantics or inconsistent bounds/runtime identity
+must refuse, without a coordinate fallback or raw accessibility tree upload.
+The isolated named-button branch (6b8c667, Windows job 160578565558)
+passed eight owned scripted Windows cases, including a confirmed unique
+click, four invalid-label refusals, DryRun, Guide and destructive-review
+Stop. The integrated HUD must repeat those gates. Calculator's legacy
+named-control fixture remained BLOCKED; this is not a live-model result.
+
 A `BLOCKED` preflight means the necessary test environment or control
 could not be qualified; it is not a pass. A qualified task failure remains
 a CI failure. A model or tool completion message is never sufficient
@@ -110,3 +123,22 @@ repeatable warm/default browser behavior, physical takeover/Stop, optional
 speech with consent, and complex creative applications. Never put a real
 provider key in public CI or publish a binary without the maintainer's
 specific approval.
+
+### Direct-launch HUD / disconnected settings experiment
+
+No-argument launch opens a disconnected native HUD using a separate generated
+idle profile (no providers, no speech, no hosted capture or credential route).
+Click the idle HUD's AI settings affordance or the local panel/tray AI settings
+entry. The resident must first acknowledge Stop and release input; only after
+normal shutdown does it open the explicit native provider settings dialog in
+a new process. On Cancel, return to a fresh disconnected HUD; on Start, the
+existing session-only key and explicit provider consent stay in that new owner
+process. No credentials passed through arguments, saved in config, or forwarded
+between processes. Existing explicit CLI and --jayflow-setup remain available.
+
+The implementation is an experimental intermediate design: the settings dialog
+is no longer forced on launch; it is not seamless live provider switching or
+persistent credentials. CI checks explicit Settings HWND/masked input/Cancel
+and actual no-argument disconnected HUD, exact owner PID, no modal and clean stop.
+Actual physical HUD-to-settings-to-resident handoff and real model consent
+remain separately required. Never fake approval or claim live-model pass.
