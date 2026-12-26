@@ -648,7 +648,7 @@ index 297ea72..55e33a4 100644
                      !expected_effect.trim().is_empty(),
                      "expected_effect must describe the expected change",
 diff --git a/src/control/work.rs b/src/control/work.rs
-index 34e1a81..f58ed1e 100644
+index 34e1a81..be32947 100644
 --- a/src/control/work.rs
 +++ b/src/control/work.rs
 @@ -48,6 +48,7 @@ pub(super) struct Work {
@@ -668,7 +668,7 @@ index 34e1a81..f58ed1e 100644
      pub overlay: Arc<dyn Overlay>,
      pub capture_request: CaptureRequest,
      /// Client captures return to their own slot and never become Brain feedback.
-@@ -109,6 +112,61 @@ impl Work {
+@@ -109,6 +112,67 @@ impl Work {
              .map_or(self.ctx.deadline, |a| a.deadline.min(self.ctx.deadline))
      }
  
@@ -721,7 +721,13 @@ index 34e1a81..f58ed1e 100644
 +            return Err(stale().into());
 +        }
 +        let point = probe.point().ok_or_else(stale)?;
-+        if self.hit_window(point, &window).await?.as_ref() != Some(&window) {
++        if self
++            .hit_window(point, &window)
++            .await
++            .map_err(DesktopError::Preflight)?
++            .as_ref()
++            != Some(&window)
++        {
 +            return Err(stale().into());
 +        }
 +        Ok(probe)
@@ -730,7 +736,7 @@ index 34e1a81..f58ed1e 100644
      /// Node numbers are local to a traversal. They are never motor queries.
      pub(super) fn node_location(
          &self,
-@@ -561,11 +619,12 @@ impl Work {
+@@ -561,11 +625,12 @@ impl Work {
          from: Option<NormPoint>,
          to: NormPoint,
      ) -> Result<(), DesktopError> {
@@ -748,7 +754,7 @@ index 34e1a81..f58ed1e 100644
          Ok(())
      }
  
-@@ -639,6 +698,31 @@ impl Work {
+@@ -639,6 +704,31 @@ impl Work {
                          ResolvedStep::LaunchApp(native::resolve_launch(self, target).await?)
                      }
                      "focus_window" => ResolvedStep::FocusWindow(target.clone()),
@@ -780,7 +786,7 @@ index 34e1a81..f58ed1e 100644
                      "clipboard_paste" if target.is_empty() => ResolvedStep::Key {
                          chord: self.desktop.paste_chord(),
                      },
-@@ -1131,6 +1215,47 @@ impl Work {
+@@ -1131,6 +1221,47 @@ impl Work {
                          }
                          (receipt, None)
                      }
@@ -828,7 +834,7 @@ index 34e1a81..f58ed1e 100644
                      name if name == "click" || gate::destructive(name) => {
                          let query = if target.trim().is_empty() {
                              intent
-@@ -1192,6 +1317,24 @@ impl Work {
+@@ -1192,6 +1323,24 @@ impl Work {
              Err(failure) => return Ok(failure),
          };
          let observation_id = after.observation_id;
@@ -853,7 +859,7 @@ index 34e1a81..f58ed1e 100644
          let check = Check {
              target_roi,
              before,
-@@ -1200,7 +1343,7 @@ impl Work {
+@@ -1200,7 +1349,7 @@ impl Work {
              predicate,
              stop_condition: None,
          };
@@ -862,7 +868,7 @@ index 34e1a81..f58ed1e 100644
              native::verify_focused_window_id(&check.after, expected_id)
          } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
              && native::focused(&check.after, target)
-@@ -1213,7 +1356,7 @@ impl Work {
+@@ -1213,7 +1362,7 @@ impl Work {
                  deadline: self.deadline(),
                  ..self.ctx.clone()
              };
@@ -871,7 +877,7 @@ index 34e1a81..f58ed1e 100644
                  Ok(verdict) => verdict,
                  Err(error) => {
                      return Ok(ResultMsg::AppliedUnverified {
-@@ -1223,6 +1366,66 @@ impl Work {
+@@ -1223,6 +1372,66 @@ impl Work {
                  }
              }
          };
@@ -938,7 +944,7 @@ index 34e1a81..f58ed1e 100644
          Ok(ResultMsg::Verified(Evidence {
              observation_id,
              verdict,
-@@ -1235,7 +1438,10 @@ impl execution::Attempt {
+@@ -1235,7 +1444,10 @@ impl execution::Attempt {
      fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
          use DispatchDisposition::*;
          match result {
