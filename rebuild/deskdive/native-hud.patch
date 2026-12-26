@@ -1086,6 +1086,18 @@ index ded3a78..8862a50 100644
  }
  
  struct RememberIntent<'a>(&'a str);
+diff --git a/src/control/owner/dialogue/turn.rs b/src/control/owner/dialogue/turn.rs
+index dc62775..b5b8e29 100644
+--- a/src/control/owner/dialogue/turn.rs
++++ b/src/control/owner/dialogue/turn.rs
+@@ -428,6 +428,7 @@ impl Owner {
+                 origin: self.proposal_origin(),
+             },
+             surface: self.binding.reference,
++            surface_kind: self.binding.kind,
+             deadline: Some(deadline),
+             playback_precision: audio
+                 .as_ref()
 diff --git a/src/control/owner/feedback.rs b/src/control/owner/feedback.rs
 index 7971788..7a7800d 100644
 --- a/src/control/owner/feedback.rs
@@ -4678,6 +4690,18 @@ index 1454b04..3a618b9 100644
      let exit = match result {
          Ok(()) => ExitCode::SUCCESS,
          Err(e) => {
+diff --git a/src/models/aggregate.rs b/src/models/aggregate.rs
+index d319e97..ca3e6ab 100644
+--- a/src/models/aggregate.rs
++++ b/src/models/aggregate.rs
+@@ -1452,6 +1452,7 @@ mod tests {
+                 surface_id: 8,
+                 binding_generation: 9,
+             },
++            surface_kind: crate::surface::SurfaceKind::Native,
+             deadline: None,
+             playback: None,
+             playback_precision: Default::default(),
 diff --git a/src/models/brain/anthropic.rs b/src/models/brain/anthropic.rs
 index ea81598..f32ab06 100644
 --- a/src/models/brain/anthropic.rs
@@ -5872,7 +5896,7 @@ index 357747d..0547bff 100644
              [ActionBlockStep::TypeText { text }] => command(text),
              [_] => false,
 diff --git a/src/models/exchange/bounded.rs b/src/models/exchange/bounded.rs
-index 9d9b54f..05022a0 100644
+index 9d9b54f..693b2ba 100644
 --- a/src/models/exchange/bounded.rs
 +++ b/src/models/exchange/bounded.rs
 @@ -159,6 +159,16 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
@@ -5892,7 +5916,7 @@ index 9d9b54f..05022a0 100644
  
      fn user(&self, text: &str) -> Value;
      fn attach_image(
-@@ -282,14 +292,28 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
+@@ -282,14 +292,135 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
          lines.push(format!(
              "Task outcome: {}",
              json!({
@@ -5906,6 +5930,113 @@ index 9d9b54f..05022a0 100644
      (!lines.is_empty()).then(|| lines.join("\n"))
  }
  
++// A local advisory, never a progress verdict or execution decision. The coarse
++// hashes are deliberately short-lived, and no raster or hash enters replay.
++const VISUAL_CYCLE_NOTICE: &str = "Visual advisory: the current screen resembles an earlier state in this task after a different screen. Inspect the current image and choose a different necessary action if you are repeating an unhelpful sequence. Resemblance is not proof of failure or goal completion.";
++
++#[derive(PartialEq, Eq)]
++struct VisualCycleScope {
++    response: ResponseBinding,
++    surface: crate::surface::SurfaceBindingRef,
++    window: String,
++    window_bounds: crate::desktop::Rect,
++    capture_bounds: crate::desktop::Rect,
++    frame_size: (u32, u32),
++}
++
++#[derive(Default)]
++struct VisualCycle {
++    scope: Option<VisualCycleScope>,
++    last_observation: Option<u64>,
++    states: std::collections::VecDeque<u64>,
++}
++
++impl VisualCycle {
++    fn clear(&mut self) {
++        *self = Self::default();
++    }
++
++    /// Hash a bounded grid of quantized visible RGB samples; retain no raw
++    /// samples, text, screenshots or hashes in logs or the session transcript.
++    fn signature(frame: &image::RgbaImage) -> u64 {
++        use std::hash::{DefaultHasher, Hasher};
++        let mut hash = DefaultHasher::new();
++        let (width, height) = frame.dimensions();
++        let columns = width.min(64);
++        let rows = height.min(36);
++        for y in 0..rows {
++            for x in 0..columns {
++                let sx =
++                    ((u64::from(x) * 2 + 1) * u64::from(width) / (2 * u64::from(columns))) as u32;
++                let sy =
++                    ((u64::from(y) * 2 + 1) * u64::from(height) / (2 * u64::from(rows))) as u32;
++                let rgb = frame.get_pixel(sx, sy).0;
++                hash.write(&[rgb[0] >> 4, rgb[1] >> 4, rgb[2] >> 4]);
++            }
++        }
++        hash.finish()
++    }
++
++    fn observe(
++        &mut self,
++        owner: &ExchangeSnapshot,
++        epoch: crate::models::brain::PromptEpoch,
++        observation: &crate::desktop::Observation,
++    ) -> bool {
++        use crate::{control::ExecutionMode, surface::SurfaceKind};
++        let Some(window) = observation.active_window.as_ref() else {
++            self.clear();
++            return false;
++        };
++        let Some(window_bounds) = window.bounds else {
++            self.clear();
++            return false;
++        };
++        if owner.surface_kind != SurfaceKind::Native
++            || owner.handover.snapshot.execution_mode == ExecutionMode::Guide
++            || window.id.is_empty()
++            || observation.frame.width() == 0
++            || observation.frame.height() == 0
++        {
++            self.clear();
++            return false;
++        }
++        let mut response = owner.response.clone();
++        response.exchange.connection_id = epoch.connection_id;
++        response.exchange.prompt_epoch = epoch.prompt_epoch;
++        let scope = VisualCycleScope {
++            response,
++            surface: owner.surface,
++            window: window.id.clone(),
++            window_bounds,
++            capture_bounds: observation.bounds,
++            frame_size: observation.frame.dimensions(),
++        };
++        if self.scope.as_ref() != Some(&scope) {
++            self.clear();
++            self.scope = Some(scope);
++        }
++        if self
++            .last_observation
++            .is_some_and(|id| id >= observation.observation_id)
++        {
++            return false;
++        }
++        self.last_observation = Some(observation.observation_id);
++        let signature = Self::signature(&observation.frame);
++        if self.states.back() == Some(&signature) {
++            // A -> A is not a cycle and must not evict other recent states.
++            return false;
++        }
++        let resembles_earlier = self.states.contains(&signature);
++        if self.states.len() == 4 {
++            self.states.pop_front();
++        }
++        self.states.push_back(signature);
++        resembles_earlier
++    }
++}
++
 +/// Add a provider-neutral receipt scope at the immediate model boundary.
 +/// No action arguments are copied, and no dispatch/review decision is changed.
 +fn planner_tool_result(update: &Update, result: &ResultMsg) -> Value {
@@ -5921,7 +6052,7 @@ index 9d9b54f..05022a0 100644
  enum AfterTools {
      Pending,
      Respond(Vec<Value>, u8),
-@@ -477,7 +501,9 @@ impl Transcript {
+@@ -477,7 +608,9 @@ impl Transcript {
              );
          let answers = codec.answers(
              batch
@@ -5932,7 +6063,7 @@ index 9d9b54f..05022a0 100644
                  .collect(),
          );
          if finish {
-@@ -631,12 +657,39 @@ impl<C: Codec> Client<C> {
+@@ -631,12 +764,39 @@ impl<C: Codec> Client<C> {
      ) -> Result<(), ModelError> {
          let config = &self.config;
          let mut recovery = Recovery::default();
@@ -5972,7 +6103,67 @@ index 9d9b54f..05022a0 100644
                  Err(e) if e.limited => {
                      recovery.retry(e.error)?;
                      tokio::time::sleep(std::time::Duration::from_millis(
-@@ -888,9 +941,18 @@ impl<C: Codec> Brain for Client<C> {
+@@ -751,6 +911,7 @@ impl<C: Codec> Brain for Client<C> {
+                 .clone();
+             let mut input = Box::pin(input.peekable());
+             let mut screen = None;
++            let mut visual_cycle = VisualCycle::default();
+             let mut after_finish = false;
+             while let Some(item) = input.next().await {
+                 tokio::task::consume_budget().await;
+@@ -787,9 +948,11 @@ impl<C: Codec> Brain for Client<C> {
+                 }
+                 ctx.memory.snapshot = None;
+                 let (items, refused_batches) = match item {
+-                    BrainInput::FlushEpoch { .. }
+-                    | BrainInput::RotateEpoch(_)
+-                    | BrainInput::Pointing { .. } => continue,
++                    BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) => {
++                        visual_cycle.clear();
++                        continue;
++                    }
++                    BrainInput::Pointing { .. } => continue,
+                     BrainInput::Observation {
+                         observation,
+                         scene_revision,
+@@ -798,6 +961,7 @@ impl<C: Codec> Brain for Client<C> {
+                         continue;
+                     }
+                     BrainInput::Text(ref text) => {
++                        visual_cycle.clear();
+                         if !idle {
+                             return Err(ModelError::Protocol("Missing tool results".into()));
+                         }
+@@ -813,6 +977,7 @@ impl<C: Codec> Brain for Client<C> {
+                         }
+                         AfterTools::Respond(answers, streak) => (answers, streak),
+                         AfterTools::Finished => {
++                            visual_cycle.clear();
+                             screen = None;
+                             after_finish = true;
+                             history.stage(&item, "");
+@@ -880,7 +1045,20 @@ impl<C: Codec> Brain for Client<C> {
+                         )?);
+                         turn.scene.observation_id = Some(o.observation_id);
+                         turn.scene.revision = revision;
++                        if cfg!(all(feature = "jayflow-desktop", target_os = "windows"))
++                            && ctx.execution_mode != crate::control::ExecutionMode::Guide
++                            && visual_cycle.observe(&captured, epoch, &o)
++                        {
++                            let live = turn.live.get_or_insert_with(String::new);
++                            if !live.is_empty() {
++                                live.push('\n');
++                            }
++                            live.push_str(VISUAL_CYCLE_NOTICE);
++                        } else if ctx.execution_mode == crate::control::ExecutionMode::Guide {
++                            visual_cycle.clear();
++                        }
+                     } else {
++                        visual_cycle.clear();
+                         history.epoch.offer(&o, revision, &mut turn.scene);
+                     }
+                     let visual = BrainVisual {
+@@ -888,10 +1066,21 @@ impl<C: Codec> Brain for Client<C> {
                          scene_revision: revision,
                      };
                      turn.image = Some(
@@ -5992,12 +6183,177 @@ index 9d9b54f..05022a0 100644
 +                                .await?
 +                        },
                      );
++                } else {
++                    visual_cycle.clear();
                  }
                  client
-@@ -923,6 +985,28 @@ pub(in crate::models) mod tests {
+                     .respond(&ctx, &mut history, turn, &item, &events)
+@@ -923,6 +1112,190 @@ pub(in crate::models) mod tests {
      use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
      use tokio::net::TcpListener;
  
++    fn cycle_frame(id: u64, color: u8) -> crate::desktop::Observation {
++        use crate::desktop::{Observation, Rect, WindowInfo};
++        let bounds = Rect {
++            x: 0,
++            y: 0,
++            width: 64,
++            height: 36,
++        };
++        Observation {
++            observation_id: id,
++            captured_at: Instant::now(),
++            bounds,
++            frame: Arc::new(image::RgbaImage::from_pixel(
++                64,
++                36,
++                image::Rgba([color, 16, 32, 255]),
++            )),
++            monitors: vec![],
++            active_window: Some(WindowInfo {
++                id: "synthetic-window".into(),
++                title: String::new(),
++                app: None,
++                editable: None,
++                bounds: Some(bounds),
++            }),
++            pointer: None,
++        }
++    }
++
++    #[test]
++    fn jayflow_visual_cycle_requires_intervening_distinct_frame() {
++        let owner = snapshot(&SessionContext::default(), 1);
++        let epoch = HttpEpoch::default().id();
++        let mut cycle = VisualCycle::default();
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(1, 32)));
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(2, 33))); // same coarse state
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(3, 96)));
++        assert!(cycle.observe(&owner, epoch, &cycle_frame(4, 34)));
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(4, 96))); // duplicate ID
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(3, 96))); // older ID
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(5, 35))); // unchanged
++        cycle.clear(); // new user instruction or epoch rotation
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(6, 96)));
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(7, 32)));
++        for i in 8..14 {
++            assert!(!cycle.observe(&owner, epoch, &cycle_frame(i, (i as u8 - 8) * 16 + 144)));
++        }
++        assert_eq!(cycle.states.len(), 4);
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(14, 96))); // evicted
++    }
++
++    #[test]
++    fn jayflow_visual_cycle_scope_and_missing_frame_reset_history() {
++        let mut owner = snapshot(&SessionContext::default(), 1);
++        let epoch = HttpEpoch::default().id();
++        let mut cycle = VisualCycle::default();
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(1, 32)));
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(2, 96)));
++        let mut changed = cycle_frame(3, 32);
++        changed.active_window.as_mut().unwrap().id = "different".into();
++        assert!(!cycle.observe(&owner, epoch, &changed));
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(4, 96)));
++        owner.surface.binding_generation += 1;
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(5, 32)));
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(6, 96)));
++        let mut changed = cycle_frame(7, 32);
++        changed.bounds.x += 1;
++        assert!(!cycle.observe(&owner, epoch, &changed));
++        let mut hidden = cycle_frame(8, 32);
++        hidden.active_window = None;
++        assert!(!cycle.observe(&owner, epoch, &hidden));
++        assert!(cycle.states.is_empty());
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(9, 96)));
++        owner.response.origin.generation_id += 1;
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(10, 32)));
++        let mut new_epoch = epoch;
++        new_epoch.prompt_epoch.0 += 1;
++        assert!(!cycle.observe(&owner, new_epoch, &cycle_frame(11, 96)));
++        assert_eq!(cycle.states.len(), 1);
++    }
++
++    #[test]
++    fn jayflow_visual_cycle_is_not_for_external_or_guide() {
++        let mut owner = snapshot(&SessionContext::default(), 1);
++        let epoch = HttpEpoch::default().id();
++        let mut cycle = VisualCycle::default();
++        owner.surface_kind = crate::surface::SurfaceKind::ExternalControl;
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(1, 32)));
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(2, 96)));
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(3, 32)));
++        assert!(cycle.states.is_empty());
++        owner.surface_kind = crate::surface::SurfaceKind::Native;
++        Arc::make_mut(&mut owner.handover).snapshot.execution_mode = ExecutionMode::Guide;
++        assert!(!cycle.observe(&owner, epoch, &cycle_frame(4, 32)));
++        assert!(cycle.states.is_empty());
++    }
++
++    #[cfg(all(feature = "jayflow-desktop", target_os = "windows"))]
++    #[tokio::test]
++    async fn jayflow_visual_cycle_notice_is_ephemeral_on_owner_bound_wire() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let model = brain::build(&profile("gemini-http", &listener), None).unwrap();
++        let frame = |id, color| BrainInput::Observation {
++            observation: cycle_frame(id, color),
++            scene_revision: id,
++        };
++        let result = |id: &str, observation_id| BrainInput::ToolResult {
++            command_id: id.into(),
++            result: ResultMsg::Verified(Evidence {
++                observation_id,
++                verdict: Verdict::Confirmed {
++                    reason: "synthetic receipt".into(),
++                },
++                elapsed: Duration::from_millis(1),
++            }),
++        };
++        let input = stream::iter([
++            frame(1, 32),
++            BrainInput::Text("synthetic task".into()),
++            frame(2, 96),
++            result("step-a", 2),
++            frame(3, 32),
++            result("step-b", 3),
++            frame(4, 32),
++            result("step-c", 4),
++        ])
++        .boxed();
++        let (_owner, output) = ExchangeContext::open(
++            snapshot(&SessionContext::default(), 1),
++            || None,
++            || model.open(context(), input),
++        );
++        let server = async {
++            for (i, id) in ["step-a", "step-b", "step-c", "step-d"]
++                .into_iter()
++                .enumerate()
++            {
++                let body = reply(&listener, &[json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
++                    {"functionCall":{"id":id,"name":"click","args":{"target":{"point":{"x":0.5,"y":0.5}}}}}
++                ]}}]})]).await;
++                let wire = body.to_string();
++                assert_eq!(
++                    wire.matches(VISUAL_CYCLE_NOTICE).count(),
++                    usize::from(i == 2)
++                );
++                assert_eq!(wire.matches("inlineData").count(), 1);
++                assert!(!wire.contains("synthetic-window"));
++                assert!(!wire.contains("12345"));
++            }
++        };
++        let (events, ()) = tokio::join!(output.try_collect::<Vec<_>>(), server);
++        let actions: Vec<_> = events
++            .unwrap()
++            .into_iter()
++            .filter_map(|event| match event {
++                BrainEvent::Update { envelope, .. } => Some(envelope.command_id),
++                _ => None,
++            })
++            .collect();
++        assert_eq!(actions, ["step-a", "step-b", "step-c", "step-d"]);
++    }
++
 +    #[cfg(feature = "jayflow-desktop")]
 +    #[test]
 +    fn jayflow_planner_receipt_does_not_mistake_action_verification_for_goal_completion() {
@@ -6023,7 +6379,15 @@ index 9d9b54f..05022a0 100644
      fn context() -> Ctx {
          Ctx {
              session_id: "session".into(),
-@@ -1001,7 +1085,113 @@ pub(in crate::models) mod tests {
+@@ -965,6 +1338,7 @@ pub(in crate::models) mod tests {
+                 surface_id: 12345,
+                 binding_generation: 1,
+             },
++            surface_kind: crate::surface::SurfaceKind::Native,
+             deadline: None,
+             playback_precision: Default::default(),
+             playback: None,
+@@ -1001,7 +1375,113 @@ pub(in crate::models) mod tests {
          serde_json::from_slice(&body).unwrap()
      }
  
@@ -6137,7 +6501,7 @@ index 9d9b54f..05022a0 100644
          use crate::desktop::{Observation, Rect};
          let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
          let mut profile = profile(adapter, &listener);
-@@ -1013,7 +1203,12 @@ pub(in crate::models) mod tests {
+@@ -1013,7 +1493,12 @@ pub(in crate::models) mod tests {
              keep_alive: Some("5m".into()),
              ..Default::default()
          });
@@ -6151,7 +6515,7 @@ index 9d9b54f..05022a0 100644
          let frame = |id| BrainInput::Observation {
              observation: Observation {
                  observation_id: id,
-@@ -1060,7 +1255,15 @@ pub(in crate::models) mod tests {
+@@ -1060,7 +1545,15 @@ pub(in crate::models) mod tests {
              })
              .collect();
          assert_eq!(sent, [1, 3]);
@@ -6168,6 +6532,31 @@ index 9d9b54f..05022a0 100644
          body
      }
  
+diff --git a/src/models/exchange/interactive/tests.rs b/src/models/exchange/interactive/tests.rs
+index 78b2e6a..08013d1 100644
+--- a/src/models/exchange/interactive/tests.rs
++++ b/src/models/exchange/interactive/tests.rs
+@@ -82,6 +82,7 @@ fn snapshot() -> ExchangeSnapshot {
+             surface_id: 2,
+             binding_generation: 1,
+         },
++        surface_kind: crate::surface::SurfaceKind::Native,
+         handover: Arc::new(
+             SessionContext::default().handover(CapabilityRole::Brain, ExecutionMode::Standard),
+         ),
+diff --git a/src/models/exchange/mod.rs b/src/models/exchange/mod.rs
+index e470843..a4dd1e4 100644
+--- a/src/models/exchange/mod.rs
++++ b/src/models/exchange/mod.rs
+@@ -92,6 +92,8 @@ pub struct ExchangeSnapshot {
+     pub handover: Arc<ContextHandover>,
+     pub response: ResponseBinding,
+     pub surface: crate::surface::SurfaceBindingRef,
++    /// Local metadata only: never encoded into a provider request.
++    pub surface_kind: crate::surface::SurfaceKind,
+     pub deadline: Option<Instant>,
+     pub playback_precision: super::PlaybackPrecision,
+     pub playback: Option<super::PlaybackKey>,
 diff --git a/src/models/routing.rs b/src/models/routing.rs
 index ee4fad0..7649009 100644
 --- a/src/models/routing.rs
