@@ -3437,21 +3437,66 @@ index ea81598..f32ab06 100644
 +    }
 +}
 diff --git a/src/models/brain/gemini_http.rs b/src/models/brain/gemini_http.rs
-index 3d4eb2c..9afc2d4 100644
+index 3d4eb2c..072aca1 100644
 --- a/src/models/brain/gemini_http.rs
 +++ b/src/models/brain/gemini_http.rs
-@@ -17,7 +17,9 @@ pub(crate) const OPERATIONAL: bool = true;
+@@ -17,7 +17,54 @@ pub(crate) const OPERATIONAL: bool = true;
  
  pub(in crate::models) type GeminiHttp = Client<Gemini>;
  #[derive(Clone)]
 -pub(in crate::models) struct Gemini;
 +pub(in crate::models) struct Gemini {
 +    motor: MotorMode,
++    thinking_level: Option<&'static str>,
++}
++
++/// The generic profile already exposes reasoning_effort. Gemini HTTP must
++/// map it to its actual wire option rather than silently discard it. Omit
++/// generationConfig entirely unless a supported 3.x model explicitly opts in.
++/// Unknown/legacy model IDs keep their previous behavior and are not guessed.
++fn explicit_thinking_level(
++    profile: &ProfileConfig,
++    model: &str,
++) -> Result<Option<&'static str>, ModelError> {
++    let model = model.strip_prefix("models/").unwrap_or(model);
++    let supports_minimal = matches!(
++        model,
++        "gemini-3.5-flash-lite" | "gemini-3.1-flash-lite" | "gemini-3.6-flash"
++    );
++    if !supports_minimal && model != "gemini-3.8-flash" {
++        return Ok(None);
++    }
++    let effort = profile.reasoning_effort.as_deref().map(str::trim);
++    if profile.thinking == Some(false) {
++        return if supports_minimal {
++            Ok(Some("MINIMAL"))
++        } else {
++            Err(ModelError::Config(
++                "This Gemini model does not support minimal thinking.".into(),
++            ))
++        };
++    }
++    match effort.map(str::to_ascii_lowercase).as_deref() {
++        None => Ok(None),
++        Some("minimal") if supports_minimal => Ok(Some("MINIMAL")),
++        Some("low") => Ok(Some("LOW")),
++        Some("medium") => Ok(Some("MEDIUM")),
++        Some("high") => Ok(Some("HIGH")),
++        _ => Err(ModelError::Config(
++            "Unsupported Gemini reasoning_effort for this model.".into(),
++        )),
++    }
++}
++
++fn apply_thinking_level(body: &mut Value, level: Option<&'static str>) {
++    if let Some(level) = level {
++        body["generationConfig"]["thinkingConfig"]["thinkingLevel"] = json!(level);
++    }
 +}
  
  pub(in crate::models) fn endpoint(base: &str, model: &str) -> String {
      let base = base.trim_end_matches('/');
-@@ -40,20 +42,105 @@ impl GeminiHttp {
+@@ -40,20 +87,112 @@ impl GeminiHttp {
          motor: MotorMode,
          vision: Vision,
      ) -> Result<Self, ModelError> {
@@ -3471,7 +3516,14 @@ index 3d4eb2c..9afc2d4 100644
          let url = endpoint(profile.endpoint_url()?, &model);
          let transport = Transport::new(&url, key, "x-goog-api-key")?;
 -        Ok((Gemini, transport))
-+        Ok((Gemini { motor }, transport))
++        let thinking_level = explicit_thinking_level(profile, &model)?;
++        Ok((
++            Gemini {
++                motor,
++                thinking_level,
++            },
++            transport,
++        ))
 +    }
 +}
 +
@@ -3559,7 +3611,7 @@ index 3d4eb2c..9afc2d4 100644
      }
  }
  
-@@ -98,12 +185,23 @@ impl Codec for Gemini {
+@@ -98,12 +237,24 @@ impl Codec for Gemini {
          messages: Vec<Value>,
      ) -> Result<reqwest::RequestBuilder, ModelError> {
          for tool in &mut tools {
@@ -3570,6 +3622,7 @@ index 3d4eb2c..9afc2d4 100644
          }
          let mut body = json!({"tools":[{"functionDeclarations":tools}]});
          body["contents"] = Value::Array(messages);
++        apply_thinking_level(&mut body, self.thinking_level);
          if !epoch.prefix.is_empty() {
 -            body["systemInstruction"] = json!({"parts":[{"text":epoch.prefix}]});
 +            let prefix = if self.motor == MotorMode::Direct {
@@ -3584,7 +3637,7 @@ index 3d4eb2c..9afc2d4 100644
          }
          Ok(cfg.transport.post("").json(&body))
      }
-@@ -123,17 +221,17 @@ impl Codec for Gemini {
+@@ -123,17 +274,17 @@ impl Codec for Gemini {
          for part in parts.drain(..) {
              if let Some(function) = part.get("functionCall") {
                  let id = function.get("id").and_then(Value::as_str);
@@ -3609,7 +3662,7 @@ index 3d4eb2c..9afc2d4 100644
                      extra_content: id.map(|s| json!(s)),
                  });
              } else if part["thought"] != true
-@@ -174,3 +272,90 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
+@@ -174,3 +325,135 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
      assert_eq!(contents[1]["parts"], parts);
      assert!(contents[2]["parts"][1]["inlineData"]["data"].is_string());
  }
@@ -3668,6 +3721,7 @@ index 3d4eb2c..9afc2d4 100644
 +    let mut reply = Reply::default();
 +    let codec = Gemini {
 +        motor: MotorMode::Direct,
++        thinking_level: None,
 +    };
 +    assert!(
 +        codec
@@ -3685,6 +3739,7 @@ index 3d4eb2c..9afc2d4 100644
 +    let mut grounded = Reply::default();
 +    let codec = Gemini {
 +        motor: MotorMode::Grounded,
++        thinking_level: None,
 +    };
 +    let parts = json!([{"functionCall":{"name":"click","args":{"target":{"query":"Pencil"}}}}]);
 +    assert!(
@@ -3699,6 +3754,49 @@ index 3d4eb2c..9afc2d4 100644
 +        serde_json::from_str::<Value>(&grounded.calls[0].arguments).unwrap(),
 +        json!({"target":{"query":"Pencil"}})
 +    );
++}
++
++#[test]
++fn jayflow_gemini_reasoning_explicit_model_config_and_wire_field() {
++    let mut profile = ProfileConfig::default();
++    let mut body = json!({"contents":[]});
++    assert_eq!(
++        explicit_thinking_level(&profile, "gemini-3.5-flash-lite").unwrap(),
++        None
++    );
++    apply_thinking_level(&mut body, None);
++    assert!(body.get("generationConfig").is_none());
++    profile.reasoning_effort = Some(" medium ".into());
++    let level = explicit_thinking_level(&profile, "models/gemini-3.5-flash-lite").unwrap();
++    assert_eq!(level, Some("MEDIUM"));
++    apply_thinking_level(&mut body, level);
++    assert_eq!(
++        body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
++        "MEDIUM"
++    );
++    assert!(
++        body["generationConfig"]["thinkingConfig"]
++            .get("includeThoughts")
++            .is_none()
++    );
++    assert_eq!(
++        explicit_thinking_level(&profile, "gemini-2.5-flash").unwrap(),
++        None
++    );
++    assert_eq!(
++        explicit_thinking_level(&profile, "custom-provider-alias").unwrap(),
++        None
++    );
++    profile.reasoning_effort = Some("invalid".into());
++    assert!(explicit_thinking_level(&profile, "gemini-3.5-flash-lite").is_err());
++    profile.reasoning_effort = Some("minimal".into());
++    assert!(explicit_thinking_level(&profile, "gemini-3.8-flash").is_err());
++    profile.thinking = Some(false);
++    assert_eq!(
++        explicit_thinking_level(&profile, "gemini-3.5-flash-lite").unwrap(),
++        Some("MINIMAL")
++    );
++    assert!(explicit_thinking_level(&profile, "gemini-3.8-flash").is_err());
 +}
 diff --git a/src/models/brain/history.rs b/src/models/brain/history.rs
 index 4bc2302..76eab54 100644
