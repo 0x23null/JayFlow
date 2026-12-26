@@ -89,6 +89,19 @@ against a personal desktop or real provider key.
 - `portable_smoke.py`: optimized standalone filename, metadata, size,
   digest, and credential-free launch smoke, **not published**.
 
+The experimental `click_named_button` tool requires a single visible enabled
+same-process native Button with an exact label. Case-insensitive comparison
+covers ASCII letters only; other scripts must match exactly. Multi-process
+hosts (including some modern Calculator versions) may refuse because an
+embedded control has a different process identity. Unknown protection,
+ambiguity, unavailable semantics or inconsistent bounds/runtime identity
+must refuse, without a coordinate fallback or raw accessibility tree upload.
+The isolated named-button branch (6b8c667, Windows job 160578565558)
+passed eight owned scripted Windows cases, including a confirmed unique
+click, four invalid-label refusals, DryRun, Guide and destructive-review
+Stop. The integrated HUD must repeat those gates. Calculator's legacy
+named-control fixture remained BLOCKED; this is not a live-model result.
+
 A `BLOCKED` preflight means the necessary test environment or control
 could not be qualified; it is not a pass. A qualified task failure remains
 a CI failure. A model or tool completion message is never sufficient

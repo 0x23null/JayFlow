@@ -17,6 +17,7 @@ import time
 
 from desktop_smoke import local_env, terminate
 from model_pipeline_smoke import active_title, daemon_status, read_text
+from wire_frame_probe import frame_receipt
 
 STROKES = [((80,80),(220,80)), ((110,120),(110,150)),
            ((160,120),(160,150)), ((210,120),(210,150)),
@@ -136,6 +137,7 @@ $g.Dispose();$bmp.Dispose()
     owner=form=server=None
     lock=threading.Lock()
     stage=0;geometry=None;hover_sent=False;recovery_stage=None;recovery_observation=None
+    previous_frame=None
 
     def ink():
         try:
@@ -206,7 +208,7 @@ $g.Dispose();$bmp.Dispose()
         def log_message(self,*_):pass
 
         def do_POST(self):
-            nonlocal stage,hover_sent,recovery_stage,recovery_observation
+            nonlocal stage,hover_sent,recovery_stage,recovery_observation,previous_frame
             try:
                 size=int(self.headers.get("Content-Length","0"))
                 expected_path="/v1beta/models/fixture-model:generateContent" if gemini_grid else "/v1/responses" if responses_wire else "/v1/messages" if anthropic_wire else "/v1/chat/completions"
@@ -216,6 +218,13 @@ $g.Dispose();$bmp.Dispose()
                 body=json.loads(self.rfile.read(size))
                 if gemini_grid:
                     messages=body.get("contents",[])
+                    # The local stub knows coordinates, but a real stateless
+                    # planner needs the latest clean JPEG in each request.
+                    with lock:
+                        previous_frame, category, latest=frame_receipt(messages,previous_frame)
+                        report.setdefault("gemini_frame_receipts",[]).append(category)
+                    if not latest:
+                        self.send_error(409);return
                     declarations=[x for group in body.get("tools",[]) for x in group.get("functionDeclarations",[])]
                     names={x.get("name") for x in declarations}
                     drag=next((d for d in declarations if d.get("name")=="drag"),{})
