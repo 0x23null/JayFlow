@@ -52,6 +52,8 @@ jobs:
             Start-Sleep -Seconds 3
             cargo test --locked --lib --features jayflow-desktop jayflow_reply -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { throw 'Native HUD or renderer test failed' }
+            cargo test --locked --lib --features jayflow-desktop scroll_registration_returns_only_with_the_acknowledged_review -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw 'Native local review registration test failed' }
           } finally {
             if (!$process.HasExited) { Stop-Process -Id $process.Id }
             Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue
@@ -110,3 +112,7 @@ jobs:
           Write-Host "JayFlow development EXE bytes=$($binary.Length) SHA256=$digest Product=$($meta.ProductName) Version=$($meta.ProductVersion)"
           if ($binary.Length -gt 22020096) { throw 'EXE exceeds the upstream 21 MiB size ceiling' }
           if ($meta.ProductName -ne 'JayFlow' -or $meta.ProductVersion -ne '0.2.4-dev' -or $meta.OriginalFilename -ne 'JayFlow.exe') { throw 'Unexpected development metadata' }
+      - name: Run exact optimized EXE standalone under intended filename (no upload)
+        env:
+          JAYFLOW_DESKTOP_SMOKE: '1'
+        run: python jayflow/rebuild/deskdive/portable_smoke.py engine/target/release/deskdive.exe
