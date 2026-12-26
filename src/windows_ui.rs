@@ -3,13 +3,17 @@
 // over settings, hotkey, warm brain, and capture protection.
 // Screen capture exclusion targets this process's own eframe HWND directly
 // (no FindWindowW title collision) with bounded retries and visible errors.
+#[cfg(any(windows, test))]
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub const TITLE: &str = "JayFlow AIO";
 pub const MAX_CAPTURE_PROTECTION_ATTEMPTS: u8 = 3;
 pub const CAPTURE_PROTECTION_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(any(windows, test))]
 const INSTANCE_RECORD_FILE: &str = "instance.json";
 
 #[cfg(any(windows, test))]
@@ -116,6 +120,7 @@ impl CaptureProtectionState {
         }
     }
 
+    #[cfg(test)]
     pub fn attempts(&self) -> u8 {
         self.attempts
     }
@@ -1014,7 +1019,7 @@ mod tests {
             calls += 1;
             Err("affinity denied".into())
         });
-        assert_eq!(err.as_deref(), Err("affinity denied"));
+        assert_eq!(err.unwrap_err(), "affinity denied");
         assert_eq!(state.warning(), Some("affinity denied"));
         assert_eq!(calls, 1);
         // Idle sync(false) after failed preflight leaves warning visible and does not spam Win32.
