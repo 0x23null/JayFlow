@@ -240,6 +240,12 @@ pub fn is_click_batch(events: &[PlannedEvent]) -> bool {
     let [PlannedEvent::MouseMove { .. }, rest @ ..] = events else {
         return false;
     };
+    // Click plans carry dwell/gap sleeps between press and release; they are
+    // pacing, not actions, so they do not change what the batch is.
+    let rest: Vec<&PlannedEvent> = rest
+        .iter()
+        .filter(|e| !matches!(e, PlannedEvent::Sleep { .. }))
+        .collect();
     let Some(PlannedEvent::MouseDown { button }) = rest.first() else {
         return false;
     };

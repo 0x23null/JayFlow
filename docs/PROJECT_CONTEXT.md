@@ -149,3 +149,19 @@ This is not a proof of modern Notepad, JayFlow overlay UX, DPAPI, or model
 planning; their integration tests are still required.
 
 **Native milestone, 26 Dec 2026 ICT:** Maintainer reported opening Notepad and entering text successfully using v0.2.3, with no issue noticed. This is a user-reported end-to-end success for a single task, not an automated CI result or proof of every acceptance criterion. Preserve issue #3 until scoped mode, Guide, Stop, consent reuse and broader multi-step scenarios are verified.
+
+## Computer-use core slice, 28 Dec 2026
+Maintainer handed main-dev to Muse (direct PR/merge authority) and named the
+core problem: computer use quality, concretely drawing in Paint. Audit found
+three starvation points, fixed in this slice: (1) a `drag` line planned as a
+teleport — move, down, one jump, up in a single input batch — which canvas
+apps can sample as no stroke at all; drags now interpolate into paced steps
+(<=18 global points, 8 ms apart, dwell at both ends) and clicks hold 35 ms
+(double-click gap 90 ms), in the vendored core planner, with background-mode
+click detection ignoring the pacing sleeps. (2) Task budget was the brain
+default 10 Drive turns / 120 s / 600 output tokens; JayFlow sessions now set
+25 turns / 300 s / 1200 tokens. (3) Frames were 1280px JPEG 70; sessions now
+request 1600px JPEG 82 so small toolbars stay readable. Stop/takeover and the
+safety gate are unchanged. Verified offline by planner regression tests
+(interpolated path, step bound, exact endpoints, short drag stays short);
+real-Windows Paint drawing with a live model remains the deciding test.

@@ -588,7 +588,13 @@ fn real(
             .create_new(true)
             .open(&config)
             .map_err(|e| e.to_string())?;
-        f.write_all(b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_seconds = 120.0\n").map_err(|e|e.to_string())?;
+        // Computer-use budget: the brain defaults (10 Drive turns, 120 s,
+        // 600 output tokens, 1280px JPEG-70 frames) starve multi-step tasks
+        // such as drawing in Paint — open, pick tool/color, several strokes,
+        // look, fix. Give the loop room to finish and frames the model can
+        // actually read small toolbars from; Stop/takeover still end a run
+        // immediately.
+        f.write_all(b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_turns = 25\nmax_seconds = 300.0\nmax_tokens = 1200\nmax_edge = 1600\njpeg_quality = 82\n").map_err(|e|e.to_string())?;
         drop(f);
         let mut cmd = brain::command(&python, addr, &token);
         for (k, _) in std::env::vars_os() {
@@ -747,7 +753,7 @@ fn real(
         mode: s.mode,
         private: target.map(|_| s.target.trim().into()),
         fake: false,
-        seconds: 120,
+        seconds: 300,
         yes: false,
         show_password_managers: false,
     };
