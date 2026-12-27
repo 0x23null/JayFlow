@@ -213,6 +213,7 @@ pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> 
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a, &real.stops))),
         owner_token: None,
             confirm: None,
+            auto_confirm_safe: false,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }

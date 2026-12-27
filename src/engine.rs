@@ -208,6 +208,8 @@ pub struct Settings {
     pub drive_approved: bool,
     /// Action speed dial: 0 deliberate, 1 balanced, 2 fast (frame/token budget).
     pub speed: u8,
+    /// Auto-enter safe press return/space (default on).
+    pub auto_confirm_safe: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -226,6 +228,7 @@ impl Default for Settings {
             mode: Mode::Drive,
             drive_approved: false,
             speed: 1,
+            auto_confirm_safe: true,
         }
     }
 }
@@ -358,7 +361,7 @@ fn interaction_prompt(prefix: &str, original: &str, background: bool) -> String 
         ""
     };
     format!(
-        "{prefix}{lane}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Hybrid chunking (MiniSkydive evidence: closed loop beats blind chains): chunk ONLY deterministic sequences whose outcome does not depend on the screen (click known field, type, wait); for uncertain GUI steps do ONE action then look at the fresh screenshot. Never chain blind clicks through menus/dialogs you have not seen yet. Never press return or space when the focused element is unknown: click the visible button/control explicitly instead, so no safety confirmation is triggered. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. Editing: preserve unrelated content, verify the exact selection before typing, never select all unless the user asked for full replacement. Save flow is deterministic, follow exactly: 1) click inside the app window first so it has foreground focus; 2) press ctrl+s; 3) end turn, wait fresh screenshot of the save dialog; 4) click the filename field explicitly; 5) type only the filename; 6) click the Save button explicitly (never blind Enter); 7) verify dialog closed and the window title shows the filename, then finish immediately. Never repeat a completed save: if the title already shows the requested filename, the goal is done, stop. Completion detection: after any action, check whether the goal state is already visible; if yes finish instead of acting again. If focus reports WrongProcess repeatedly, click the target app window/title bar to refocus before any typing; never type while focus is WrongProcess. If the same action/dialog repeats 3 times without state change, stop repeating: replan from the fresh screenshot with a different control or approach. Reflector gate before finishing (strict, no rubber-stamp): state task_completed=true only if the requested change is VISIBLY present in the latest screenshot; if you have not seen it happen, task_completed=false and continue or say plainly what is unverified. An acknowledged action is only a receipt, not proof. Overlay ink verbs ellipse CX CY RX RY, label X Y text, caption text, clear draw capture-excluded annotations (zero clicks, auto-expire); absent ink in screenshots is never a reason to retry. If your actions start repeating in a cycle, reflect and switch strategy instead of repeating. If an action is refused or the screen does not change as expected, do not repeat the identical action: pick a different point, control, or approach from the fresh screenshot. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 700 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, wait for the user decision; if denied, choose an explicit visible click instead of the blind key. Interact like a human through the visible UI: click the site's own search field, type the query, pick the visible result. Do not use URL tricks, query-string deep links, or address-bar search shortcuts unless the user gave a direct link or the visible UI path already failed. Original request: {original}"
+        "{prefix}{lane}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Hybrid chunking (MiniSkydive evidence: closed loop beats blind chains): chunk ONLY deterministic sequences whose outcome does not depend on the screen (click known field, type, wait); for uncertain GUI steps do ONE action then look at the fresh screenshot. Never chain blind clicks through menus/dialogs you have not seen yet. Start-menu search flow: press win, wait 800, type the app name, wait 800, then press return (auto-enter may approve it); if typing is refused off_target_window, click the Start search box explicitly to focus it before typing again, never type blind. Never press return or space when the focused element is unknown: click the visible button/control explicitly instead, so no safety confirmation is triggered. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. Editing: preserve unrelated content, verify the exact selection before typing, never select all unless the user asked for full replacement. Save flow is deterministic, follow exactly: 1) click inside the app window first so it has foreground focus; 2) press ctrl+s; 3) end turn, wait fresh screenshot of the save dialog; 4) click the filename field explicitly; 5) type only the filename; 6) click the Save button explicitly (never blind Enter); 7) verify dialog closed and the window title shows the filename, then finish immediately. Never repeat a completed save: if the title already shows the requested filename, the goal is done, stop. Completion detection: after any action, check whether the goal state is already visible; if yes finish instead of acting again. If focus reports WrongProcess repeatedly, click the target app window/title bar to refocus before any typing; never type while focus is WrongProcess. If the same action/dialog repeats 3 times without state change, stop repeating: replan from the fresh screenshot with a different control or approach. Reflector gate before finishing (strict, no rubber-stamp): state task_completed=true only if the requested change is VISIBLY present in the latest screenshot; if you have not seen it happen, task_completed=false and continue or say plainly what is unverified. An acknowledged action is only a receipt, not proof. Overlay ink verbs ellipse CX CY RX RY, label X Y text, caption text, clear draw capture-excluded annotations (zero clicks, auto-expire); absent ink in screenshots is never a reason to retry. If your actions start repeating in a cycle, reflect and switch strategy instead of repeating. If an action is refused or the screen does not change as expected, do not repeat the identical action: pick a different point, control, or approach from the fresh screenshot. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 700 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, wait for the user decision; if denied, choose an explicit visible click instead of the blind key. Interact like a human through the visible UI: click the site's own search field, type the query, pick the visible result. Do not use URL tricks, query-string deep links, or address-bar search shortcuts unless the user gave a direct link or the visible UI path already failed. Original request: {original}"
     )
 }
 /// Apps JayFlow can reuse deterministically: if the request names one and a
@@ -856,7 +859,12 @@ fn real(
             {
                 return false;
             }
-            let wait = Duration::from_secs_f64(countdown_s.clamp(3.0, 30.0));
+            let cap = if summary.starts_with("press return") || summary.starts_with("press space") {
+                8.0
+            } else {
+                30.0
+            };
+            let wait = Duration::from_secs_f64(countdown_s.clamp(3.0, cap));
             let deadline = Instant::now() + wait;
             loop {
                 if co2.load(Ordering::SeqCst) {
@@ -878,6 +886,7 @@ fn real(
         user_events: hook,
         consent: Some(consent),
         confirm: Some(confirm_hook),
+        auto_confirm_safe: s.auto_confirm_safe,
         owner_token: Some(token),
     };
     let _ = tx.send(Event::Status("Waiting for capture permission".into()));

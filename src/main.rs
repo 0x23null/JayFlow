@@ -993,6 +993,7 @@ impl App {
                             ui.selectable_value(&mut self.settings.speed, v, name);
                         }
                     });
+                ui.checkbox(&mut self.settings.auto_confirm_safe, "Tự Enter cho hành động an toàn (tìm kiếm, hộp thoại)");
                 ui.label(Rich::new("Model ID").size(12.).color(MUTED));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings.model)
