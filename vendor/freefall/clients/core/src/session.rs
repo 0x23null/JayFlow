@@ -197,6 +197,37 @@ fn frame_diff_ratio(a: &[u8], b: &[u8]) -> f64 {
     diff as f64 / total.max(1) as f64
 }
 
+
+/// Frame reuse gate (Paint flower 28 Dec: reuse skipped re-upload x100+,
+/// thin ink diff <1.5% blinded the model to its own drawing). Reuse is
+/// only for a truly idle screen: never after executed actions, never in
+/// a drawing task, never when a fresh frame was forced.
+fn frame_reuse_allowed(actions_since_frame: u64, drawing_task: bool, force_fresh: bool) -> bool {
+    actions_since_frame == 0 && !drawing_task && !force_fresh
+}
+
+/// Palette sweep: many clicks along one toolbar row at varying x means
+/// the model is hunting colors/tools one click at a time (flower run:
+/// ~40 clicks at y=84). Pick once, then draw.
+fn palette_sweep(clicks: &[(i64, i64)]) -> bool {
+    let Some(&(_, y)) = clicks.last() else { return false };
+    let mut xs: Vec<i64> = clicks.iter().rev().take(10)
+        .filter(|(_, cy)| (cy - y).abs() <= 6).map(|(x, _)| *x).collect();
+    xs.sort_unstable(); xs.dedup();
+    xs.len() >= 6
+}
+
+/// Cycle escalation: 1st refusal feedback, 2nd-3rd force fresh frame +
+/// explicit replan/finish, 4th stop with honest partial instead of
+/// spinning for 100+ commands.
+fn cycle_escalation(streak: u32) -> u8 {
+    match streak { 0 | 1 => 0, 2 | 3 => 1, _ => 2 }
+}
+
+fn is_drawing_line(line: &str) -> bool {
+    matches!(lines::parse(line), Ok(lines::Line::Drag { .. } | lines::Line::Hold { .. }))
+}
+
 /// Overlay ink verbs (MiniSkydive prompts.py): zero OS clicks, TTL 2-20s.
 /// Returns (verb, rest) for ellipse/label/caption/clear lines.
 fn ink_verb(line: &str) -> Option<(&str, &str)> {
@@ -291,6 +322,12 @@ pub struct Client<T: Transport> {
     last_frame_jpeg: Vec<u8>,
     last_frame_at: Option<Instant>,
     results_at_last_frame: usize,
+    actions_executed: u64,
+    actions_at_last_frame: u64,
+    drawing_task: bool,
+    force_fresh_frame: bool,
+    cycle_streak: u32,
+    palette_clicks: VecDeque<(i64, i64)>,
     last_cmd_line: String,
     same_cmd_streak: u32,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
@@ -344,6 +381,12 @@ impl<T: Transport> Client<T> {
             last_frame_jpeg: Vec::new(),
             last_frame_at: None,
             results_at_last_frame: 0,
+            actions_executed: 0,
+            actions_at_last_frame: 0,
+            drawing_task: false,
+            force_fresh_frame: false,
+            cycle_streak: 0,
+            palette_clicks: VecDeque::new(),
             last_cmd_line: String::new(),
             same_cmd_streak: 0,
             refusals: Vec::new(),
@@ -514,6 +557,11 @@ impl<T: Transport> Client<T> {
         // action since last frame => brain already has this exact frame;
         // skip re-upload. Any fresh action forces a real frame.
         if self.last_frame_jpeg.len() > 65536
+            && frame_reuse_allowed(
+                self.actions_executed - self.actions_at_last_frame,
+                self.drawing_task,
+                self.force_fresh_frame,
+            )
             && self.results.len() == self.results_at_last_frame
             && self.last_frame_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
             && frame_diff_ratio(&self.last_frame_jpeg, &frame.jpeg) < 0.015
@@ -524,6 +572,8 @@ impl<T: Transport> Client<T> {
         self.last_frame_jpeg = frame.jpeg.clone();
         self.last_frame_at = Some(Instant::now());
         self.results_at_last_frame = self.results.len();
+        self.actions_at_last_frame = self.actions_executed;
+        self.force_fresh_frame = false;
         // Send genuine foreground focus before the frame can cause the brain
         // to plan. The existing brain safety gate rejects missing/stale focus;
         // it must see an OS-derived report, not a guessed model target.
@@ -793,6 +843,29 @@ impl<T: Transport> Client<T> {
             self.last_cmd_line = c.line.clone();
             self.same_cmd_streak = 1;
         }
+        if !matches!(lines::parse(&c.line), Ok(lines::Line::Wait { .. })) {
+            self.actions_executed += 1;
+        }
+        if is_drawing_line(&c.line) {
+            self.drawing_task = true;
+        }
+        if let Ok(lines::Line::Click { x, y, .. }) = lines::parse(&c.line) {
+            self.palette_clicks.push_back((x, y));
+            while self.palette_clicks.len() > 12 { self.palette_clicks.pop_front(); }
+            let clicks: Vec<(i64, i64)> = self.palette_clicks.iter().copied().collect();
+            if palette_sweep(&clicks) {
+                self.palette_clicks.clear();
+                self.force_fresh_frame = true;
+                self.log.push(format!("palette sweep: refusing row-hunting click {}", without_typed_text(&c.line)));
+                return CommandResult {
+                    cmd_id: c.cmd_id.clone(), ok: true, at: self.now(), error: None,
+                    observed: Some(json!({
+                        "via": "palette-sweep",
+                        "hint": "you are clicking along the toolbar/palette row repeatedly; pick the color/tool ONCE from the fresh screenshot, then draw on the canvas; do not sweep the palette",
+                    })),
+                };
+            }
+        }
         // Cycle detection length 1-3 (MiniSkydive): ABAB spinning is a
         // loop even when no single command repeats 4x consecutively.
         self.sig_history.push_back(action_signature(&c.line));
@@ -801,17 +874,35 @@ impl<T: Transport> Client<T> {
         if self.same_cmd_streak < 4
             && !matches!(lines::parse(&c.line), Ok(Line::Wait { .. }))
             && detect_cycle(&sigs).is_some()
-            && self.cycle_refusals < MAX_RECOVERIES
         {
             self.cycle_refusals += 1;
-            self.log.push(format!("cycle breaker: refusing cyclic repeat of {}", without_typed_text(&c.line)));
+            self.cycle_streak += 1;
+            let level = cycle_escalation(self.cycle_streak);
+            self.log.push(format!("cycle breaker: refusing cyclic repeat #{} of {}", self.cycle_streak, without_typed_text(&c.line)));
+            if level == 2 {
+                self.log.push("cycle breaker: stopping task with honest partial after repeated cycle".into());
+                return CommandResult {
+                    cmd_id: c.cmd_id.clone(), ok: false, at: self.now(),
+                    error: Some("cycle_breaker: repeated action cycle persisted after replan prompts; stopping with partial progress instead of spinning".into()),
+                    observed: None,
+                };
+            }
+            if level == 1 {
+                self.force_fresh_frame = true;
+                self.last_frame_jpeg.clear();
+            }
+            let hint = if level == 1 {
+                "STOP repeating: a fresh screenshot is forced next. Replan explicitly from it: either the goal is already visibly achieved and you finish now, or you choose a DIFFERENT control/point/strategy. Repeating this cycle again will stop the task with partial progress."
+            } else {
+                "your recent actions form a repeating cycle; reflect: verify whether the goal is already achieved and finish if so, otherwise switch strategy/control instead of repeating"
+            };
             return CommandResult {
                 cmd_id: c.cmd_id.clone(), ok: true, at: self.now(), error: None,
-                observed: Some(json!({
-                    "via": "cycle-breaker",
-                    "hint": "your recent actions form a repeating cycle; reflect: verify whether the goal is already achieved and finish if so, otherwise switch strategy/control instead of repeating",
-                })),
+                observed: Some(json!({ "via": "cycle-breaker", "hint": hint })),
             };
+        }
+        if !matches!(lines::parse(&c.line), Ok(Line::Wait { .. })) {
+            self.cycle_streak = 0;
         }
         if self.same_cmd_streak >= 4 {
             // Loop breaker (Paint save 28 Dec: file saved, agent kept
@@ -822,6 +913,7 @@ impl<T: Transport> Client<T> {
                 self.same_cmd_streak,
                 without_typed_text(&c.line)
             ));
+            self.force_fresh_frame = true;
             return CommandResult {
                 cmd_id: c.cmd_id.clone(),
                 ok: true,
@@ -1350,6 +1442,25 @@ mod tests {
         assert_eq!(detect_cycle(&v(&["click 1 2", "press ctrl+s", "click 1 2", "press ctrl+s"])), Some(2));
         assert_eq!(detect_cycle(&v(&["a", "b", "c", "a", "b", "c"])), Some(3));
         assert_eq!(detect_cycle(&v(&["a", "b", "c", "d"])), None);
+    }
+    #[test]
+    fn flower_loop_guards() {
+        // Frame reuse: never after actions, drawing, or forced fresh.
+        assert!(frame_reuse_allowed(0, false, false));
+        assert!(!frame_reuse_allowed(1, false, false));
+        assert!(!frame_reuse_allowed(0, true, false));
+        assert!(!frame_reuse_allowed(0, false, true));
+        assert!(is_drawing_line("drag 960 410 960 604"));
+        assert!(!is_drawing_line("click 960 540"));
+        // Palette sweep y=84 varying x (flower run).
+        let sweep: Vec<(i64,i64)> = (0..8).map(|i| (864 + i * 35, 84)).collect();
+        assert!(palette_sweep(&sweep));
+        assert!(!palette_sweep(&[(864,84),(899,84),(960,540)]));
+        // Escalation: feedback, replan, stop.
+        assert_eq!(cycle_escalation(1), 0);
+        assert_eq!(cycle_escalation(2), 1);
+        assert_eq!(cycle_escalation(3), 1);
+        assert_eq!(cycle_escalation(4), 2);
     }
     #[test]
     fn frame_diff_and_ink_verbs() {
