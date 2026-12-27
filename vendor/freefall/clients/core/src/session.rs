@@ -139,6 +139,8 @@ const MAX_RECOVERIES: u32 = 6;
 /// (secure field, consent, user stop, mode gate) are never recoverable.
 fn recoverable(error: &str) -> bool {
     error == "no_frame_mapping"
+        || error.starts_with("unknown_element")
+        || error.starts_with("stale_element")
         || error.starts_with("off_target_window")
         || error.starts_with("bad_command:")
             && !error.contains("stopped by the user")
@@ -203,6 +205,10 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// GUI review hook for confirm.request (summary, countdown_s) -> approved.
+    /// None: headless policy (deny unless Approve). A denied/timed-out review
+    /// is logged; guidance tells the model to click explicitly instead.
+    confirm_hook: Option<Box<dyn FnMut(&str, f64) -> bool + Send>>,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -249,6 +255,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_hook: None,
             clicked: None,
             secure_focus: false,
             last_desktop_focus: None,
@@ -564,7 +571,15 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                // Timed review pause: a GUI hook asks the user (approve /
+                // deny / countdown timeout). Headless keeps deny-by-default.
+                // Chess run 28 Dec: auto-deny of "press return (focused
+                // element unknown)" killed the task with no user chance.
+                let approved = !self.stopped
+                    && match self.confirm_hook.as_mut() {
+                        Some(hook) => hook(&without_typed_text(&r.summary), r.countdown_s),
+                        None => self.cfg.confirm == ConfirmPolicy::Approve,
+                    };
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -871,6 +886,9 @@ impl<T: Transport> Client<T> {
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
     }
+    pub fn set_confirm_hook(&mut self, hook: Box<dyn FnMut(&str, f64) -> bool + Send>) {
+        self.confirm_hook = Some(hook);
+    }
 
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
@@ -1103,5 +1121,7 @@ mod tests {
         assert!(!recoverable("bad_command: stopped by the user"));
         assert!(!recoverable("secure_field"));
         assert!(!recoverable("consent_denied"));
+        assert!(recoverable("unknown_element: #3"));
+        assert!(!recoverable("no_target_app"));
     }
 }

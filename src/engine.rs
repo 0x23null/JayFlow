@@ -206,6 +206,8 @@ pub struct Settings {
     pub demo: bool,
     pub mode: Mode,
     pub drive_approved: bool,
+    /// Action speed dial: 0 deliberate, 1 balanced, 2 fast (frame/token budget).
+    pub speed: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -223,6 +225,7 @@ impl Default for Settings {
             demo: !cfg!(windows),
             mode: Mode::Drive,
             drive_approved: false,
+            speed: 1,
         }
     }
 }
@@ -355,7 +358,7 @@ fn interaction_prompt(prefix: &str, original: &str, background: bool) -> String 
         ""
     };
     format!(
-        "{prefix}{lane}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Work efficiently: batch as many safe actions into one turn as the action limits allow instead of ending a turn after one small action. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. Editing: preserve unrelated content, verify the exact selection before typing, never select all unless the user asked for full replacement. Save/file dialogs: after opening one, end the turn and wait for a fresh screenshot showing the dialog and its filename field focused before typing the name; press Enter or click Save only after that fresh focus evidence, never in the same batch as the shortcut that opened the dialog; if focus is reported for a different process, stop and re-check instead of pressing keys. Completion: an acknowledged action is only a receipt, not proof the goal is done; before finishing, verify the visible end state matches the request, and if you cannot verify it, say so plainly. If an action is refused or the screen does not change as expected, do not repeat the identical action: pick a different point, control, or approach from the fresh screenshot. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 700 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, do not retry or find another way around it. Never assume unknown focus. Original request: {original}"
+        "{prefix}{lane}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Work efficiently: chunk 3-5 predictable actions into one turn (click field, type, click button) instead of one action per turn; only end a turn early when the next step depends on seeing the result. Never press return or space when the focused element is unknown: click the visible button/control explicitly instead, so no safety confirmation is triggered. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. Editing: preserve unrelated content, verify the exact selection before typing, never select all unless the user asked for full replacement. Save/file dialogs: after opening one, end the turn and wait for a fresh screenshot showing the dialog and its filename field focused before typing the name; press Enter or click Save only after that fresh focus evidence, never in the same batch as the shortcut that opened the dialog; if focus is reported for a different process, stop and re-check instead of pressing keys. Completion: an acknowledged action is only a receipt, not proof the goal is done; before finishing, verify the visible end state matches the request, and if you cannot verify it, say so plainly. If an action is refused or the screen does not change as expected, do not repeat the identical action: pick a different point, control, or approach from the fresh screenshot. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 700 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, wait for the user decision; if denied, choose an explicit visible click instead of the blind key. Never assume unknown focus. Original request: {original}"
     )
 }
 /// Apps JayFlow can reuse deterministically: if the request names one and a
@@ -446,6 +449,13 @@ pub enum Event {
     Consent {
         question: String,
         answer: Sender<ConsentChoice>,
+    },
+    /// Timed review pause before a risky action (AYDesign/Skydive spec):
+    /// user approves/denies in the bubble; timeout or Stop denies.
+    Confirm {
+        summary: String,
+        countdown_s: f64,
+        answer: Sender<bool>,
     },
     Finished(Result<(), String>),
 }
@@ -655,7 +665,12 @@ fn real(
         // look, fix. Give the loop room to finish and frames the model can
         // actually read small toolbars from; Stop/takeover still end a run
         // immediately.
-        f.write_all(b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_turns = 40\nmax_seconds = 300.0\nmax_tokens = 700\nmax_edge = 1280\njpeg_quality = 74\n").map_err(|e|e.to_string())?;
+        let (max_tokens, max_edge, jpeg_quality) = match s.speed {
+            0 => (900, 1440, 80),
+            2 => (550, 1024, 66),
+            _ => (700, 1280, 74),
+        };
+        f.write_all(format!("confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_turns = 40\nmax_seconds = 300.0\nmax_tokens = {max_tokens}\nmax_edge = {max_edge}\njpeg_quality = {jpeg_quality}\n").as_bytes()).map_err(|e|e.to_string())?;
         drop(f);
         let mut cmd = brain::command(&python, addr, &token);
         for (k, _) in std::env::vars_os() {
@@ -818,10 +833,43 @@ fn real(
         yes: false,
         show_password_managers: false,
     };
+    let ctx2 = tx.clone();
+    let co2 = cancel.clone();
+    let confirm_hook: Box<dyn FnMut(&str, f64) -> bool + Send> =
+        Box::new(move |summary: &str, countdown_s: f64| {
+            let (answer, reply) = mpsc::channel::<bool>();
+            if ctx2
+                .send(Event::Confirm {
+                    summary: summary.to_string(),
+                    countdown_s,
+                    answer,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            let wait = Duration::from_secs_f64(countdown_s.clamp(3.0, 30.0));
+            let deadline = Instant::now() + wait;
+            loop {
+                if co2.load(Ordering::SeqCst) {
+                    return false;
+                }
+                match reply.recv_timeout(Duration::from_millis(50)) {
+                    Ok(v) => return v && !co2.load(Ordering::SeqCst),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return false,
+                }
+            }
+        });
     let hooks = RunHooks {
         target: target.unwrap_or(runner::FAKE_TARGET),
         user_events: hook,
         consent: Some(consent),
+        confirm: Some(confirm_hook),
         owner_token: Some(token),
     };
     let _ = tx.send(Event::Status("Waiting for capture permission".into()));
@@ -900,9 +948,9 @@ mod tests {
         assert!(prompt.contains("Never batch type followed by press return or press space"));
         assert!(prompt.contains("even a completed type line"));
         assert!(prompt.contains("wait 700 as the final line"));
-        assert!(prompt.contains("do not retry or find another way around it"));
+        assert!(prompt.contains("click the visible button/control explicitly"));
         assert!(prompt.contains("never launch a second instance"));
-        assert!(prompt.contains("batch as many safe actions into one turn"));
+        assert!(prompt.contains("chunk 3-5 predictable actions into one turn"));
         assert!(prompt.contains("apply only to text fields"));
         assert!(prompt.contains("Save/file dialogs"));
         assert!(prompt.contains("only a receipt, not proof"));

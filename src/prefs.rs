@@ -16,6 +16,11 @@ struct Preferences {
     mode: String,
     #[serde(default)]
     target: String,
+    #[serde(default = "default_speed")]
+    speed: u8,
+}
+fn default_speed() -> u8 {
+    1
 }
 /// Atomic write: tmp file + rename, so a crash mid-save cannot truncate
 /// settings (Anti #26 core). Rename replaces on Windows via std.
@@ -49,6 +54,7 @@ pub fn load() -> (Settings, bool) {
                     s.fast_model = p.fast_model;
                     s.base_url = p.base_url;
                     s.target = p.target;
+                    s.speed = p.speed.min(2);
                     s.mode = match p.mode.as_str() {
                         "guide" => freefall_client_core::protocol::Mode::Guide,
                         "background" => freefall_client_core::protocol::Mode::Background,
@@ -80,6 +86,7 @@ pub fn save(s: &Settings, top: bool) -> Result<(), String> {
             _ => "drive".into(),
         },
         target: s.target.clone(),
+        speed: s.speed,
     };
     let raw = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
     write_atomic(&dir()?.join("preferences.json"), &raw)?;

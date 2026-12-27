@@ -215,6 +215,8 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Timed review hook for confirm.request; None = headless deny.
+    pub confirm: Option<Box<dyn FnMut(&str, f64) -> bool + Send>>,
 }
 
 impl RunHooks {
@@ -226,6 +228,7 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            confirm: None,
         }
     }
 }
@@ -324,6 +327,9 @@ pub fn run_with_gui_consent(
     let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(hook) = hooks.confirm {
+        c.set_confirm_hook(hook);
+    }
     let created = c.start(Duration::from_secs(5))?;
     // The Windows Start menu check shows its stdout: only the missing key
     // hint, nothing else, and like any bare launch it sends no frame.
