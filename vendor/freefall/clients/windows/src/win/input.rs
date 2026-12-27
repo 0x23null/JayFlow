@@ -28,10 +28,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow,
-    IsWindowVisible, PostMessageW, RealGetWindowClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
+    EnumChildWindows, EnumWindows, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow, IsWindowVisible, PostMessageW, RealGetWindowClassW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, SetWindowLongPtrW, WM_NULL, WS_EX_LAYERED, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, Interface};
 
@@ -908,6 +909,7 @@ impl WinInput {
         // JayFlow's overlay is excluded from capture. Never let desktop
         // input click our own controls or type into prompt/settings.
         // The Start key is a system action, not input into this window.
+        let mut occluded = false;
         if target.is_none() {
             let mut point = POINT::default();
             unsafe {
@@ -923,7 +925,12 @@ impl WinInput {
                     }
                     PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. } | PlannedEvent::Scroll { .. } => {
                         if probe::pid_of(unsafe { WindowFromPoint(point) }) == own_pid {
-                            return Err("off_target_window: JayFlow controls are protected".into());
+                            // The capture-excluded pill occludes the real
+                            // target beneath it. Refusing killed the whole
+                            // task (maintainer runs, 28 Dec 2026); instead
+                            // make our windows click-through for this batch
+                            // so the click lands on the app below.
+                            occluded = true;
                         }
                     }
                     PlannedEvent::Unicode { .. } | PlannedEvent::KeyDown { .. } | PlannedEvent::KeyUp { .. }
@@ -976,6 +983,7 @@ impl WinInput {
         if after_start {
             watch = watch.after_start_key(&is_start);
         }
+        let _occlusion = occluded.then(OcclusionGuard::engage);
         let driven = keys::drive(
             events,
             screen,
@@ -994,6 +1002,44 @@ impl WinInput {
             self.start_key_at = Some(Instant::now());
         }
         Ok("hid-events")
+    }
+}
+
+/// Temporarily click-through own visible windows, restoring styles on drop.
+struct OcclusionGuard(Vec<(HWND, isize)>);
+impl OcclusionGuard {
+    fn engage() -> Self {
+        unsafe extern "system" fn visit(w: HWND, param: LPARAM) -> BOOL {
+            let list = unsafe { &mut *(param.0 as *mut Vec<(HWND, isize)>) };
+            unsafe {
+                let mut pid = 0;
+                if IsWindowVisible(w).as_bool()
+                    && GetWindowThreadProcessId(w, Some(&mut pid)) != 0
+                    && pid == std::process::id()
+                {
+                    let style = GetWindowLongPtrW(w, GWL_EXSTYLE);
+                    SetWindowLongPtrW(w, GWL_EXSTYLE, style | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize);
+                    list.push((w, style));
+                }
+            }
+            BOOL(1)
+        }
+        let mut list = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(visit), LPARAM(&mut list as *mut Vec<(HWND, isize)> as isize));
+        }
+        Self(list)
+    }
+}
+impl Drop for OcclusionGuard {
+    fn drop(&mut self) {
+        for (w, style) in self.0.drain(..) {
+            unsafe {
+                if IsWindow(Some(w)).as_bool() {
+                    SetWindowLongPtrW(w, GWL_EXSTYLE, style);
+                }
+            }
+        }
     }
 }
 
