@@ -566,6 +566,9 @@ impl App {
             ui.label(
                 Rich::new(if self.settings.mode == Mode::Guide {
                     "Xem và giải thích màn hình, không tự thao tác."
+                } else if self.settings.key.is_empty() && self.settings.provider.key_env().is_some()
+                {
+                    "Chưa kết nối AI · bấm ⚙ để nhập key một lần."
                 } else {
                     "Cho phép điều khiển chuột và bàn phím sau khi bạn xác nhận."
                 })
@@ -853,6 +856,30 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.drain();
+        if !self.smoke {
+            match windows_ui::tray_poll() {
+                Some(windows_ui::TrayCmd::Toggle) => {
+                    self.collapsed = !self.collapsed;
+                    self.focus_prompt = !self.collapsed;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Some(windows_ui::TrayCmd::Settings) => {
+                    self.collapsed = false;
+                    self.page = Page::Settings;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Some(windows_ui::TrayCmd::Quit) => {
+                    if self.busy() {
+                        self.closing = true;
+                        self.stop();
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                None => {}
+            }
+        }
         if self.hotkey.as_ref().is_some_and(|h| h.triggered()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -900,7 +927,7 @@ impl App {
         let width = if self.collapsed {
             if bubble { 390. } else { 198. }
         } else {
-            610.
+            560.
         };
         let height = if self.collapsed {
             if bubble { 190. } else { 58. }
@@ -1076,7 +1103,7 @@ impl App {
                             self.page = Page::Home;
                         }
                         if ui
-                            .add_enabled(!busy, egui::Button::new("Cài đặt").small())
+                            .add_enabled(!busy, egui::Button::new("⚙").small())
                             .clicked()
                         {
                             self.page = if self.page == Page::Home {

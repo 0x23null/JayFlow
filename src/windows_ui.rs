@@ -558,3 +558,145 @@ pub fn virtual_cursor_hide() {
 }
 #[cfg(not(windows))]
 pub fn virtual_cursor_hide() {}
+
+/// Minimal tray icon: show/hide pill, settings, quit. Jay's stack and
+/// Skydive both keep a taskbar/menu-bar presence; shortcut-only leaves no
+/// discoverable way back when the pill is hidden behind other windows.
+/// Native Shell_NotifyIconW on its own thread; commands reach the egui app
+/// through a channel polled each frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrayCmd {
+    Toggle,
+    Settings,
+    Quit,
+}
+#[cfg(windows)]
+mod tray {
+    use super::TrayCmd;
+    use std::sync::{OnceLock, mpsc};
+    pub fn start() -> &'static std::sync::Mutex<mpsc::Receiver<TrayCmd>> {
+        static RX: OnceLock<std::sync::Mutex<mpsc::Receiver<TrayCmd>>> = OnceLock::new();
+        RX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || run(tx));
+            std::sync::Mutex::new(rx)
+        })
+    }
+    fn run(tx: mpsc::Sender<TrayCmd>) {
+        use windows_sys::Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            UI::{
+                Shell::{
+                    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                    Shell_NotifyIconW,
+                },
+                WindowsAndMessaging::{
+                    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+                    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW,
+                    MF_STRING, MSG, RegisterClassW, TPM_RETURNCMD, TrackPopupMenu,
+                    TranslateMessage, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+                },
+            },
+        };
+        const TRAY_MSG: u32 = WM_APP + 71;
+        static TX: OnceLock<mpsc::Sender<TrayCmd>> = OnceLock::new();
+        let _ = TX.set(tx);
+        unsafe extern "system" fn proc(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe {
+                if m == WM_APP + 71 {
+                    let send = |c: TrayCmd| {
+                        if let Some(tx) = TX.get() {
+                            let _ = tx.send(c);
+                        }
+                    };
+                    match lp as u32 {
+                        WM_LBUTTONUP => send(TrayCmd::Toggle),
+                        WM_RBUTTONUP => {
+                            let menu = CreatePopupMenu();
+                            let items: [(usize, &str); 3] =
+                                [(1, "Hiện / ẩn JayFlow"), (2, "Cài đặt"), (3, "Thoát")];
+                            for (id, label) in items {
+                                let text: Vec<u16> = label.encode_utf16().chain([0]).collect();
+                                AppendMenuW(menu, MF_STRING, id, text.as_ptr());
+                            }
+                            let mut pt = windows_sys::Win32::Foundation::POINT::default();
+                            GetCursorPos(&mut pt);
+                            let cmd = TrackPopupMenu(
+                                menu,
+                                TPM_RETURNCMD,
+                                pt.x,
+                                pt.y,
+                                0,
+                                w,
+                                std::ptr::null(),
+                            );
+                            DestroyMenu(menu);
+                            match cmd {
+                                1 => send(TrayCmd::Toggle),
+                                2 => send(TrayCmd::Settings),
+                                3 => send(TrayCmd::Quit),
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    return 0;
+                }
+                DefWindowProcW(w, m, wp, lp)
+            }
+        }
+        unsafe {
+            let class: Vec<u16> = "JayFlowTray".encode_utf16().chain([0]).collect();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let w = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if w.is_null() {
+                return;
+            }
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: w,
+                uID: 71,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: TRAY_MSG,
+                hIcon: LoadIconW(std::ptr::null_mut(), IDI_APPLICATION),
+                ..Default::default()
+            };
+            for (i, c) in "JayFlow".encode_utf16().enumerate() {
+                data.szTip[i] = c;
+            }
+            Shell_NotifyIconW(NIM_ADD, &data);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
+}
+#[cfg(windows)]
+pub fn tray_poll() -> Option<TrayCmd> {
+    tray::start().lock().ok()?.try_recv().ok()
+}
+#[cfg(not(windows))]
+pub fn tray_poll() -> Option<TrayCmd> {
+    None
+}
