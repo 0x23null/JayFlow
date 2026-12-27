@@ -165,3 +165,17 @@ request 1600px JPEG 82 so small toolbars stay readable. Stop/takeover and the
 safety gate are unchanged. Verified offline by planner regression tests
 (interpolated path, step bound, exact endpoints, short drag stays short);
 real-Windows Paint drawing with a live model remains the deciding test.
+
+## Click-through overlay, 28 Dec 2026
+First maintainer run of the core-slice EXE (DeepSeek 1214 via XAI247): 10
+commands acknowledged ok, the 11th refused `off_target_window: JayFlow
+controls are protected`, and the brain stopped the task. Cause: the pill is
+capture-excluded (invisible to the model) but physically occludes the
+top-center of the screen, so a click/stroke aimed under it hits JayFlow
+itself. Fix: while a task runs with the pill collapsed, the overlay window
+is click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT`), so input lands on
+the target app; expanding via Ctrl+Shift+Space, a consent question, or
+Settings turns it off so Stop/answers stay clickable, and Esc twice remains
+the native stop. Pill label while busy now says "Esc×2 để dừng". Needs
+real-Windows confirmation that the layered style does not disturb egui
+rendering or the hotkey-expand path.
