@@ -134,6 +134,16 @@ fn leaves_field_then_types(line: &Line) -> bool {
 }
 
 const KEEP_FRAMES: usize = 16;
+const MAX_RECOVERIES: u32 = 6;
+/// Refusals the model can recover from with a fresh frame. Safety stops
+/// (secure field, consent, user stop, mode gate) are never recoverable.
+fn recoverable(error: &str) -> bool {
+    error == "no_frame_mapping"
+        || error.starts_with("off_target_window")
+        || error.starts_with("bad_command:")
+            && !error.contains("stopped by the user")
+            && !error.contains("nothing is posted")
+}
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
@@ -176,6 +186,7 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    recoveries: u32,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
@@ -227,6 +238,7 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            recoveries: 0,
             guard,
             tables: VecDeque::new(),
             last_table: None,
@@ -627,7 +639,27 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
-        let outcome = self.run(c);
+        let outcome = match self.run(c) {
+            Err(error) if recoverable(&error) && self.recoveries < MAX_RECOVERIES => {
+                // One refused command must not kill the whole task: the
+                // brain stops on any ok=false (maintainer runs 28 Dec 2026:
+                // off_target_window, no_frame_mapping). Convert recoverable
+                // refusals to feedback; the next frame shows the unchanged
+                // screen and the model can choose another action. Bounded,
+                // and safety refusals never take this path.
+                self.recoveries += 1;
+                self.log.push(format!(
+                    "recoverable refusal {}/{MAX_RECOVERIES}: {error}",
+                    self.recoveries
+                ));
+                Ok(json!({
+                    "via": "refused-recoverable",
+                    "refused": error,
+                    "hint": "that action did not happen; look at the fresh screenshot and choose a different action or point",
+                }))
+            }
+            other => other,
+        };
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -1056,5 +1088,15 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    #[test]
+    fn only_non_safety_refusals_are_recoverable() {
+        assert!(recoverable("no_frame_mapping"));
+        assert!(recoverable("off_target_window: JayFlow controls are protected"));
+        assert!(recoverable("bad_command: unknown line"));
+        assert!(!recoverable("bad_command: stopped by the user"));
+        assert!(!recoverable("secure_field"));
+        assert!(!recoverable("consent_denied"));
     }
 }

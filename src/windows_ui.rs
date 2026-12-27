@@ -518,11 +518,32 @@ mod cursor_overlay {
                     }
                 }
                 if let Some((tx, ty)) = target {
+                    // Invalidate only the old+new cursor rects: full-screen
+                    // invalidation every 16ms flickered/glitched over the
+                    // target app (maintainer report, 28 Dec 2026).
+                    let (ox, oy) = (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN) as f64,
+                        GetSystemMetrics(SM_YVIRTUALSCREEN) as f64,
+                    );
                     let mut p = POS.lock().unwrap();
-                    p.0 += (tx - p.0) * 0.35;
-                    p.1 += (ty - p.1) * 0.35;
+                    let (px, py) = (p.0, p.1);
+                    p.0 += (tx - p.0) * 0.45;
+                    p.1 += (ty - p.1) * 0.45;
+                    if (tx - p.0).abs() < 1.0 && (ty - p.1).abs() < 1.0 {
+                        p.0 = tx;
+                        p.1 = ty;
+                    }
+                    let (nx, ny) = (p.0, p.1);
                     drop(p);
-                    InvalidateRect(w, std::ptr::null(), 0);
+                    for (cx, cy) in [(px, py), (nx, ny)] {
+                        let rect = windows_sys::Win32::Foundation::RECT {
+                            left: (cx - ox) as i32 - 4,
+                            top: (cy - oy) as i32 - 4,
+                            right: (cx - ox) as i32 + 26,
+                            bottom: (cy - oy) as i32 + 34,
+                        };
+                        InvalidateRect(w, &rect, 0);
+                    }
                     if last.elapsed() > std::time::Duration::from_millis(1600) {
                         target = None;
                         POS.lock().unwrap().2 = false;
