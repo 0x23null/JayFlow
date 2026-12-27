@@ -372,3 +372,189 @@ pub fn claim_single_instance() -> bool {
 pub fn claim_single_instance() -> bool {
     true
 }
+
+/// Synthetic agent cursor: a separate full-screen click-through,
+/// capture-excluded overlay window animating a black arrow to each
+/// dispatched action's coordinates, so the user sees where the agent acts
+/// while their own white cursor stays free (Skydive/OpenSkydive pattern).
+/// Display only; never takes focus or input.
+#[cfg(windows)]
+mod cursor_overlay {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    pub enum Msg {
+        To(f64, f64),
+        Hide,
+    }
+    pub fn sender() -> &'static mpsc::Sender<Msg> {
+        static TX: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Msg>();
+            std::thread::spawn(move || run(rx));
+            tx
+        })
+    }
+    static POS: Mutex<(f64, f64, bool)> = Mutex::new((0.0, 0.0, false));
+    fn run(rx: mpsc::Receiver<Msg>) {
+        use windows_sys::Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            Graphics::Gdi::{
+                BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+                InvalidateRect, PAINTSTRUCT, Polygon, SelectObject,
+            },
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, MSG,
+                RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
+                SetWindowDisplayAffinity, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
+                WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            },
+        };
+        unsafe extern "system" fn proc(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe {
+                if m == WM_PAINT {
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = BeginPaint(w, &mut ps);
+                    let key = CreateSolidBrush(0x00FF00FF);
+                    FillRect(dc, &ps.rcPaint, key);
+                    DeleteObject(key as _);
+                    let (x, y, visible) = *POS.lock().unwrap();
+                    if visible {
+                        let (ox, oy) = (
+                            GetSystemMetrics(SM_XVIRTUALSCREEN) as f64,
+                            GetSystemMetrics(SM_YVIRTUALSCREEN) as f64,
+                        );
+                        let (cx, cy) = ((x - ox) as i32, (y - oy) as i32);
+                        let pts = [
+                            windows_sys::Win32::Foundation::POINT { x: cx, y: cy },
+                            windows_sys::Win32::Foundation::POINT { x: cx, y: cy + 22 },
+                            windows_sys::Win32::Foundation::POINT {
+                                x: cx + 6,
+                                y: cy + 16,
+                            },
+                            windows_sys::Win32::Foundation::POINT {
+                                x: cx + 10,
+                                y: cy + 26,
+                            },
+                            windows_sys::Win32::Foundation::POINT {
+                                x: cx + 14,
+                                y: cy + 24,
+                            },
+                            windows_sys::Win32::Foundation::POINT {
+                                x: cx + 10,
+                                y: cy + 15,
+                            },
+                            windows_sys::Win32::Foundation::POINT {
+                                x: cx + 17,
+                                y: cy + 15,
+                            },
+                        ];
+                        let brush = CreateSolidBrush(0x00000000);
+                        let pen = CreatePen(0, 2, 0x00FFFFFF);
+                        let old_b = SelectObject(dc, brush as _);
+                        let old_p = SelectObject(dc, pen as _);
+                        Polygon(dc, pts.as_ptr(), pts.len() as i32);
+                        SelectObject(dc, old_b);
+                        SelectObject(dc, old_p);
+                        DeleteObject(brush as _);
+                        DeleteObject(pen as _);
+                    }
+                    EndPaint(w, &ps);
+                    return 0;
+                }
+                DefWindowProcW(w, m, wp, lp)
+            }
+        }
+        unsafe {
+            let class: Vec<u16> = "JayFlowCursorOverlay".encode_utf16().chain([0]).collect();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let w = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if w.is_null() {
+                return;
+            }
+            SetLayeredWindowAttributes(w, 0x00FF00FF, 255, 1); // LWA_COLORKEY
+            SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE);
+            let mut target: Option<(f64, f64)> = None;
+            let mut last = std::time::Instant::now();
+            loop {
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        Msg::To(x, y) => {
+                            target = Some((x, y));
+                            last = std::time::Instant::now();
+                            let mut p = POS.lock().unwrap();
+                            if !p.2 {
+                                *p = (x, y, true);
+                            }
+                            ShowWindow(w, SW_SHOWNOACTIVATE);
+                        }
+                        Msg::Hide => {
+                            target = None;
+                            POS.lock().unwrap().2 = false;
+                            ShowWindow(w, SW_HIDE);
+                        }
+                    }
+                }
+                if let Some((tx, ty)) = target {
+                    let mut p = POS.lock().unwrap();
+                    p.0 += (tx - p.0) * 0.35;
+                    p.1 += (ty - p.1) * 0.35;
+                    drop(p);
+                    InvalidateRect(w, std::ptr::null(), 0);
+                    if last.elapsed() > std::time::Duration::from_millis(1600) {
+                        target = None;
+                        POS.lock().unwrap().2 = false;
+                        ShowWindow(w, SW_HIDE);
+                    }
+                }
+                let mut msg = MSG::default();
+                while windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                    &mut msg,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    1,
+                ) != 0
+                {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+        }
+    }
+}
+#[cfg(windows)]
+pub fn virtual_cursor(x: f64, y: f64) {
+    let _ = cursor_overlay::sender().send(cursor_overlay::Msg::To(x, y));
+}
+#[cfg(not(windows))]
+pub fn virtual_cursor(_x: f64, _y: f64) {}
+#[cfg(windows)]
+pub fn virtual_cursor_hide() {
+    let _ = cursor_overlay::sender().send(cursor_overlay::Msg::Hide);
+}
+#[cfg(not(windows))]
+pub fn virtual_cursor_hide() {}

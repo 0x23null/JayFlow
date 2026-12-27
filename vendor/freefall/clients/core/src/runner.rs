@@ -500,6 +500,11 @@ fn wait_for_task_stream<T: Transport>(
         let fresh_action = c.results.len() > count;
         for result in c.results.iter().skip(count) {
             output(format!("action: {}", if result.ok {"acknowledged"} else {"refused"}));
+            if let Some(c) = result.observed.as_ref().and_then(|o| o.get("cursor")).and_then(|c| c.as_array()) {
+                if let (Some(x), Some(y)) = (c.first().and_then(|v| v.as_f64()), c.get(1).and_then(|v| v.as_f64())) {
+                    output(format!("cursor: {x:.0} {y:.0}"));
+                }
+            }
         }
         count = c.results.len();
         match event {

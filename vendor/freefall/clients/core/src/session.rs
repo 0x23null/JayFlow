@@ -718,6 +718,15 @@ impl<T: Transport> Client<T> {
             return Err(privacy::SECURE_FIELD.into());
         }
         let via = self.post(&c.cmd_id, &events, target)?;
+        // JayFlow integration: report the global point this command acted
+        // on so the GUI can animate a synthetic cursor there. Display only;
+        // no permission or execution change.
+        let cursor = match (&line, mapping) {
+            (Line::Move { x, y } | Line::Click { x, y, .. } | Line::Double { x, y }
+            | Line::Scroll { x, y, .. }, Some(m)) => m.to_global(*x, *y).ok(),
+            (Line::Drag { x2, y2, .. }, Some(m)) => m.to_global(*x2, *y2).ok(),
+            _ => None,
+        };
         match line {
             Line::Click { x, y, .. } | Line::Double { x, y } => {
                 self.clicked = Some(((x, y), mapping.expect("click requires a frame mapping")));
@@ -725,7 +734,10 @@ impl<T: Transport> Client<T> {
             }
             _ => {}
         }
-        Ok(json!({ "via": via }))
+        Ok(match cursor {
+            Some((x, y)) => json!({ "via": via, "cursor": [x, y] }),
+            None => json!({ "via": via }),
+        })
     }
 
     fn post(
