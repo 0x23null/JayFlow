@@ -343,7 +343,7 @@ pub fn quick_action(prompt: &str) -> Option<QuickAction> {
 #[cfg(any(windows, test))]
 fn drive_interaction_prompt(prefix: &str, original: &str) -> String {
     format!(
-        "{prefix}Windows interaction guidance: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 1500 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, do not retry or find another way around it. Never assume unknown focus. Original request: {original}"
+        "{prefix}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Work efficiently: batch as many safe actions into one turn as the action limits allow instead of ending a turn after one small action. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 1500 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, do not retry or find another way around it. Never assume unknown focus. Original request: {original}"
     )
 }
 /// Recognize only the safe common "open Notepad and type text" prefix;
@@ -594,7 +594,7 @@ fn real(
         // look, fix. Give the loop room to finish and frames the model can
         // actually read small toolbars from; Stop/takeover still end a run
         // immediately.
-        f.write_all(b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_turns = 25\nmax_seconds = 300.0\nmax_tokens = 1200\nmax_edge = 1600\njpeg_quality = 82\n").map_err(|e|e.to_string())?;
+        f.write_all(b"confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_turns = 40\nmax_seconds = 300.0\nmax_tokens = 800\nmax_edge = 1440\njpeg_quality = 78\n").map_err(|e|e.to_string())?;
         drop(f);
         let mut cmd = brain::command(&python, addr, &token);
         for (k, _) in std::env::vars_os() {
@@ -822,6 +822,9 @@ mod tests {
         assert!(prompt.contains("even a completed type line"));
         assert!(prompt.contains("wait 1500 as the final line"));
         assert!(prompt.contains("do not retry or find another way around it"));
+        assert!(prompt.contains("never launch a second instance"));
+        assert!(prompt.contains("batch as many safe actions into one turn"));
+        assert!(prompt.contains("apply only to text fields"));
         assert!(prompt.ends_with(original));
     }
     #[test]
