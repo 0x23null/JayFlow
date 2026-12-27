@@ -54,6 +54,27 @@ enum PillState {
 }
 /// Editor grows with the prompt so the full command stays visible
 /// instead of clipping in a narrow single line (maintainer screenshot).
+fn save_rolling_log(text: &str) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })?;
+    let dir = base.join("JayFlow").join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("jayflow.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
+        let _ = std::fs::rename(&path, dir.join("jayflow.log.1"));
+    }
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    writeln!(f, "\n===== run =====\n{text}").ok()?;
+    Some(path)
+}
 fn editor_rows(prompt: &str) -> usize {
     let lines = prompt.lines().count().max(1);
     let wrapped = prompt.chars().count() / 52 + 1;
@@ -118,7 +139,7 @@ struct App {
     last_foreground: Option<windows_ui::Foreground>,
     save_status: String,
     running_prompt: String,
-    steer: Option<String>,
+    steer: Vec<String>,
 }
 impl App {
     fn new(ctx: &egui::Context, smoke: bool) -> Self {
@@ -180,7 +201,7 @@ impl App {
             last_foreground: windows_ui::external_foreground(),
             save_status: String::new(),
             running_prompt: String::new(),
-            steer: None,
+            steer: Vec::new(),
         };
         if smoke {
             a.prompt = "Mở ứng dụng ghi chú".into();
@@ -221,6 +242,7 @@ impl App {
         }
         match engine::launch(settings, self.prompt.clone()) {
             Ok(job) => {
+                self.prompt.clear();
                 self.job = Some(job);
                 self.since = Some(Instant::now());
                 self.status = "Đang chuẩn bị…".into();
@@ -354,7 +376,7 @@ impl App {
                         self.status = "Đang thao tác…".into()
                     }
                     self.log.push(s);
-                    if self.log.len() > 200 {
+                    if self.log.len() > 2000 {
                         self.log.remove(0);
                     }
                 }
@@ -372,7 +394,8 @@ impl App {
                     }
                 }
                 Event::Finished(r) => {
-                    if let Some(extra) = self.steer.take() {
+                    if !self.steer.is_empty() {
+                        let extra = self.steer.remove(0);
                         self.job = None;
                         self.consent = None;
                         self.prompt = format!(
@@ -419,6 +442,43 @@ impl App {
                 }
             }
         }
+    }
+    /// One copy = full context for support: version, prompt, provider/model
+    /// (never the key), every stage/command/focus line, outcome, duration.
+    /// Also appends to a rolling local log file and names its path.
+    fn full_log(&self) -> String {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let host = self
+            .settings
+            .base_url
+            .split("://")
+            .nth(1)
+            .unwrap_or(&self.settings.base_url)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let mut out = format!(
+            "JayFlow {} full log\ntimestamp_unix: {secs}\nmode: {:?}\nprovider: {:?}\nmodel: {}\nbase_host: {host}\nprompt: {}\nstatus: {}\nduration_s: {}\nanswer: {}\n--- log ---\n{}",
+            env!("CARGO_PKG_VERSION"),
+            self.settings.mode,
+            self.settings.provider,
+            self.settings.model,
+            self.running_prompt,
+            self.status,
+            self.duration.map(|d| d.as_secs()).unwrap_or(0),
+            self.answer,
+            self.log.join("\n")
+        );
+        if !self.settings.key.is_empty() {
+            out = out.replace(&self.settings.key, "[redacted-key]");
+        }
+        if let Some(path) = save_rolling_log(&out) {
+            out.push_str(&format!("\nlog_file: {}", path.display()));
+        }
+        out
     }
     fn connected(&self) -> bool {
         self.settings.demo
@@ -542,12 +602,24 @@ impl App {
                                     );
                                     ui.label(
                                         Rich::new(format!(
-                                            "{} · Esc×2 dừng",
-                                            self.status
+                                            "{} · {}s · {} thao tác · Esc×2 dừng",
+                                            self.status,
+                                            self.since.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+                                            self.log.iter().filter(|l| l.starts_with("action:")).count()
                                         ))
                                         .size(10.)
                                         .color(MUTED),
                                     );
+                                    if !self.steer.is_empty() {
+                                        ui.label(
+                                            Rich::new(format!(
+                                                "Hàng đợi: {}",
+                                                self.steer.join(" · ")
+                                            ))
+                                            .size(10.)
+                                            .color(MINT),
+                                        );
+                                    }
                                 });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -643,7 +715,8 @@ impl App {
                                                 && !self.prompt.trim().is_empty()
                                                 && self.prompt != self.running_prompt
                                             {
-                                                self.steer = Some(self.prompt.clone());
+                                                self.steer.push(self.prompt.clone());
+                        self.prompt.clear();
                                                 self.stop();
                                             }
                                         } else {
@@ -756,14 +829,9 @@ impl App {
                             self.details = !self.details;
                         }
                         if !self.busy()
-                            && ui.small_button("Sao chép").on_hover_text("Sao chép thông báo và chi tiết; kiểm tra dữ liệu nhạy cảm trước khi gửi").clicked()
+                            && ui.small_button("Sao chép log đầy đủ").on_hover_text("Một lần sao chép đủ ngữ cảnh để gửi hỗ trợ; không chứa API key").clicked()
                         {
-                            ctx.copy_text(format!(
-                                "JayFlow 0.2.3\n{}\n{}\n\n{}",
-                                self.status,
-                                self.answer,
-                                self.log.join("\n")
-                            ));
+                            ctx.copy_text(self.full_log());
                         }
                     });
                 });

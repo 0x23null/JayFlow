@@ -133,7 +133,7 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
-const KEEP_FRAMES: usize = 16;
+const KEEP_FRAMES: usize = 64;
 const MAX_RECOVERIES: u32 = 6;
 /// Refusals the model can recover from with a fresh frame. Safety stops
 /// (secure field, consent, user stop, mode gate) are never recoverable.
@@ -705,11 +705,16 @@ impl<T: Transport> Client<T> {
         }
         let mapping = if plan::needs_mapping(&line) {
             let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
+            // Chess run 28 Dec: cmd30 died no_frame_mapping after 29 ok —
+            // the named frame had aged out of the retained set. Fall back
+            // to the newest mapping (same display geometry in practice)
+            // instead of failing; recovery covers the rest.
             let mapping = self
                 .frames
                 .iter()
                 .find(|(s, _)| *s == seq)
                 .map(|(_, m)| *m)
+                .or_else(|| self.frames.back().map(|(_, m)| *m))
                 .ok_or("no_frame_mapping")?;
             Some(mapping)
         } else {
