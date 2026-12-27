@@ -6,6 +6,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
     mpsc::{self, Receiver},
 };
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub enum VoiceEvent {
@@ -33,9 +34,7 @@ impl Drop for VoiceJob {
     }
 }
 pub fn start(key: String) -> Result<VoiceJob, String> {
-    if key.trim().is_empty() {
-        return Err("Cần Gemini API key để phiên âm giọng nói.".into());
-    }
+    let key = validate_voice_key(&key)?;
     if !cfg!(windows) {
         return Err("Microphone recording requires Windows.".into());
     }
@@ -158,85 +157,304 @@ fn wav(rate: u32, pcm: &[u8]) -> Vec<u8> {
     b.extend(pcm);
     b
 }
+#[cfg(any(windows, test))]
+const MAX_AUDIO_BYTES: usize = 4_000_000;
+#[cfg(any(windows, test))]
+const MAX_RESPONSE_BYTES: usize = 1_000_000;
+#[cfg(windows)]
+const GEMINI_VOICE_HOST: &str = "generativelanguage.googleapis.com";
+#[cfg(windows)]
+const GEMINI_VOICE_PATH: &str = "/v1beta/models/gemini-3.5-flash-lite:generateContent";
+
+fn validate_voice_key(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("Gemini API key chứa ký tự điều khiển không hợp lệ.".into());
+    }
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("Cần Gemini API key để phiên âm giọng nói.".into());
+    }
+    if key.len() > 1024 || key.chars().any(char::is_whitespace) {
+        return Err("Gemini API key không hợp lệ.".into());
+    }
+    Ok(key.to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn build_gemini_request_body(wav: &[u8]) -> Result<Vec<u8>, String> {
+    if wav.len() > MAX_AUDIO_BYTES {
+        return Err("Bản ghi âm vượt quá giới hạn kích thước.".into());
+    }
+    let payload = serde_json::json!({
+        "contents": [{
+            "parts": [
+                {
+                    "text": "Transcribe the user's voice verbatim in its original language. Return only the transcription, no explanation."
+                },
+                {
+                    "inline_data": {
+                        "mime_type": "audio/wav",
+                        "data": base64_encode(wav)
+                    }
+                }
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": 500
+        }
+    });
+    serde_json::to_vec(&payload).map_err(|_| "Không tạo được yêu cầu phiên âm.".into())
+}
+
+#[cfg(any(windows, test))]
+fn parse_gemini_transcript(raw: &[u8]) -> Result<String, String> {
+    if raw.len() > MAX_RESPONSE_BYTES {
+        return Err("Phản hồi phiên âm quá lớn.".into());
+    }
+    let obj: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| "Phản hồi phiên âm không hợp lệ.".to_owned())?;
+    let parts = obj
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+        .ok_or_else(|| "Phản hồi phiên âm không hợp lệ.".to_owned())?;
+    let mut text = String::new();
+    for part in parts {
+        if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+            continue;
+        }
+        if let Some(chunk) = part.get("text").and_then(|t| t.as_str()) {
+            text.push_str(chunk);
+        }
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Không nhận diện được giọng nói.".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(not(windows))]
 fn transcribe(_: &str, _: Vec<u8>, _: &AtomicU8) -> Result<String, String> {
     Err("Voice unavailable".into())
 }
+
 #[cfg(windows)]
-fn transcribe(key: &str, wav: Vec<u8>, cancel: &AtomicU8) -> Result<String, String> {
-    use std::{
-        io::{Read, Write},
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(windows)]
+fn winhttp_post_json(
+    host: &str,
+    port: u16,
+    path: &str,
+    secure: bool,
+    api_key: &str,
+    body: &[u8],
+    cancel: &AtomicU8,
+) -> Result<Vec<u8>, String> {
+    use core::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+        WinHttpSetTimeouts,
     };
-    let python = crate::runtime::ensure()?;
+
+    struct WinHttpHandle(*mut c_void);
+    impl Drop for WinHttpHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     if cancel.load(Ordering::SeqCst) == 2 {
         return Err("Đã huỷ phiên âm.".into());
     }
-    // Fixed official Google endpoint, no arbitrary URLs or redirects. The API
-    // key is in the child environment, and raw audio flows via stdin only.
-    let script = r#"
-import os,sys,json,base64,urllib.request,urllib.error
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self,*args,**kwargs): return None
-try:
-    audio=sys.stdin.buffer.read(4000000)
-    body={"contents":[{"parts":[{"text":"Transcribe the user's voice verbatim in its original language. Return only the transcription, no explanation."},{"inline_data":{"mime_type":"audio/wav","data":base64.b64encode(audio).decode()}}]}],"generationConfig":{"temperature":0,"maxOutputTokens":500}}
-    req=urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",data=json.dumps(body).encode(),headers={"x-goog-api-key":os.environ["JAYFLOW_VOICE_KEY"],"Content-Type":"application/json"})
-    with urllib.request.build_opener(NoRedirect()).open(req,timeout=25) as r:
-        d=json.loads(r.read(1000000))
-        text="".join(p.get("text","") for p in d["candidates"][0]["content"]["parts"] if not p.get("thought"))
-        print(json.dumps({"text":text},ensure_ascii=True))
-except urllib.error.HTTPError as e: print(json.dumps({"error":"Gemini voice HTTP "+str(e.code)}))
-except Exception as e: print(json.dumps({"error":"Voice transcription failed: "+type(e).__name__}))
-"#;
-    let mut child = Command::new(python)
-        .args(["-I", "-B", "-c", script])
-        .env("JAYFLOW_VOICE_KEY", key)
-        .creation_flags(0x08000000)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    if let Some(mut input) = child.stdin.take() {
-        if input.write_all(&wav).is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Không gửi được audio đến bộ phiên âm.".into());
+    let clean_key = validate_voice_key(api_key)?;
+    let body_len = u32::try_from(body.len()).map_err(|_| "Bản ghi âm vượt quá giới hạn.")?;
+    let agent = wide("JayFlow/0.2");
+    let host_w = wide(host);
+    let verb_w = wide("POST");
+    let path_w = wide(path);
+    // Safe against header injection because validate_voice_key rejects control chars and whitespace.
+    let headers_w = wide(&format!(
+        "Content-Type: application/json\r\nx-goog-api-key: {clean_key}\r\n"
+    ));
+
+    unsafe {
+        let session = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("Không khởi tạo được kết nối HTTPS phiên âm.".into());
         }
-    }
-    let mut stdout = child.stdout.take().ok_or("Missing transcription output")?;
-    let reader = std::thread::spawn(move || {
-        let mut result = Vec::new();
-        let _ = stdout.by_ref().take(1_000_000).read_to_end(&mut result);
-        result
-    });
-    let start = Instant::now();
-    loop {
-        if cancel.load(Ordering::SeqCst) == 2 || start.elapsed() > Duration::from_secs(35) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return Err("Đã dừng phiên âm hoặc quá thời gian.".into());
+        let session = WinHttpHandle(session);
+        if WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 25_000) == 0 {
+            return Err("Không cấu hình được thời gian chờ phiên âm.".into());
         }
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
+        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&policy as *const u32).cast(),
+            size_of::<u32>() as u32,
+        ) == 0
+        {
+            return Err("Không khoá được chính sách chuyển hướng phiên âm.".into());
         }
-        std::thread::sleep(Duration::from_millis(45));
+        if cancel.load(Ordering::SeqCst) == 2 {
+            return Err("Đã huỷ phiên âm.".into());
+        }
+        let connect = WinHttpConnect(session.0, host_w.as_ptr(), port, 0);
+        if connect.is_null() {
+            return Err("Không kết nối được dịch vụ phiên âm Gemini.".into());
+        }
+        let connect = WinHttpHandle(connect);
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
+        let request = WinHttpOpenRequest(
+            connect.0,
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            flags,
+        );
+        if request.is_null() {
+            return Err("Không tạo được yêu cầu phiên âm.".into());
+        }
+        let request = WinHttpHandle(request);
+        if WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&policy as *const u32).cast(),
+            size_of::<u32>() as u32,
+        ) == 0
+        {
+            return Err("Không khoá được chính sách chuyển hướng phiên âm.".into());
+        }
+        if cancel.load(Ordering::SeqCst) == 2 {
+            return Err("Đã huỷ phiên âm.".into());
+        }
+        let sent = WinHttpSendRequest(
+            request.0,
+            headers_w.as_ptr(),
+            headers_w.len().saturating_sub(1) as u32,
+            body.as_ptr().cast(),
+            body_len,
+            body_len,
+            0,
+        );
+        if sent == 0 || WinHttpReceiveResponse(request.0, null_mut()) == 0 {
+            return Err("Không nhận được phản hồi từ dịch vụ phiên âm.".into());
+        }
+        let mut status: u32 = 0;
+        let mut status_len = size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast(),
+            &mut status_len,
+            null_mut(),
+        ) == 0
+        {
+            return Err("Không đọc được mã trạng thái phiên âm.".into());
+        }
+        if status != 200 {
+            return Err(format!("Gemini voice HTTP {status}"));
+        }
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if cancel.load(Ordering::SeqCst) == 2 {
+                return Err("Đã huỷ phiên âm.".into());
+            }
+            let mut read: u32 = 0;
+            if WinHttpReadData(
+                request.0,
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                &mut read,
+            ) == 0
+            {
+                return Err("Lỗi đọc phản hồi phiên âm.".into());
+            }
+            if read == 0 {
+                break;
+            }
+            let next_len = out
+                .len()
+                .checked_add(read as usize)
+                .ok_or_else(|| "Phản hồi phiên âm quá lớn.".to_owned())?;
+            if next_len > MAX_RESPONSE_BYTES {
+                return Err("Phản hồi phiên âm quá lớn.".into());
+            }
+            out.extend_from_slice(&chunk[..read as usize]);
+        }
+        Ok(out)
     }
-    let raw = reader.join().map_err(|_| "Transcription reader failed")?;
-    let obj: serde_json::Value =
-        serde_json::from_slice(&raw).map_err(|_| "Phản hồi phiên âm không hợp lệ")?;
-    if let Some(e) = obj["error"].as_str() {
-        return Err(e.into());
-    }
-    let text = obj["text"].as_str().unwrap_or("").trim();
-    if text.is_empty() {
-        return Err("Không nhận diện được giọng nói.".into());
-    }
-    Ok(text.into())
 }
+
+#[cfg(windows)]
+fn transcribe(key: &str, wav: Vec<u8>, cancel: &AtomicU8) -> Result<String, String> {
+    if cancel.load(Ordering::SeqCst) == 2 {
+        return Err("Đã huỷ phiên âm.".into());
+    }
+    let clean_key = validate_voice_key(key)?;
+    let body = build_gemini_request_body(&wav)?;
+    let raw = winhttp_post_json(
+        GEMINI_VOICE_HOST,
+        443,
+        GEMINI_VOICE_PATH,
+        true,
+        &clean_key,
+        &body,
+        cancel,
+    )?;
+    parse_gemini_transcript(&raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +470,214 @@ mod tests {
         assert_eq!(&v[8..12], b"WAVE");
         assert_eq!(&v[40..44], &4u32.to_le_bytes());
         assert_eq!(v.len(), 48);
+    }
+    #[test]
+    fn base64_encodes_rfc4648_vectors() {
+        for (input, expected) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_encode(input), expected);
+        }
+    }
+    #[test]
+    fn validate_voice_key_trims_and_rejects_header_injection() {
+        assert_eq!(
+            validate_voice_key("  synthetic-key-123  ").unwrap(),
+            "synthetic-key-123"
+        );
+        for bad in [
+            "",
+            "   ",
+            "bad\r\ninjected: 1",
+            "bad\nkey",
+            "bad\rkey",
+            "bad\0key",
+            "two parts",
+        ] {
+            assert!(
+                validate_voice_key(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        assert!(validate_voice_key(&"k".repeat(1025)).is_err());
+    }
+    #[test]
+    fn build_and_parse_gemini_payload_skips_thoughts_and_rejects_oversized() {
+        let body = build_gemini_request_body(b"RIFFtest").unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            parsed["contents"][0]["parts"][1]["inline_data"]["mime_type"],
+            "audio/wav"
+        );
+        assert_eq!(
+            parsed["contents"][0]["parts"][1]["inline_data"]["data"],
+            base64_encode(b"RIFFtest")
+        );
+        assert_eq!(parsed["generationConfig"]["temperature"], 0);
+        assert_eq!(parsed["generationConfig"]["maxOutputTokens"], 500);
+        assert!(build_gemini_request_body(&vec![0u8; MAX_AUDIO_BYTES + 1]).is_err());
+
+        let good = br#"{"candidates":[{"content":{"parts":[{"text":"ignore thought","thought":true},{"text":" Xin ch"},{"text":"ao "}]}}]}"#;
+        assert_eq!(parse_gemini_transcript(good).unwrap(), "Xin chao");
+
+        let only_thought =
+            br#"{"candidates":[{"content":{"parts":[{"text":"hidden","thought":true}]}}]}"#;
+        assert!(parse_gemini_transcript(only_thought).is_err());
+        assert!(parse_gemini_transcript(br#"{"candidates":[]}"#).is_err());
+        assert!(parse_gemini_transcript(&vec![b' '; MAX_RESPONSE_BYTES + 1]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_winhttp_posts_headers_refuses_redirects_and_caps_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+            let mut buf = Vec::new();
+            let mut temp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut temp).unwrap();
+                assert!(n > 0, "unexpected EOF reading request headers");
+                buf.extend_from_slice(&temp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8(buf[..header_end].to_vec()).unwrap();
+            let content_len: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            let mut body = buf[header_end..].to_vec();
+            while body.len() < content_len {
+                let n = stream.read(&mut temp).unwrap();
+                assert!(n > 0, "unexpected EOF reading request body");
+                body.extend_from_slice(&temp[..n]);
+            }
+            body.truncate(content_len);
+            (headers, body)
+        }
+
+        // Case 1: 200 OK verifies method, path, headers, body, and transcript parsing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_body = b"{\"hello\":\"world\"}".to_vec();
+        let expected_body = req_body.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, body) = read_http_request(&mut stream);
+            let lower = headers.to_ascii_lowercase();
+            assert!(headers.starts_with("POST /test HTTP/1.1\r\n"));
+            assert!(lower.contains("content-type: application/json\r\n"));
+            assert!(lower.contains("x-goog-api-key: synthetic-key\r\n"));
+            assert_eq!(body, expected_body);
+            let resp_body = br#"{"candidates":[{"content":{"parts":[{"text":"Xin chao"}]}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(resp_body).unwrap();
+        });
+        let raw = winhttp_post_json(
+            "127.0.0.1",
+            port,
+            "/test",
+            false,
+            " synthetic-key ",
+            &req_body,
+            &AtomicU8::new(0),
+        )
+        .unwrap();
+        srv.join().unwrap();
+        assert_eq!(parse_gemini_transcript(&raw).unwrap(), "Xin chao");
+
+        // Case 2: 302 Found must NOT be followed.
+        let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+        let trap_port = trap.local_addr().unwrap().port();
+        trap.set_nonblocking(true).unwrap();
+        let redir = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_port = redir.local_addr().unwrap().port();
+        let srv2 = std::thread::spawn(move || {
+            let (mut stream, _) = redir.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{trap_port}/trap\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let err = winhttp_post_json(
+            "127.0.0.1",
+            redir_port,
+            "/redir",
+            false,
+            "synthetic-key",
+            b"{}",
+            &AtomicU8::new(0),
+        )
+        .unwrap_err();
+        srv2.join().unwrap();
+        assert_eq!(err, "Gemini voice HTTP 302");
+        assert!(trap.accept().is_err(), "redirect target must never be hit");
+
+        // Case 3: pre-cancelled request returns immediately without connecting.
+        let cancel_err = winhttp_post_json(
+            "127.0.0.1",
+            trap_port,
+            "/never",
+            false,
+            "synthetic-key",
+            b"{}",
+            &AtomicU8::new(2),
+        )
+        .unwrap_err();
+        assert!(cancel_err.contains("huỷ"));
+        assert!(trap.accept().is_err(), "cancelled request must not connect");
+
+        // Case 4: oversized response is rejected cleanly.
+        let big = TcpListener::bind("127.0.0.1:0").unwrap();
+        let big_port = big.local_addr().unwrap().port();
+        let srv3 = std::thread::spawn(move || {
+            let (mut stream, _) = big.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let total = MAX_RESPONSE_BYTES + 1024;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let chunk = [b'x'; 8192];
+            let mut sent = 0;
+            while sent < total {
+                let n = (total - sent).min(chunk.len());
+                if stream.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+                sent += n;
+            }
+        });
+        let big_err = winhttp_post_json(
+            "127.0.0.1",
+            big_port,
+            "/big",
+            false,
+            "synthetic-key",
+            b"{}",
+            &AtomicU8::new(0),
+        )
+        .unwrap_err();
+        srv3.join().unwrap();
+        assert!(big_err.contains("quá lớn"));
     }
 }
