@@ -6,6 +6,8 @@
 //! client without UI, Esc twice stops everything.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -148,6 +150,49 @@ fn recoverable(error: &str) -> bool {
 }
 const KEEP_TABLES: usize = 8;
 
+/// MiniSkydive `_detect_cycle` (agent/runtime.py): a repeating action
+/// signature cycle of length 1-3 means the agent is spinning (e.g. saved,
+/// then keeps saving). Returns the cycle length.
+fn detect_cycle(sigs: &[String]) -> Option<usize> {
+    (1..=3).find(|&len| {
+        sigs.len() >= 2 * len
+            && sigs[sigs.len() - len..] == sigs[sigs.len() - 2 * len..sigs.len() - len]
+    })
+}
+
+/// Action signature: verb + coarse target, typed text excluded.
+fn action_signature(line: &str) -> String {
+    without_typed_text(line)
+}
+
+/// MiniSkydive visual diff (64x36 grayscale, ratio of changed cells),
+/// adapted to sampled JPEG bytes: identical/near-identical frames are
+/// reused instead of re-uploaded.
+fn frame_diff_ratio(a: &[u8], b: &[u8]) -> f64 {
+    if a == b { return 0.0; }
+    let n = a.len().max(b.len());
+    if n == 0 { return 0.0; }
+    let step = (n / 2304).max(1);
+    let (mut diff, mut total) = (0usize, 0usize);
+    let mut i = 0;
+    while i < n {
+        total += 1;
+        let x = a.get(i).copied().unwrap_or(0) as i32;
+        let y = b.get(i).copied().unwrap_or(0) as i32;
+        if (x - y).abs() >= 15 { diff += 1; }
+        i += step;
+    }
+    diff as f64 / total.max(1) as f64
+}
+
+/// Overlay ink verbs (MiniSkydive prompts.py): zero OS clicks, TTL 2-20s.
+/// Returns (verb, rest) for ellipse/label/caption/clear lines.
+fn ink_verb(line: &str) -> Option<(&str, &str)> {
+    let (verb, rest) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
+    matches!(verb, "ellipse" | "circle" | "label" | "caption" | "clear").then_some((verb, rest.trim()))
+}
+
+
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
@@ -224,6 +269,12 @@ pub struct Client<T: Transport> {
     /// cmd_id -> redacted command line, for full-log descriptions.
     pub cmd_lines: Vec<(String, String)>,
     wrong_process_streak: u32,
+    sig_history: VecDeque<String>,
+    cycle_refusals: u32,
+    soft_pause: Arc<AtomicBool>,
+    last_frame_jpeg: Vec<u8>,
+    last_frame_at: Option<Instant>,
+    results_at_last_frame: usize,
     last_cmd_line: String,
     same_cmd_streak: u32,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
@@ -270,6 +321,12 @@ impl<T: Transport> Client<T> {
             results: Vec::new(),
             cmd_lines: Vec::new(),
             wrong_process_streak: 0,
+            sig_history: VecDeque::new(),
+            cycle_refusals: 0,
+            soft_pause: Arc::new(AtomicBool::new(false)),
+            last_frame_jpeg: Vec::new(),
+            last_frame_at: None,
+            results_at_last_frame: 0,
             last_cmd_line: String::new(),
             same_cmd_streak: 0,
             refusals: Vec::new(),
@@ -436,6 +493,20 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
+        // Diff-gated frame reuse (MiniSkydive): unchanged screen + no new
+        // action since last frame => brain already has this exact frame;
+        // skip re-upload. Any fresh action forces a real frame.
+        if self.last_frame_jpeg.len() > 65536
+            && self.results.len() == self.results_at_last_frame
+            && self.last_frame_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            && frame_diff_ratio(&self.last_frame_jpeg, &frame.jpeg) < 0.015
+        {
+            self.log.push("frame reuse: screen unchanged, skipped re-upload".into());
+            return Ok(false);
+        }
+        self.last_frame_jpeg = frame.jpeg.clone();
+        self.last_frame_at = Some(Instant::now());
+        self.results_at_last_frame = self.results.len();
         // Send genuine foreground focus before the frame can cause the brain
         // to plan. The existing brain safety gate rejects missing/stale focus;
         // it must see an OS-derived report, not a guessed model target.
@@ -643,6 +714,14 @@ impl<T: Transport> Client<T> {
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
         while let Some(c) = self.queue.front().cloned() {
+            if self.soft_pause.load(Ordering::SeqCst) {
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while self.soft_pause.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    if self.poll_user()? != Decision::Ignore { break; }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                self.log.push("soft-pause: dispatch held at command boundary".into());
+            }
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
             if self.poll_user()? != Decision::Ignore {
@@ -691,6 +770,26 @@ impl<T: Transport> Client<T> {
             self.last_cmd_line = c.line.clone();
             self.same_cmd_streak = 1;
         }
+        // Cycle detection length 1-3 (MiniSkydive): ABAB spinning is a
+        // loop even when no single command repeats 4x consecutively.
+        self.sig_history.push_back(action_signature(&c.line));
+        while self.sig_history.len() > 12 { self.sig_history.pop_front(); }
+        let sigs: Vec<String> = self.sig_history.iter().cloned().collect();
+        if self.same_cmd_streak < 4
+            && !matches!(lines::parse(&c.line), Ok(Line::Wait { .. }))
+            && detect_cycle(&sigs).is_some()
+            && self.cycle_refusals < MAX_RECOVERIES
+        {
+            self.cycle_refusals += 1;
+            self.log.push(format!("cycle breaker: refusing cyclic repeat of {}", without_typed_text(&c.line)));
+            return CommandResult {
+                cmd_id: c.cmd_id.clone(), ok: true, at: self.now(), error: None,
+                observed: Some(json!({
+                    "via": "cycle-breaker",
+                    "hint": "your recent actions form a repeating cycle; reflect: verify whether the goal is already achieved and finish if so, otherwise switch strategy/control instead of repeating",
+                })),
+            };
+        }
         if self.same_cmd_streak >= 4 {
             // Loop breaker (Paint save 28 Dec: file saved, agent kept
             // saving): refuse the repeat as recoverable feedback so the
@@ -732,6 +831,14 @@ impl<T: Transport> Client<T> {
             }
             other => other,
         };
+        let mut outcome = outcome;
+        if let Ok(v) = &mut outcome {
+            if self.last_frame_at.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("stale_frame_note".into(), json!("post-action frame may be stale; do NOT blindly repeat a toggle/save action, wait and re-check the fresh screenshot"));
+                }
+            }
+        }
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -754,6 +861,13 @@ impl<T: Transport> Client<T> {
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
+        }
+        if let Some((verb, rest)) = ink_verb(&c.line) {
+            // Overlay ink: rendering only, zero OS clicks. Absent ink in
+            // the next screenshot is never a reason to retry (capture-
+            // excluded), per MiniSkydive reflector rule.
+            self.log.push(format!("ink: {verb} {rest}"));
+            return Ok(json!({ "via": "ink", "verb": verb }));
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
@@ -949,6 +1063,12 @@ impl<T: Transport> Client<T> {
 
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
+    /// MiniSkydive set_soft_pause: pause dispatch at the next command
+    /// boundary (<=6s) without killing the session/KV cache. Steering
+    /// sets this before superseding the task.
+    pub fn soft_pause_handle(&self) -> Arc<AtomicBool> { self.soft_pause.clone() }
+    pub fn set_soft_pause(&self, paused: bool) { self.soft_pause.store(paused, Ordering::SeqCst); }
+
     pub fn poll_user(&mut self) -> Result<Decision, String> {
         let events = match self.monitor.as_mut() {
             Some(m) => m(),
@@ -1180,5 +1300,21 @@ mod tests {
         assert!(!recoverable("consent_denied"));
         assert!(recoverable("unknown_element: #3"));
         assert!(!recoverable("no_target_app"));
+    }
+
+    #[test]
+    fn cycle_detection_lengths_1_to_3() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(detect_cycle(&v(&["click 1 2", "click 1 2"])), Some(1));
+        assert_eq!(detect_cycle(&v(&["click 1 2", "press ctrl+s", "click 1 2", "press ctrl+s"])), Some(2));
+        assert_eq!(detect_cycle(&v(&["a", "b", "c", "a", "b", "c"])), Some(3));
+        assert_eq!(detect_cycle(&v(&["a", "b", "c", "d"])), None);
+    }
+    #[test]
+    fn frame_diff_and_ink_verbs() {
+        assert_eq!(frame_diff_ratio(&[1, 2, 3], &[1, 2, 3]), 0.0);
+        assert!(frame_diff_ratio(&vec![0u8; 4096], &vec![255u8; 4096]) > 0.9);
+        assert_eq!(ink_verb("ellipse 500 500 80 40"), Some(("ellipse", "500 500 80 40")));
+        assert_eq!(ink_verb("click 1 2"), None);
     }
 }
