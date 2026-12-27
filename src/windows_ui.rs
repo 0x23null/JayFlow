@@ -398,8 +398,8 @@ mod cursor_overlay {
         use windows_sys::Win32::{
             Foundation::{HWND, LPARAM, LRESULT, WPARAM},
             Graphics::Gdi::{
-                BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-                InvalidateRect, PAINTSTRUCT, Polygon, SelectObject,
+                BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect,
+                GetStockObject, InvalidateRect, NULL_BRUSH, PAINTSTRUCT, Polygon, SelectObject,
             },
             UI::WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, MSG,
@@ -449,6 +449,15 @@ mod cursor_overlay {
                                 y: cy + 15,
                             },
                         ];
+                        // Target annotation ring (MiniSkydive ink-overlay
+                        // idea): circle where the agent is about to act.
+                        let ring_pen = CreatePen(0, 2, 0x00C6E473);
+                        let old_rp = SelectObject(dc, ring_pen as _);
+                        let old_rb = SelectObject(dc, GetStockObject(NULL_BRUSH) as _);
+                        Ellipse(dc, cx - 14, cy - 14, cx + 14, cy + 14);
+                        SelectObject(dc, old_rp);
+                        SelectObject(dc, old_rb);
+                        DeleteObject(ring_pen as _);
                         let brush = CreateSolidBrush(0x00000000);
                         let pen = CreatePen(0, 2, 0x00FFFFFF);
                         let old_b = SelectObject(dc, brush as _);
@@ -537,10 +546,10 @@ mod cursor_overlay {
                     drop(p);
                     for (cx, cy) in [(px, py), (nx, ny)] {
                         let rect = windows_sys::Win32::Foundation::RECT {
-                            left: (cx - ox) as i32 - 4,
-                            top: (cy - oy) as i32 - 4,
-                            right: (cx - ox) as i32 + 26,
-                            bottom: (cy - oy) as i32 + 34,
+                            left: (cx - ox) as i32 - 18,
+                            top: (cy - oy) as i32 - 18,
+                            right: (cx - ox) as i32 + 30,
+                            bottom: (cy - oy) as i32 + 38,
                         };
                         InvalidateRect(w, &rect, 0);
                     }
