@@ -259,6 +259,9 @@ fn drag_events(map: &Mapping, x1: i64, y1: i64, x2: i64, y2: i64) -> Result<Vec<
 /// Paced freehand path through frame-pixel points (MiniSkydive shape
 /// verbs): button down at the first point, interpolated moves, up at the
 /// last. No toolbar/shape-tool click needed in the target app.
+pub const SHAPE_STEP_POINTS: f64 = 10.0;
+pub const SHAPE_STEP_MS: u64 = 12;
+
 pub fn path_events(map: &Mapping, points: &[(i64, i64)]) -> Result<Vec<PlannedEvent>, String> {
     use PlannedEvent::*;
     if points.len() < 2 {
@@ -281,7 +284,7 @@ pub fn path_events(map: &Mapping, points: &[(i64, i64)]) -> Result<Vec<PlannedEv
         let (sx, sy) = w[0];
         let (ex, ey) = w[1];
         let dist = (ex - sx).hypot(ey - sy);
-        let steps = ((dist / DRAG_STEP_POINTS).ceil() as usize)
+        let steps = ((dist / SHAPE_STEP_POINTS).ceil() as usize)
             .clamp(1, DRAG_MAX_STEPS)
             .min(budget.max(1));
         budget = budget.saturating_sub(steps);
@@ -291,7 +294,7 @@ pub fn path_events(map: &Mapping, points: &[(i64, i64)]) -> Result<Vec<PlannedEv
                 x: sx + (ex - sx) * t,
                 y: sy + (ey - sy) * t,
             });
-            events.push(Sleep { ms: DRAG_STEP_MS });
+            events.push(Sleep { ms: SHAPE_STEP_MS });
         }
     }
     events.push(Sleep { ms: 15 });

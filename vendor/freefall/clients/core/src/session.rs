@@ -340,6 +340,23 @@ pub fn parse_shape_verb(line: &str) -> Option<Result<ShapeVerb, String>> {
     Some(Ok(ShapeVerb { kind, points }))
 }
 
+
+/// Flower checklist order for shape-ack / refusal feedback (flower5 log:
+/// model repeated the stem because nothing told it what was already done).
+pub const FLOWER_PARTS: [&str; 9] = [
+    "stem", "leaf-left", "leaf-right", "petal-top", "petal-upper-left",
+    "petal-upper-right", "petal-lower-left", "petal-lower-right", "center",
+];
+
+pub fn next_part_hint(executed: usize) -> String {
+    match FLOWER_PARTS.get(executed) {
+        Some(part) => format!(
+            "checklist progress {executed}/9 parts executed; NEXT part is {part} — draw it now with DIFFERENT coordinates, do not repeat a previous shape"
+        ),
+        None => "checklist complete 9/9; verify the flower is recognizable in the fresh screenshot and finish".into(),
+    }
+}
+
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
@@ -433,6 +450,7 @@ pub struct Client<T: Transport> {
     cycle_streak: u32,
     cycle_refusals_by_sig: HashMap<String, u32>,
     drag_executions: HashMap<String, u32>,
+    shapes_executed: Vec<String>,
     palette_clicks: VecDeque<(i64, i64)>,
     toolbar_clicks_since_drag: u32,
     last_cmd_line: String,
@@ -495,6 +513,7 @@ impl<T: Transport> Client<T> {
             cycle_streak: 0,
             cycle_refusals_by_sig: HashMap::new(),
             drag_executions: HashMap::new(),
+            shapes_executed: Vec::new(),
             palette_clicks: VecDeque::new(),
             toolbar_clicks_since_drag: 0,
             last_cmd_line: String::new(),
@@ -1037,7 +1056,7 @@ impl<T: Transport> Client<T> {
                     at: self.now(),
                     error: None,
                     observed: Some(
-                        json!({"via":"drag-guard","hint":"identical drag coordinates already executed twice; that stroke exists or the tool is wrong. Draw the NEXT part with different coordinates (petals: ellipse shape-tool drags at varied angles around the center), or finish if recognizable"}),
+                        json!({"via":"drag-guard","hint":format!("identical shape/drag already executed twice; that stroke exists. {}. Coordinates are screenshot FRAME PIXELS, not 0-1000: on a 1920x1080 frame the center is 960,540 (500 is left of center). Worked flower on 1920x1080: stem note shape line 960 860 960 600; petal-top note shape ellipse 900 360 1020 500; center note shape ellipse 920 500 1000 580 — scale proportionally to the actual screenshot size", next_part_hint(self.shapes_executed.len()))}),
                     ),
                 };
             }
@@ -1196,9 +1215,17 @@ impl<T: Transport> Client<T> {
             ));
             let (lx, ly) = *shape.points.last().unwrap();
             let cursor = mapping.to_global(lx, ly).ok();
+            self.shapes_executed.push(shape.kind.clone());
+            let hint = format!(
+                "executed {} shape at frame-pixel coords (frame {}x{}; center {},{}). Ink should be visible in the fresh screenshot; if not, the brush may be too thin/white — pick a thicker dark brush ONCE, then continue. {}",
+                shape.kind,
+                mapping.frame[0], mapping.frame[1],
+                mapping.frame[0] / 2, mapping.frame[1] / 2,
+                next_part_hint(self.shapes_executed.len())
+            );
             return Ok(match cursor {
-                Some((x, y)) => json!({"via":via,"shape":shape.kind,"cursor":[x,y]}),
-                None => json!({"via":via,"shape":shape.kind}),
+                Some((x, y)) => json!({"via":via,"shape":shape.kind,"cursor":[x,y],"hint":hint}),
+                None => json!({"via":via,"shape":shape.kind,"hint":hint}),
             });
         }
         if let Some((verb, rest)) = ink_verb(&c.line) {
@@ -1734,6 +1761,13 @@ mod tests {
         assert!(parse_shape_verb("click 1 2").is_none());
         assert!(parse_shape_verb("note shape ellipse 1 2 3").unwrap().is_err());
         assert!(is_drawing_line("note shape ellipse 900 300 1020 420"));
+        // flower5: checklist feedback + frame-pixel center (not NORM1000)
+        assert!(next_part_hint(0).contains("NEXT part is stem"));
+        assert!(next_part_hint(1).contains("leaf-left"));
+        assert!(next_part_hint(9).contains("complete"));
+        let m = crate::plan::Mapping { region: [0.0, 0.0, 1920.0, 1080.0], frame: [1920, 1080] };
+        assert_eq!(m.to_global(960, 540).unwrap(), (960.5, 540.5));
+        assert!(m.to_global(500, 780).unwrap().0 < 960.0, "500 is left of center");
     }
     #[test]
     fn frame_diff_and_ink_verbs() {
