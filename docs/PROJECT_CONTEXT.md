@@ -198,3 +198,16 @@ FlashCUA steal list (research 28 Dec): local tile-diff settle detection,
 unchanged-screen turn skip, screenshot-history compaction, changed-region
 crop-zoom. Its tile-diff upload/RIL do not transfer to a hosted API;
 JayFlow's bottleneck is API turn latency, not transport.
+
+## Perf/verify/recovery bundle, 28 Dec 2026
+Maintainer evidence: slow per-request processing, unverified endings,
+cursor glitch/stall, one refused command kills the task. Changes:
+recoverable refusals (off_target_window, no_frame_mapping, bad_command
+syntax) become feedback with a fresh frame instead of ok=false, bounded
+at 6 per session; safety refusals still hard-stop. Frames 1440px/JPEG78
+-> 1280px/JPEG74 (-21% pixels/frame), output cap 800->700 tokens,
+text-field settle wait 1500->700ms. Virtual cursor invalidates only
+old+new cursor rects instead of the full screen every 16ms. Guidance:
+verify end state before done, never repeat an identical refused action.
+Live latency/verification still need maintainer Windows runs; offline
+numbers only.
