@@ -215,21 +215,69 @@ pub fn plan_unmapped(line: &Line) -> Result<Vec<PlannedEvent>, String> {
     };
     plan(line, &UNUSED)
 }
+/// A drag is a path, not a teleport: canvas apps (Paint and friends) sample
+/// pointer movement while the button is down, and one instantaneous jump in a
+/// single input batch can leave no ink at all. Interpolate the path into
+/// steps of at most this many global points, paced like a hand.
+pub const DRAG_STEP_POINTS: f64 = 18.0;
+/// Pause between interpolated drag steps.
+pub const DRAG_STEP_MS: u64 = 8;
+/// Longest interpolated drag, in steps (a full-screen stroke stays < ~1.3 s).
+pub const DRAG_MAX_STEPS: usize = 160;
+/// Button dwell for a click: down and up in the same instant is missed by
+/// some apps; a short hold reads as a deliberate press.
+pub const CLICK_DWELL_MS: u64 = 35;
+/// Gap between the two presses of a double click.
+pub const DOUBLE_GAP_MS: u64 = 90;
+
+fn drag_events(map: &Mapping, x1: i64, y1: i64, x2: i64, y2: i64) -> Result<Vec<PlannedEvent>, String> {
+    use PlannedEvent::*;
+    let (sx, sy) = map.to_global(x1, y1)?;
+    let (ex, ey) = map.to_global(x2, y2)?;
+    let dist = (ex - sx).hypot(ey - sy);
+    let steps = ((dist / DRAG_STEP_POINTS).ceil() as usize).clamp(1, DRAG_MAX_STEPS);
+    let mut events = vec![
+        MouseMove { x: sx, y: sy },
+        MouseDown { button: Button::Left },
+        Sleep { ms: 25 },
+    ];
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        events.push(MouseMove {
+            x: sx + (ex - sx) * t,
+            y: sy + (ey - sy) * t,
+        });
+        if i < steps {
+            events.push(Sleep { ms: DRAG_STEP_MS });
+        }
+    }
+    events.push(Sleep { ms: 15 });
+    events.push(MouseUp { button: Button::Left });
+    Ok(events)
+}
+
 /// Events for a pixel line. Element lines go through accessibility instead.
 pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
     use PlannedEvent::*;
     let at = |x, y| map.to_global(x, y).map(|(x, y)| MouseMove { x, y });
-    let click = |button: Button, n: u32| (0..n).flat_map(move |_| [MouseDown { button }, MouseUp { button }]);
+    let click = |button: Button, n: u32| {
+        (0..n).flat_map(move |i| {
+            let gap = if i + 1 < n { DOUBLE_GAP_MS } else { 0 };
+            [
+                MouseDown { button },
+                Sleep { ms: CLICK_DWELL_MS },
+                MouseUp { button },
+                Sleep { ms: gap },
+            ]
+            .into_iter()
+            .filter(move |e| !matches!(e, Sleep { ms: 0 }))
+        })
+    };
     Ok(match line {
         Line::Move { x, y } => vec![at(*x, *y)?],
         Line::Click { x, y, button, count } => std::iter::once(at(*x, *y)?).chain(click(*button, *count)).collect(),
         Line::Double { x, y } => std::iter::once(at(*x, *y)?).chain(click(Button::Left, 2)).collect(),
-        Line::Drag { x1, y1, x2, y2 } => vec![
-            at(*x1, *y1)?,
-            MouseDown { button: Button::Left },
-            at(*x2, *y2)?,
-            MouseUp { button: Button::Left },
-        ],
+        Line::Drag { x1, y1, x2, y2 } => drag_events(map, *x1, *y1, *x2, *y2)?,
         Line::Scroll { x, y, dx, dy } => vec![
             at(*x, *y)?,
             Scroll {
@@ -355,7 +403,7 @@ mod tests {
         let click = plan(&parse("click 640 360").unwrap(), &MAP).unwrap();
         assert_eq!(
             click.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["mouse_move 420.2 230.2", "mouse_down left", "mouse_up left"]
+            ["mouse_move 420.2 230.2", "mouse_down left", "sleep 35", "mouse_up left"]
         );
         let combo = plan(&parse("press cmd+shift+t").unwrap(), &MAP).unwrap();
         assert_eq!(
@@ -373,6 +421,42 @@ mod tests {
         let typed = plan(&parse(r#"type "secret words""#).unwrap(), &MAP).unwrap();
         assert_eq!(typed[0].to_string(), "unicode 12 chars");
         assert!(plan(&parse("click 5000 5").unwrap(), &MAP).is_err());
+    }
+
+    #[test]
+    fn a_drag_is_an_interpolated_paced_path_not_a_teleport() {
+        // Canvas apps sample pointer movement while the button is down; a
+        // single jump in one batch can leave no ink (Paint). The plan must
+        // walk the path in small paced steps and end exactly on target.
+        let events = plan(&parse("drag 100 100 1100 600").unwrap(), &MAP).unwrap();
+        let moves: Vec<(f64, f64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert!(moves.len() > 10, "interpolated steps, got {}", moves.len());
+        for pair in moves.windows(2) {
+            let step = (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
+            assert!(step <= DRAG_STEP_POINTS + 0.01, "step {step} too large");
+        }
+        assert_eq!(moves.first().copied(), Some(MAP.to_global(100, 100).unwrap()));
+        assert_eq!(moves.last().copied(), Some(MAP.to_global(1100, 600).unwrap()));
+        let sleeps = events
+            .iter()
+            .filter(|e| matches!(e, PlannedEvent::Sleep { .. }))
+            .count();
+        assert!(sleeps >= moves.len() - 1, "paced between steps");
+        assert!(matches!(events[1], PlannedEvent::MouseDown { .. }));
+        assert!(matches!(events.last(), Some(PlannedEvent::MouseUp { .. })));
+        // A short drag stays short: one step, no invented path.
+        let short = plan(&parse("drag 100 100 104 102").unwrap(), &MAP).unwrap();
+        let short_moves = short
+            .iter()
+            .filter(|e| matches!(e, PlannedEvent::MouseMove { .. }))
+            .count();
+        assert_eq!(short_moves, 2);
     }
 
     #[test]
