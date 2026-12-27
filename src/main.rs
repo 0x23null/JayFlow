@@ -139,7 +139,7 @@ struct App {
     last_foreground: Option<windows_ui::Foreground>,
     save_status: String,
     running_prompt: String,
-    steer: Option<String>,
+    steer: Vec<String>,
 }
 impl App {
     fn new(ctx: &egui::Context, smoke: bool) -> Self {
@@ -201,7 +201,7 @@ impl App {
             last_foreground: windows_ui::external_foreground(),
             save_status: String::new(),
             running_prompt: String::new(),
-            steer: None,
+            steer: Vec::new(),
         };
         if smoke {
             a.prompt = "Mở ứng dụng ghi chú".into();
@@ -242,6 +242,7 @@ impl App {
         }
         match engine::launch(settings, self.prompt.clone()) {
             Ok(job) => {
+                self.prompt.clear();
                 self.job = Some(job);
                 self.since = Some(Instant::now());
                 self.status = "Đang chuẩn bị…".into();
@@ -393,7 +394,8 @@ impl App {
                     }
                 }
                 Event::Finished(r) => {
-                    if let Some(extra) = self.steer.take() {
+                    if !self.steer.is_empty() {
+                        let extra = self.steer.remove(0);
                         self.job = None;
                         self.consent = None;
                         self.prompt = format!(
@@ -600,12 +602,24 @@ impl App {
                                     );
                                     ui.label(
                                         Rich::new(format!(
-                                            "{} · Esc×2 dừng",
-                                            self.status
+                                            "{} · {}s · {} thao tác · Esc×2 dừng",
+                                            self.status,
+                                            self.since.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+                                            self.log.iter().filter(|l| l.starts_with("action:")).count()
                                         ))
                                         .size(10.)
                                         .color(MUTED),
                                     );
+                                    if !self.steer.is_empty() {
+                                        ui.label(
+                                            Rich::new(format!(
+                                                "Hàng đợi: {}",
+                                                self.steer.join(" · ")
+                                            ))
+                                            .size(10.)
+                                            .color(MINT),
+                                        );
+                                    }
                                 });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -701,7 +715,8 @@ impl App {
                                                 && !self.prompt.trim().is_empty()
                                                 && self.prompt != self.running_prompt
                                             {
-                                                self.steer = Some(self.prompt.clone());
+                                                self.steer.push(self.prompt.clone());
+                        self.prompt.clear();
                                                 self.stop();
                                             }
                                         } else {
