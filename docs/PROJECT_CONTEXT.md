@@ -179,3 +179,22 @@ Settings turns it off so Stop/answers stay clickable, and Esc twice remains
 the native stop. Pill label while busy now says "Esc×2 để dừng". Needs
 real-Windows confirmation that the layered style does not disturb egui
 rendering or the hotkey-expand path.
+
+## Dual-cursor direction, 28 Dec 2026
+
+Skydive's own cursor is not a virtual desktop/video stream. It is a
+click-through transparent overlay (synthetic cursor + glass annotations)
+plus window-targeted background input on the real desktop, with
+human-yielding when the user touches the physical mouse. JayFlow already
+has two of the three pieces: click-through pill (#59) and Background-mode
+posted input. Missing pieces, in order: (1) a separate full-screen
+overlay window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
+WS_EX_NOACTIVATE`, capture-excluded) that animates a synthetic cursor to
+each action's coordinates; (2) Background lane as default for
+single-app tasks, Drive (real cursor) only for canvas/games that ignore
+posted input; (3) UIA patterns (Invoke/Value) alongside PostMessage;
+(4) `WH_MOUSE_LL` human-yielding pause in the background lane.
+FlashCUA steal list (research 28 Dec): local tile-diff settle detection,
+unchanged-screen turn skip, screenshot-history compaction, changed-region
+crop-zoom. Its tile-diff upload/RIL do not transfer to a hosted API;
+JayFlow's bottleneck is API turn latency, not transport.
