@@ -96,10 +96,26 @@ index 4e59111..6cc42ae 100644
  }
  
 diff --git a/src/config/mod.rs b/src/config/mod.rs
-index 00d03ce..56351eb 100644
+index 00d03ce..766b57a 100644
 --- a/src/config/mod.rs
 +++ b/src/config/mod.rs
-@@ -919,7 +919,7 @@ impl ProviderConfig {
+@@ -480,6 +480,7 @@ pub struct ControlSettings {
+     pub monitor_id: Option<String>,
+     pub verify_roi: Option<Rect>,
+     pub action_block_enabled: bool,
++    pub checked_click_enabled: bool,
+     pub x11_repeat_key_gap_ms: Option<u64>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub speech_eot: Option<SpeechEotConfig>,
+@@ -523,6 +524,7 @@ impl Default for ControlSettings {
+             monitor_id: None,
+             verify_roi: None,
+             action_block_enabled: false,
++            checked_click_enabled: false,
+             x11_repeat_key_gap_ms: None,
+             speech_eot: None,
+             microphone: None,
+@@ -919,7 +921,7 @@ impl ProviderConfig {
          Ok(())
      }
  
@@ -109,10 +125,18 @@ index 00d03ce..56351eb 100644
          if [
              Some(self.kind.as_str()),
 diff --git a/src/config/persist.rs b/src/config/persist.rs
-index ccd1b7c..e32a64e 100644
+index ccd1b7c..e2de9cb 100644
 --- a/src/config/persist.rs
 +++ b/src/config/persist.rs
-@@ -642,3 +642,23 @@ macos_stream_idle_secs = 3
+@@ -427,6 +427,7 @@ macos_stream_idle_secs = 3
+         let app = AppConfig::from_toml_str(source).unwrap();
+         assert_eq!(app.routing.iter().count(), 5);
+         assert!(!app.control.action_block_enabled);
++        assert!(!app.control.checked_click_enabled);
+         assert!(app.ui.voice_transcript && app.ui.native_ocr);
+         assert_eq!(app.screenshots.macos_stream_idle_secs, 3);
+         assert_eq!(
+@@ -642,3 +643,23 @@ macos_stream_idle_secs = 3
          assert!(!text.contains("max_disk_mb"));
      }
  }
@@ -582,7 +606,7 @@ index 016f085..75a3138 100644
 +    }
 +}
 diff --git a/src/control/execution.rs b/src/control/execution.rs
-index 321c7f8..5cb134e 100644
+index 321c7f8..cdfea01 100644
 --- a/src/control/execution.rs
 +++ b/src/control/execution.rs
 @@ -184,6 +184,9 @@ pub(super) struct Progress {
@@ -595,23 +619,25 @@ index 321c7f8..5cb134e 100644
  }
  
  pub(super) struct Attempt {
-@@ -196,6 +199,7 @@ pub(super) struct Attempt {
+@@ -196,6 +199,8 @@ pub(super) struct Attempt {
      drag_drop: OnceLock<BoundDecision>,
      wheel: Mutex<Option<Result<BoundDecision, RefusalCode>>>,
      pub resolved: OnceLock<ResolvedAction>,
 +    pub named_button: OnceLock<crate::desktop::semantic::NamedButtonProof>,
++    pub point_button: OnceLock<crate::desktop::semantic::PointButtonProof>,
      #[cfg(any(windows, target_os = "macos"))]
      pub launch: OnceLock<native::ResolvedLaunch>,
      pub semantic: Option<Arc<work::SemanticBinding>>,
-@@ -221,6 +225,7 @@ impl Attempt {
+@@ -221,6 +226,8 @@ impl Attempt {
              drag_drop: OnceLock::new(),
              wheel: Mutex::default(),
              resolved: OnceLock::new(),
 +            named_button: OnceLock::new(),
++            point_button: OnceLock::new(),
              #[cfg(any(windows, target_os = "macos"))]
              launch: OnceLock::new(),
              semantic: None,
-@@ -234,6 +239,7 @@ impl Attempt {
+@@ -234,6 +241,7 @@ impl Attempt {
                  received: None,
                  application: None,
                  held: None,
@@ -620,9 +646,24 @@ index 321c7f8..5cb134e 100644
          }
      }
 diff --git a/src/control/gate.rs b/src/control/gate.rs
-index 4ddd946..ed23be7 100644
+index 4ddd946..548f1c1 100644
 --- a/src/control/gate.rs
 +++ b/src/control/gate.rs
+@@ -134,12 +134,12 @@ fn identical(a: &Update, b: &Update) -> bool {
+     match (a, b) {
+         (
+             Update::Ready(Action::Click {
+-                target: Target::Point(a),
++                target: Target::Point(a) | Target::CheckedPoint { point: a, .. },
+                 button: a_button,
+                 count: a_count,
+             }),
+             Update::Ready(Action::Click {
+-                target: Target::Point(b),
++                target: Target::Point(b) | Target::CheckedPoint { point: b, .. },
+                 button: b_button,
+                 count: b_count,
+             }),
 @@ -425,6 +425,45 @@ pub(super) fn requires_review(update: &Update) -> bool {
      risk_band(update).is_some()
  }
@@ -669,7 +710,19 @@ index 4ddd946..ed23be7 100644
  pub(super) fn risk_band(update: &Update) -> Option<RiskBand> {
      use RiskBand::{HighImpact, RoutineEdit};
      use TextFieldContext::{CommandOrKey, Prose};
-@@ -469,7 +508,7 @@ pub(super) fn risk_band(update: &Update) -> Option<RiskBand> {
+@@ -460,6 +499,11 @@ pub(super) fn risk_band(update: &Update) -> Option<RiskBand> {
+         }
+         Update::Ready(Action::Text(text)) if shell(text, CommandOrKey) => Some(HighImpact),
+         Update::Ready(Action::Text(text)) => control_band(text),
++        Update::Ready(Action::Click {
++            target: Target::CheckedPoint { label, .. },
++            ..
++        }) => (destructive(label) || vietnamese_review_label(label) || shell(label, CommandOrKey))
++            .then_some(HighImpact),
+         Update::Ready(
+             Action::Click {
+                 target: Target::Query(label),
+@@ -469,7 +513,7 @@ pub(super) fn risk_band(update: &Update) -> Option<RiskBand> {
                  to: Target::Query(label),
                  ..
              },
@@ -678,7 +731,7 @@ index 4ddd946..ed23be7 100644
          Update::SemanticAction {
              intent,
              target,
-@@ -479,7 +518,10 @@ pub(super) fn risk_band(update: &Update) -> Option<RiskBand> {
+@@ -479,7 +523,10 @@ pub(super) fn risk_band(update: &Update) -> Option<RiskBand> {
                  "open_url" | "launch_app" | "focus_window" => Prose,
                  _ => CommandOrKey,
              };
@@ -690,7 +743,31 @@ index 4ddd946..ed23be7 100644
                  || shell(intent, context)
                  || shell(target, context)
                  || destructive(target)
-@@ -906,6 +948,64 @@ pub(super) fn recheck(
+@@ -531,6 +578,10 @@ pub(super) fn summary(update: &Update) -> String {
+         Update::Ready(Action::Key { chord }) => chord.join("+"),
+         Update::Ready(Action::Wait(delay)) => format!("Wait {} ms", delay.as_millis()),
+         Update::Ready(Action::Text(text)) => format!("Type {}", visible_payload(text)),
++        Update::Ready(Action::Click {
++            target: Target::CheckedPoint { label, .. },
++            ..
++        }) => format!("Check and click {}", visible_payload(label)),
+         Update::Ready(Action::Click {
+             target: Target::Query(label),
+             ..
+@@ -592,6 +643,12 @@ pub(super) fn details(
+         });
+     }
+     let target_text = |t: &Target| match t {
++        Target::CheckedPoint { point, label } => Some(format!(
++            "{} ({:.0}%, {:.0}%)",
++            visible_payload(label),
++            point.x * 100.,
++            point.y * 100.
++        )),
+         Target::Node(id) => Some(format!("#{id}")),
+         Target::Query(q) => Some(q.trim().to_owned()).filter(|s| !s.is_empty()),
+         Target::Point(p) => Some(format!("{:.0}%, {:.0}%", p.x * 100., p.y * 100.)),
+@@ -906,6 +963,64 @@ pub(super) fn recheck(
  mod tests {
      use super::*;
  
@@ -755,6 +832,39 @@ index 4ddd946..ed23be7 100644
      #[test]
      fn del_depends_on_the_field_but_unambiguous_shell_verbs_always_escalate() {
          use RiskBand::{HighImpact, RoutineEdit};
+@@ -1383,6 +1498,32 @@ mod tests {
+         })
+     }
+ 
++    #[test]
++    fn jayflow_checked_click_repeat_guard_keeps_same_pixel_streak() {
++        let checked = |x, label: &str| {
++            Update::Ready(Action::Click {
++                target: Target::CheckedPoint {
++                    point: NormPoint { x, y: 0.5 },
++                    label: label.into(),
++                },
++                button: MouseButton::Left,
++                count: 1,
++            })
++        };
++        let ordinary = click(0.25, 0.5, MouseButton::Left, 1);
++        assert!(identical(&ordinary, &checked(0.254, "Pencil")));
++        assert!(identical(&checked(0.254, "Pencil"), &ordinary));
++        assert!(identical(
++            &checked(0.254, "Pencil"),
++            &checked(0.258, "Brushes")
++        ));
++        assert!(!identical(&ordinary, &checked(0.40, "Pencil")));
++        assert!(!identical(
++            &click(0.25, 0.5, MouseButton::Right, 1),
++            &checked(0.25, "Pencil")
++        ));
++    }
++
+     #[test]
+     fn neighboring_point_clicks_keep_the_streak_even_after_a_block() {
+         let mut guard = RepeatGuard::default();
 diff --git a/src/control/instant.rs b/src/control/instant.rs
 index 3c2a7bd..73536ed 100644
 --- a/src/control/instant.rs
@@ -890,8 +1000,48 @@ index 3c2a7bd..73536ed 100644
 +        assert_eq!(system_app(input), None);
 +    }
 +}
+diff --git a/src/control/mod.rs b/src/control/mod.rs
+index b3df73b..9db9623 100644
+--- a/src/control/mod.rs
++++ b/src/control/mod.rs
+@@ -1005,6 +1005,7 @@ pub struct ControlConfig {
+     pub review_policy: ReviewPolicy,
+     pub pacing: ActionPacing,
+     pub action_block_enabled: bool,
++    pub checked_click_enabled: bool,
+     pub motion_trail: bool,
+     pub wake_enabled: bool,
+     pub wake_words: Vec<String>,
+@@ -1077,6 +1078,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
+             review_policy: settings.review_policy,
+             pacing: settings.pacing,
+             action_block_enabled: settings.action_block_enabled,
++            checked_click_enabled: settings.checked_click_enabled,
+             motion_trail: false,
+             wake_enabled: settings.wake_enabled,
+             wake_words: settings.wake_words.clone(),
+diff --git a/src/control/motion.rs b/src/control/motion.rs
+index 562cffe..234160f 100644
+--- a/src/control/motion.rs
++++ b/src/control/motion.rs
+@@ -39,6 +39,7 @@ pub(super) fn goal(action: Action) -> Result<MotorGoal, ControlError> {
+         }
+     };
+     let valid = |target: &Target| match target {
++        Target::CheckedPoint { .. } => false,
+         Target::Node(_) => true,
+         Target::Point(point) => canvas::point(*point),
+         Target::Query(query) => !query.trim().is_empty(),
+@@ -133,6 +134,7 @@ fn target_not_found(
+     let kind = |target: &Target| match target {
+         Target::Query(_) => "query",
+         Target::Node(_) => "node",
++        Target::CheckedPoint { .. } => "checked_point",
+         Target::Point(_) => "point",
+     };
+     let (op, target) = match goal {
 diff --git a/src/control/owner.rs b/src/control/owner.rs
-index 98a82e6..fe831c8 100644
+index 98a82e6..d2ba4a7 100644
 --- a/src/control/owner.rs
 +++ b/src/control/owner.rs
 @@ -407,6 +407,10 @@ pub(super) struct Owner {
@@ -1000,10 +1150,34 @@ index 98a82e6..fe831c8 100644
              desktop: self.desktop.clone(),
              overlay: self.overlay.clone(),
              capture_request: self.capture_request.clone(),
-@@ -2106,6 +2140,19 @@ impl Owner {
+@@ -2106,6 +2140,43 @@ impl Owner {
              self.respond(reply, result);
              return;
          }
++        // Checked coordinate is internal, current native model only. Do not
++        // allow local/external protocol, blocks, Guide or dry-run to submit it.
++        if matches!(
++            &update,
++            Update::Ready(Action::Click {
++                target: Target::CheckedPoint { .. },
++                ..
++            })
++        ) && (!cfg!(all(feature = "jayflow-desktop", windows))
++            || !from_brain
++            || reply.tool.is_none()
++            || self.binding.kind != SurfaceKind::Native
++            || !self.config.checked_click_enabled
++            || !matches!(
++                self.config.execution_mode,
++                ExecutionMode::Standard | ExecutionMode::StepConfirm
++            ))
++        {
++            self.respond(
++                reply,
++                Ok(ResultMsg::Failed("Checked click unavailable".into())),
++            );
++            return;
++        }
 +        // Experimental stroke blocks are model-origin, native-surface only.
 +        // External/local submissions cannot opt in through raw protocol fields.
 +        if matches!(&update, Update::Block(block) if block.steps().iter().any(|step| matches!(step, ActionBlockStep::Drag { .. })))
@@ -1020,7 +1194,7 @@ index 98a82e6..fe831c8 100644
          if matches!(update, Update::Block(_))
              && (!self.config.action_block_enabled
                  || self.config.execution_mode == ExecutionMode::Guide)
-@@ -2622,7 +2669,8 @@ impl Owner {
+@@ -2622,7 +2693,8 @@ impl Owner {
                              reply.post_frame = Some(Box::new(after.clone()));
                          }
                          if progress.is_none() {
@@ -1031,18 +1205,36 @@ index 98a82e6..fe831c8 100644
                          }
                      }
 diff --git a/src/control/owner/admission.rs b/src/control/owner/admission.rs
-index d456435..eded54f 100644
+index d456435..12157f0 100644
 --- a/src/control/owner/admission.rs
 +++ b/src/control/owner/admission.rs
-@@ -102,7 +102,7 @@ impl SafetyAdmission {
+@@ -100,9 +100,15 @@ impl SafetyAdmission {
+             && !policy.review_actions.contains(&ActionClass::Drag);
+         // Local restrictions and native launch identity must be settled before
          // sending an otherwise admissible proposal to optional risk advice.
-         let resolve_first = work.entry.is_some()
+-        let resolve_first = work.entry.is_some()
++        let resolve_first = matches!(
++            update,
++            Update::Ready(Action::Click {
++                target: Target::CheckedPoint { .. },
++                ..
++            })
++        ) || work.entry.is_some()
              || (!streaming_drag && *policy != Default::default())
 -            || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app"));
 +            || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app") || intent.eq_ignore_ascii_case("click_named_button"));
          if !resolve_first && base == AdmissionDecision::Allow {
              base = self.advice(update, work, None).await?;
          }
+@@ -347,7 +353,7 @@ impl SafetyAdmission {
+                 ..
+             }) => (None, Some(work.before().await?.frame)),
+             Update::Ready(Action::Click {
+-                target: Target::Point(_),
++                target: Target::Point(_) | Target::CheckedPoint { .. },
+                 ..
+             }) if self.visual_context => (None, Some(risk_capture(work, fresh).await?.frame)),
+             _ => (None, None),
 diff --git a/src/control/owner/dialogue.rs b/src/control/owner/dialogue.rs
 index ded3a78..8862a50 100644
 --- a/src/control/owner/dialogue.rs
@@ -1099,10 +1291,10 @@ index dc62775..b5b8e29 100644
              playback_precision: audio
                  .as_ref()
 diff --git a/src/control/owner/feedback.rs b/src/control/owner/feedback.rs
-index 7971788..7a7800d 100644
+index 7971788..fa4d232 100644
 --- a/src/control/owner/feedback.rs
 +++ b/src/control/owner/feedback.rs
-@@ -278,6 +278,18 @@ impl DesktopBackend for ActionFeedback {
+@@ -278,6 +278,29 @@ impl DesktopBackend for ActionFeedback {
          self.desktop.text_entry_evidence()
      }
  
@@ -1118,10 +1310,21 @@ index 7971788..7a7800d 100644
 +        self.desktop.named_button(expected, label, excluded_apps)
 +    }
 +
++    fn point_button<'a>(
++        &'a self,
++        expected: &'a crate::desktop::WindowIdentity,
++        label: &'a str,
++        point: (i32, i32),
++        excluded_apps: &'a [String],
++    ) -> BoxFuture<'a, Result<crate::desktop::semantic::PointButtonProof, DesktopError>> {
++        self.desktop
++            .point_button(expected, label, point, excluded_apps)
++    }
++
      fn binding(&self) -> SurfaceBinding {
          self.desktop.binding()
      }
-@@ -401,6 +413,12 @@ impl DesktopBackend for ActionFeedback {
+@@ -401,6 +424,12 @@ impl DesktopBackend for ActionFeedback {
          self.desktop.release_all_inputs()
      }
  
@@ -1678,7 +1881,7 @@ index de124dc..7b03dbc 100644
          capture_request: Default::default(),
          client_frame: false,
 diff --git a/src/control/validation.rs b/src/control/validation.rs
-index 297ea72..45d2c7a 100644
+index 297ea72..297b14b 100644
 --- a/src/control/validation.rs
 +++ b/src/control/validation.rs
 @@ -74,6 +74,12 @@ impl ControlValidation {
@@ -1694,8 +1897,43 @@ index 297ea72..45d2c7a 100644
                  require(
                      !expected_effect.trim().is_empty(),
                      "expected_effect must describe the expected change",
-@@ -166,6 +172,11 @@ impl ControlValidation {
+@@ -108,6 +114,20 @@ impl ControlValidation {
+             | Action::Inspect {
+                 target: Some(target),
+             } => check_target("target", target),
++            Action::Click {
++                target: Target::CheckedPoint { point: p, label },
++                count,
++                button,
++            } => {
++                require(
++                    cfg!(all(feature = "jayflow-desktop", windows))
++                        && *count == 1
++                        && *button == crate::desktop::MouseButton::Left
++                        && crate::desktop::semantic::valid_button_label(label),
++                    "Checked click requires one exact label and single left click",
++                )?;
++                point("target.point", *p)
++            }
+             Action::Click { target, count, .. } => {
+                 check_target("target", target)?;
+                 require(*count > 0, "Click count must be in [1,255]")
+@@ -164,8 +184,25 @@ impl ControlValidation {
+         let mut wait = 0;
+         let mut text = 0;
          let mut actuating = false;
++        require(
++            !workflow.steps.iter().any(|step| {
++                matches!(
++                    step,
++                    WorkflowStep::Click {
++                        target: Target::CheckedPoint { .. },
++                        ..
++                    }
++                )
++            }),
++            "Checked click is not a workflow action",
++        )?;
          for step in &workflow.steps {
              match step {
 +                WorkflowStep::Drag { .. } => {
@@ -1706,7 +1944,23 @@ index 297ea72..45d2c7a 100644
                  WorkflowStep::Wait { ms } => {
                      require(*ms <= MAX_WORKFLOW_WAIT_MS, "Workflow wait exceeds 1000 ms")?;
                      wait += ms;
-@@ -203,6 +214,25 @@ impl ControlValidation {
+@@ -199,10 +236,41 @@ impl ControlValidation {
+     }
+ 
+     pub fn action_block(block: &ActionBlock) -> Result<(), ControlError> {
++        require(
++            !block.steps().iter().any(|step| {
++                matches!(
++                    step,
++                    super::ActionBlockStep::Click {
++                        target: Target::CheckedPoint { .. },
++                        ..
++                    }
++                )
++            }),
++            "Checked click is not a block action",
++        )?;
+         require(
              (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),
              "Expected 1 to 3 steps",
          )?;
@@ -1732,8 +1986,19 @@ index 297ea72..45d2c7a 100644
          block
              .steps()
              .iter()
+@@ -224,6 +292,10 @@ fn nonblank(text: &str) -> Result<(), ControlError> {
+ 
+ fn check_target(field: &str, target: &Target) -> Result<(), ControlError> {
+     match target {
++        Target::CheckedPoint { .. } => require(
++            false,
++            "Checked point is only valid for a single native click",
++        ),
+         Target::Node(_) => Ok(()),
+         Target::Point(p) => point(&format!("{field}.point"), *p),
+         Target::Query(query) => require(
 diff --git a/src/control/work.rs b/src/control/work.rs
-index 34e1a81..95c4579 100644
+index 34e1a81..f198746 100644
 --- a/src/control/work.rs
 +++ b/src/control/work.rs
 @@ -48,6 +48,7 @@ pub(super) struct Work {
@@ -1753,7 +2018,7 @@ index 34e1a81..95c4579 100644
      pub overlay: Arc<dyn Overlay>,
      pub capture_request: CaptureRequest,
      /// Client captures return to their own slot and never become Brain feedback.
-@@ -109,6 +112,67 @@ impl Work {
+@@ -109,6 +112,127 @@ impl Work {
              .map_or(self.ctx.deadline, |a| a.deadline.min(self.ctx.deadline))
      }
  
@@ -1818,10 +2083,70 @@ index 34e1a81..95c4579 100644
 +        Ok(probe)
 +    }
 +
++    async fn point_button_proof(
++        &self,
++        frame: &Observation,
++        label: &str,
++        point: (i32, i32),
++    ) -> Result<crate::desktop::semantic::PointButtonProof, ControlError> {
++        let stale = || DesktopError::Preflight(RefusalCode::StaleTarget);
++        if self.binding.kind != SurfaceKind::Native
++            || self.desktop.binding() != self.binding
++            || !crate::desktop::semantic::valid_button_label(label)
++        {
++            return Err(stale().into());
++        }
++        let window = self.desktop.window_identity(frame).ok_or_else(stale)?;
++        let app = window.app.as_deref().ok_or_else(stale)?;
++        let settings = &self.policy.gate.settings;
++        if (!settings.allowed_apps.is_empty()
++            && !settings
++                .allowed_apps
++                .iter()
++                .any(|id| id.eq_ignore_ascii_case(app)))
++            || settings
++                .denied_apps
++                .iter()
++                .any(|id| id.eq_ignore_ascii_case(app))
++            || crate::desktop::semantic::app_excluded(&self.excluded_apps, || Some(app))
++        {
++            return Err(DesktopError::Preflight(RefusalCode::PolicyDenied).into());
++        }
++        let geometry =
++            execution::window_geometry(self.desktop.as_ref(), frame).ok_or_else(stale)?;
++        let visible = geometry
++            .visible_frame_bounds
++            .unwrap_or(geometry.outer_bounds);
++        let probe = self
++            .wait(
++                self.desktop
++                    .point_button(&window, label, point, &self.excluded_apps),
++            )
++            .await?;
++        if probe.window != window
++            || probe.point != point
++            || !probe.bounds.contains(point.0, point.1)
++            || crate::models::motor::center(probe.bounds, frame.bounds).is_err()
++            || crate::models::motor::center(probe.bounds, visible).is_err()
++        {
++            return Err(stale().into());
++        }
++        if self
++            .hit_window(point, &window)
++            .await
++            .map_err(DesktopError::Preflight)?
++            .as_ref()
++            != Some(&window)
++        {
++            return Err(stale().into());
++        }
++        Ok(probe)
++    }
++
      /// Node numbers are local to a traversal. They are never motor queries.
      pub(super) fn node_location(
          &self,
-@@ -561,11 +625,12 @@ impl Work {
+@@ -561,11 +685,12 @@ impl Work {
          from: Option<NormPoint>,
          to: NormPoint,
      ) -> Result<(), DesktopError> {
@@ -1839,7 +2164,39 @@ index 34e1a81..95c4579 100644
          Ok(())
      }
  
-@@ -639,6 +704,31 @@ impl Work {
+@@ -611,6 +736,31 @@ impl Work {
+             Update::Ready(Action::Move { target }) => {
+                 ResolvedStep::Move(self.locate(frame, source, target, "move").await?)
+             }
++            Update::Ready(Action::Click {
++                target: Target::CheckedPoint { point, label },
++                button: MouseButton::Left,
++                count: 1,
++            }) => {
++                let pixel = point.to_pixel(source)?;
++                let proof = self.point_button_proof(frame, label, pixel).await?;
++                let attempt = self
++                    .attempt
++                    .as_ref()
++                    .ok_or(DesktopError::Preflight(RefusalCode::StaleContext))?;
++                if attempt.point_button.get().is_some_and(|p| p != &proof) {
++                    return Err(attempt.refuse(RefusalCode::StaleTarget));
++                }
++                let bounds = proof.bounds;
++                let _ = attempt.point_button.set(proof);
++                ResolvedStep::Click {
++                    target: HudTarget {
++                        point: pixel,
++                        bounds: Some(bounds),
++                    },
++                    button: MouseButton::Left,
++                    count: 1,
++                }
++            }
+             Update::Ready(Action::Click {
+                 target,
+                 button,
+@@ -639,6 +789,31 @@ impl Work {
                          ResolvedStep::LaunchApp(native::resolve_launch(self, target).await?)
                      }
                      "focus_window" => ResolvedStep::FocusWindow(target.clone()),
@@ -1871,7 +2228,60 @@ index 34e1a81..95c4579 100644
                      "clipboard_paste" if target.is_empty() => ResolvedStep::Key {
                          chord: self.desktop.paste_chord(),
                      },
-@@ -1131,6 +1221,47 @@ impl Work {
+@@ -979,6 +1154,52 @@ impl Work {
+         let mut grounded = false;
+         let mut effect = String::new();
+         let (receipt, target_roi) = match update {
++            Update::Ready(Action::Click {
++                target: Target::CheckedPoint { label, .. },
++                button: MouseButton::Left,
++                count: 1,
++            }) => {
++                effect = "The requested button was clicked.".into();
++                let attempt = self
++                    .attempt
++                    .as_ref()
++                    .ok_or(DesktopError::Preflight(RefusalCode::StaleContext))?;
++                let expected = attempt
++                    .point_button
++                    .get()
++                    .ok_or_else(|| attempt.refuse(RefusalCode::StaleContext))?;
++                let proof = self
++                    .point_button_proof(&before, &label, expected.point)
++                    .await?;
++                if &proof != expected {
++                    return Err(attempt.refuse(RefusalCode::StaleTarget));
++                }
++                let Some(policy::PolicyAction::Native(ResolvedStep::Click {
++                    target: bound,
++                    button: MouseButton::Left,
++                    count: 1,
++                })) = attempt.bound.get().map(|b| &b.request().action)
++                else {
++                    return Err(attempt.refuse(RefusalCode::StaleTarget));
++                };
++                if bound.point != proof.point || bound.bounds != Some(proof.bounds) {
++                    return Err(attempt.refuse(RefusalCode::StaleTarget));
++                }
++                let point = NormPoint::from_pixel(before.bounds, proof.point.0, proof.point.1)?;
++                let roi = motion::target_roi(before.bounds, *bound, None);
++                (
++                    self.apply(
++                        &before,
++                        Primitive::Click {
++                            point,
++                            button: MouseButton::Left,
++                            count: 1,
++                        },
++                    )
++                    .await?,
++                    roi,
++                )
++            }
+             Update::SemanticAction {
+                 intent,
+                 target,
+@@ -1131,6 +1352,47 @@ impl Work {
                          }
                          (receipt, None)
                      }
@@ -1919,7 +2329,7 @@ index 34e1a81..95c4579 100644
                      name if name == "click" || gate::destructive(name) => {
                          let query = if target.trim().is_empty() {
                              intent
-@@ -1192,6 +1323,32 @@ impl Work {
+@@ -1192,6 +1454,32 @@ impl Work {
              Err(failure) => return Ok(failure),
          };
          let observation_id = after.observation_id;
@@ -1952,7 +2362,7 @@ index 34e1a81..95c4579 100644
          let check = Check {
              target_roi,
              before,
-@@ -1200,7 +1357,7 @@ impl Work {
+@@ -1200,7 +1488,7 @@ impl Work {
              predicate,
              stop_condition: None,
          };
@@ -1961,7 +2371,7 @@ index 34e1a81..95c4579 100644
              native::verify_focused_window_id(&check.after, expected_id)
          } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
              && native::focused(&check.after, target)
-@@ -1213,7 +1370,7 @@ impl Work {
+@@ -1213,7 +1501,7 @@ impl Work {
                  deadline: self.deadline(),
                  ..self.ctx.clone()
              };
@@ -1970,7 +2380,7 @@ index 34e1a81..95c4579 100644
                  Ok(verdict) => verdict,
                  Err(error) => {
                      return Ok(ResultMsg::AppliedUnverified {
-@@ -1223,6 +1380,79 @@ impl Work {
+@@ -1223,6 +1511,79 @@ impl Work {
                  }
              }
          };
@@ -2050,7 +2460,7 @@ index 34e1a81..95c4579 100644
          Ok(ResultMsg::Verified(Evidence {
              observation_id,
              verdict,
-@@ -1235,7 +1465,10 @@ impl execution::Attempt {
+@@ -1235,7 +1596,10 @@ impl execution::Attempt {
      fn record_edge(&self, id: u64, result: &Result<Receipt, ControlError>, sent: bool) {
          use DispatchDisposition::*;
          match result {
@@ -2199,10 +2609,10 @@ index b95146a..37f40c8 100644
                      .is_ok_and(|exe| spawn_console(&exe, &self.0.config, self.0.config_explicit));
                  return if spawned {
 diff --git a/src/desktop/driver.rs b/src/desktop/driver.rs
-index b2d6459..3131494 100644
+index b2d6459..0671de9 100644
 --- a/src/desktop/driver.rs
 +++ b/src/desktop/driver.rs
-@@ -303,6 +303,18 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
+@@ -303,6 +303,31 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
      fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
          None
      }
@@ -2218,10 +2628,23 @@ index b2d6459..3131494 100644
 +            ))
 +        }
 +    }
++    fn point_button<'a>(
++        &'a self,
++        _expected: &'a WindowIdentity,
++        _label: &'a str,
++        _point: (i32, i32),
++        _excluded_apps: &'a [String],
++    ) -> impl Future<Output = Result<semantic::PointButtonProof, DesktopError>> + Send {
++        async {
++            Err(DesktopError::Unavailable(
++                "Checked point unavailable".into(),
++            ))
++        }
++    }
      fn text_entry_evidence(
          &self,
      ) -> impl Future<Output = Result<TextEntryEvidence, DesktopError>> + Send {
-@@ -611,6 +623,47 @@ impl<D: Driver> Drop for Action<'_, D> {
+@@ -611,6 +636,47 @@ impl<D: Driver> Drop for Action<'_, D> {
      }
  }
  
@@ -2269,7 +2692,7 @@ index b2d6459..3131494 100644
  impl<D: Driver> Action<'_, D> {
      pub(crate) fn check(&self) -> Result<(), DesktopError> {
          if self.token.is_cancelled()
-@@ -791,6 +844,12 @@ impl<D: Driver> Action<'_, D> {
+@@ -791,6 +857,12 @@ impl<D: Driver> Action<'_, D> {
          let steps = ticks - u32::from(destination.is_some());
          let arrival = started + duration * steps / ticks;
          let release = started + duration;
@@ -2282,7 +2705,7 @@ index b2d6459..3131494 100644
          let stale = DesktopError::Preflight(crate::control::RefusalCode::StaleTarget);
          // Keep a single monitor alive across ticks, including skipped samples.
          let mut lost = std::pin::pin!(async {
-@@ -845,9 +904,16 @@ impl<D: Driver> Action<'_, D> {
+@@ -845,9 +917,16 @@ impl<D: Driver> Action<'_, D> {
              biased;
              result = self.preflight_for(pin) => {
                  result?;
@@ -2301,7 +2724,7 @@ index b2d6459..3131494 100644
                  result?;
                  Err(stale)
              }
-@@ -1247,6 +1313,15 @@ impl<D: Driver> DesktopBackend for D {
+@@ -1247,6 +1326,31 @@ impl<D: Driver> DesktopBackend for D {
          Driver::review_scroll_owner(self, event)
      }
  
@@ -2314,14 +2737,30 @@ index b2d6459..3131494 100644
 +        Box::pin(Driver::named_button(self, expected, label, excluded_apps))
 +    }
 +
++    fn point_button<'a>(
++        &'a self,
++        expected: &'a WindowIdentity,
++        label: &'a str,
++        point: (i32, i32),
++        excluded_apps: &'a [String],
++    ) -> BoxFuture<'a, Result<semantic::PointButtonProof, DesktopError>> {
++        Box::pin(Driver::point_button(
++            self,
++            expected,
++            label,
++            point,
++            excluded_apps,
++        ))
++    }
++
      fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
          Box::pin(Driver::text_entry_evidence(self))
      }
 diff --git a/src/desktop/mod.rs b/src/desktop/mod.rs
-index 2942c6f..b2af233 100644
+index 2942c6f..7d41456 100644
 --- a/src/desktop/mod.rs
 +++ b/src/desktop/mod.rs
-@@ -265,6 +265,19 @@ pub trait DesktopBackend: Send + Sync {
+@@ -265,6 +265,33 @@ pub trait DesktopBackend: Send + Sync {
          None
      }
  
@@ -2338,14 +2777,28 @@ index 2942c6f..b2af233 100644
 +        })
 +    }
 +
++    fn point_button<'a>(
++        &'a self,
++        _expected: &'a WindowIdentity,
++        _label: &'a str,
++        _point: (i32, i32),
++        _excluded_apps: &'a [String],
++    ) -> BoxFuture<'a, Result<semantic::PointButtonProof, DesktopError>> {
++        Box::pin(async {
++            Err(DesktopError::Unavailable(
++                "Checked point unavailable".into(),
++            ))
++        })
++    }
++
      fn preflight<'a>(&'a self, _target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
          Box::pin(std::future::ready(CheckResult::Unavailable))
      }
 diff --git a/src/desktop/semantic.rs b/src/desktop/semantic.rs
-index e020feb..0f45328 100644
+index e020feb..5fa3c98 100644
 --- a/src/desktop/semantic.rs
 +++ b/src/desktop/semantic.rs
-@@ -67,6 +67,47 @@ pub enum EntryReason {
+@@ -67,6 +67,57 @@ pub enum EntryReason {
      Excluded,
  }
  
@@ -2364,6 +2817,16 @@ index e020feb..0f45328 100644
 +        let y = i32::try_from(self.bounds.height.checked_sub(1)? / 2).ok()?;
 +        Some((self.bounds.x.checked_add(x)?, self.bounds.y.checked_add(y)?))
 +    }
++}
++
++/// Local proof for an explicitly proposed coordinate, NOT a global named
++/// search. No raw label or content is returned to the planner.
++#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct PointButtonProof {
++    pub window: WindowIdentity,
++    pub bounds: Rect,
++    pub runtime_id: Vec<i32>,
++    pub point: (i32, i32),
 +}
 +
 +pub(crate) fn valid_button_label(label: &str) -> bool {
@@ -2394,21 +2857,22 @@ index e020feb..0f45328 100644
  pub struct EntryEvidence {
      pub window: Option<WindowIdentity>,
 diff --git a/src/desktop/semantic/uia.rs b/src/desktop/semantic/uia.rs
-index 2255528..ec9231b 100644
+index 2255528..9ab086f 100644
 --- a/src/desktop/semantic/uia.rs
 +++ b/src/desktop/semantic/uia.rs
-@@ -22,7 +22,9 @@ use crate::{
+@@ -22,7 +22,10 @@ use crate::{
      desktop::{
          DesktopError, EntryEvidence, EntryReason, EntrySource, EntryState, Rect, SemanticSnapshot,
          WindowIdentity,
 -        semantic::{SemanticNode, SemanticProvider, SnapshotBuilder, SnapshotLimits},
 +        semantic::{
-+            NamedButtonProof, SemanticNode, SemanticProvider, SnapshotBuilder, SnapshotLimits,
++            NamedButtonProof, PointButtonProof, SemanticNode, SemanticProvider, SnapshotBuilder,
++            SnapshotLimits,
 +        },
      },
      subprocess::{
          HelperConfig, HelperError, HelperKind, OsSupervisor, STATELESS_TIMEOUT, Supervisor,
-@@ -54,6 +56,13 @@ enum Query {
+@@ -54,6 +57,21 @@ enum Query {
      Editor {
          classify: bool,
      },
@@ -2419,10 +2883,18 @@ index 2255528..ec9231b 100644
 +        excluded_apps: Vec<String>,
 +        timeout: Duration,
 +    },
++    #[cfg(windows)]
++    PointButton {
++        expected: WindowIdentity,
++        label: String,
++        point: (i32, i32),
++        excluded_apps: Vec<String>,
++        timeout: Duration,
++    },
      Snapshot {
          binding: SurfaceBindingRef,
          topology_revision: u64,
-@@ -63,6 +72,28 @@ enum Query {
+@@ -63,6 +81,28 @@ enum Query {
      },
  }
  
@@ -2451,32 +2923,39 @@ index 2255528..ec9231b 100644
  #[derive(Serialize, Deserialize)]
  enum Reply {
      Entry {
-@@ -72,6 +103,10 @@ enum Reply {
+@@ -72,6 +112,12 @@ enum Reply {
          element: Option<Element>,
      },
      Snapshot(SemanticSnapshot),
 +    #[cfg(windows)]
 +    NamedButton(NamedButtonProof),
 +    #[cfg(windows)]
++    PointButton(PointButtonProof),
++    #[cfg(windows)]
 +    NamedButtonUnavailable(NamedButtonFailure),
      Unavailable(EntryReason),
  }
  
-@@ -134,6 +169,8 @@ impl Client {
+@@ -134,6 +180,10 @@ impl Client {
              #[cfg(windows)]
              Query::Editor { .. } => (HelperKind::SemanticEntry, STATELESS_TIMEOUT),
              Query::Snapshot { limits, .. } => (HelperKind::SemanticSnapshot, limits.timeout),
 +            #[cfg(windows)]
-+            Query::NamedButton { timeout, .. } => (HelperKind::SemanticSnapshot, *timeout),
++            Query::NamedButton { timeout, .. } | Query::PointButton { timeout, .. } => {
++                (HelperKind::SemanticSnapshot, *timeout)
++            }
          };
          let mut config = HelperConfig::new(kind, self.executable.clone(), MAX_REQUEST, MAX_REPLY);
          config.args.push(HELPER_ARG.into());
-@@ -147,6 +184,14 @@ impl Client {
+@@ -147,6 +197,17 @@ impl Client {
              let remaining = timeout.saturating_sub(started.elapsed());
              limits.timeout = remaining - remaining / 10;
          }
 +        #[cfg(windows)]
 +        if let Query::NamedButton {
++            timeout: budget, ..
++        }
++        | Query::PointButton {
 +            timeout: budget, ..
 +        } = &mut query
 +        {
@@ -2486,10 +2965,60 @@ index 2255528..ec9231b 100644
          let request = serde_json::to_vec(&query).map_err(|_| transport_error(HelperError::Io))?;
          // A conservative local sampling epoch just before handoff. The child
          // measures only its own elapsed time. Never compare process Instants.
-@@ -161,6 +206,58 @@ impl Client {
+@@ -161,6 +222,108 @@ impl Client {
  
  #[cfg(windows)]
  impl super::SemanticCoordinator {
++    /// Verify only the caller's fixed point and exact label. No search,
++    /// target relocation, UIA invocation or action authority.
++    pub(crate) async fn point_button(
++        &self,
++        expected: &WindowIdentity,
++        label: &str,
++        point: (i32, i32),
++        excluded_apps: &[String],
++    ) -> Result<PointButtonProof, DesktopError> {
++        let unavailable = || DesktopError::Unavailable("Checked point unavailable".into());
++        if !super::valid_button_label(label)
++            || expected.process_id.is_none()
++            || expected.lifetime.is_none()
++            || super::app_excluded(excluded_apps, || expected.app.as_deref())
++        {
++            return Err(unavailable());
++        }
++        let client = Client {
++            executable: HELPER_EXE.get().ok_or_else(unavailable)?,
++            clock_origin: Instant::now(),
++        };
++        let timeout = Duration::from_millis(1500);
++        let (_, reply) = self
++            .traversal
++            .run(timeout, || {
++                Box::pin(client.query(Query::PointButton {
++                    expected: expected.clone(),
++                    label: label.to_owned(),
++                    point,
++                    excluded_apps: excluded_apps.to_vec(),
++                    timeout,
++                }))
++            })
++            .await?;
++        match reply {
++            Reply::PointButton(proof)
++                if &proof.window == expected
++                    && proof.point == point
++                    && !proof.runtime_id.is_empty()
++                    && proof.runtime_id.len() <= 64
++                    && proof.bounds.width > 0
++                    && proof.bounds.height > 0
++                    && proof.bounds.contains(point.0, point.1) =>
++            {
++                Ok(proof)
++            }
++            _ => Err(unavailable()),
++        }
++    }
++
 +    /// Resolve one named button in the isolated helper. Only the selected
 +    /// geometry and identity return, never the names of any other controls.
 +    pub(crate) async fn named_button(
@@ -2545,7 +3074,7 @@ index 2255528..ec9231b 100644
      /// Reuse the supervised entry slot and timeout. The child never returns
      /// Name, Value, TextPattern data or the raw ARIA property string.
      pub(crate) async fn focused_editor(
-@@ -312,7 +409,7 @@ mod native {
+@@ -312,7 +475,7 @@ mod native {
      use super::*;
      use crate::desktop::win32;
      use windows::Win32::{
@@ -2554,7 +3083,7 @@ index 2255528..ec9231b 100644
          System::{
              Com::{
                  CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-@@ -322,8 +419,9 @@ mod native {
+@@ -322,8 +485,9 @@ mod native {
          },
          UI::Accessibility::{
              CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
@@ -2566,7 +3095,7 @@ index 2255528..ec9231b 100644
              UIA_PROPERTY_ID,
          },
      };
-@@ -359,6 +457,15 @@ mod native {
+@@ -359,6 +523,31 @@ mod native {
          let reply = match request {
              Query::FocusedEntry => focused_entry(&uia, None),
              Query::Editor { classify } => focused_entry(&uia, Some(classify)),
@@ -2579,10 +3108,26 @@ index 2255528..ec9231b 100644
 +                named_button(&uia, started, &expected, &label, &excluded_apps, timeout)
 +                    .unwrap_or_else(Reply::NamedButtonUnavailable),
 +            ),
++            Query::PointButton {
++                expected,
++                label,
++                point,
++                excluded_apps,
++                timeout,
++            } => Ok(point_button(
++                &uia,
++                started,
++                &expected,
++                &label,
++                point,
++                &excluded_apps,
++                timeout,
++            )
++            .unwrap_or_else(Reply::NamedButtonUnavailable)),
              Query::Snapshot {
                  binding,
                  topology_revision,
-@@ -376,6 +483,147 @@ mod native {
+@@ -376,6 +565,268 @@ mod native {
          (sampled, reply.unwrap_or_else(Reply::Unavailable))
      }
  
@@ -2727,11 +3272,132 @@ index 2255528..ec9231b 100644
 +        Ok(Reply::NamedButton(proof))
 +    }
 +
++    /// Additional constraint on an ordinary coordinate click. The existing
++    /// named_button complete traversal is deliberately untouched.
++    fn point_button(
++        uia: &IUIAutomation,
++        started: Instant,
++        expected: &WindowIdentity,
++        label: &str,
++        point: (i32, i32),
++        excluded_apps: &[String],
++        timeout: Duration,
++    ) -> Result<Reply, NamedButtonFailure> {
++        use windows::Win32::UI::Accessibility::{
++            UIA_CheckBoxControlTypeId, UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId,
++        };
++        let (hwnd, window) =
++            win32::foreground_identity().ok_or(NamedButtonFailure::WindowIdentity)?;
++        if &window != expected
++            || window.process_id.is_none()
++            || window.lifetime.is_none()
++            || !super::super::valid_button_label(label)
++            || win32::excluded_class(hwnd, excluded_apps)
++            || super::super::app_excluded(excluded_apps, || window.app.as_deref())
++        {
++            return Err(NamedButtonFailure::WindowIdentity);
++        }
++        let budget = || started.elapsed() < timeout;
++        let root =
++            unsafe { uia.ElementFromHandle(HWND(hwnd)) }.map_err(|_| NamedButtonFailure::Root)?;
++        // Root may not advertise IsPassword. A known protected root forbids
++        // even point lookup. No names are read from root or other elements.
++        if boolean(uia, &root, UIA_IsPasswordPropertyId, budget) == Ok(true) {
++            return Err(NamedButtonFailure::ProtectionUnknown);
++        }
++        let p = POINT {
++            x: point.0,
++            y: point.1,
++        };
++        let inspect =
++            |element: &IUIAutomationElement| -> Result<(Rect, Vec<i32>), NamedButtonFailure> {
++                if !budget() || !same_foreground(expected) {
++                    return Err(NamedButtonFailure::WindowIdentity);
++                }
++                if Some(
++                    unsafe { element.CurrentProcessId() }
++                        .map_err(|_| NamedButtonFailure::Process)? as u32,
++                ) != window.process_id
++                {
++                    return Err(NamedButtonFailure::Process);
++                }
++                if boolean(uia, element, UIA_IsPasswordPropertyId, budget) != Ok(false) {
++                    return Err(NamedButtonFailure::ProtectionUnknown);
++                }
++                let kind = unsafe { element.CurrentControlType() }
++                    .map_err(|_| NamedButtonFailure::ControlType)?;
++                if ![
++                    UIA_ButtonControlTypeId,
++                    UIA_CheckBoxControlTypeId,
++                    UIA_RadioButtonControlTypeId,
++                    UIA_SplitButtonControlTypeId,
++                ]
++                .contains(&kind)
++                {
++                    return Err(NamedButtonFailure::ControlType);
++                }
++                if boolean(uia, element, UIA_IsEnabledPropertyId, budget) != Ok(true)
++                    || boolean(uia, element, UIA_IsOffscreenPropertyId, budget) != Ok(false)
++                {
++                    return Err(NamedButtonFailure::Availability);
++                }
++                let r = unsafe { element.CurrentBoundingRectangle() }
++                    .map_err(|_| NamedButtonFailure::Bounds)?;
++                if r.left >= r.right || r.top >= r.bottom {
++                    return Err(NamedButtonFailure::Bounds);
++                }
++                let bounds = Rect {
++                    x: r.left,
++                    y: r.top,
++                    width: r.right.abs_diff(r.left),
++                    height: r.bottom.abs_diff(r.top),
++                };
++                if !bounds.contains(point.0, point.1) || !same_foreground(expected) || !budget() {
++                    return Err(NamedButtonFailure::Bounds);
++                }
++                let name =
++                    unsafe { element.CurrentName() }.map_err(|_| NamedButtonFailure::LabelRead)?;
++                if name.len() > 256
++                    || !super::super::exact_button_label(label, &String::from_utf16_lossy(&name))
++                {
++                    return Err(NamedButtonFailure::NotFound);
++                }
++                let id = runtime_id(element)
++                    .filter(|id| !id.is_empty())
++                    .ok_or(NamedButtonFailure::RuntimeIdentity)?;
++                if !budget() || !same_foreground(expected) {
++                    return Err(NamedButtonFailure::WindowIdentity);
++                }
++                Ok((bounds, id))
++            };
++        if !budget() || !same_foreground(expected) {
++            return Err(NamedButtonFailure::WindowIdentity);
++        }
++        let element =
++            unsafe { uia.ElementFromPoint(p) }.map_err(|_| NamedButtonFailure::HitMismatch)?;
++        let (bounds, runtime_id) = inspect(&element)?;
++        let again =
++            unsafe { uia.ElementFromPoint(p) }.map_err(|_| NamedButtonFailure::HitMismatch)?;
++        if !unsafe { uia.CompareElements(&element, &again) }
++            .map_err(|_| NamedButtonFailure::HitMismatch)?
++            .as_bool()
++            || inspect(&again)? != (bounds, runtime_id.clone())
++        {
++            return Err(NamedButtonFailure::HitMismatch);
++        }
++        Ok(Reply::PointButton(PointButtonProof {
++            window,
++            bounds,
++            runtime_id,
++            point,
++        }))
++    }
++
      fn snapshot(
          uia: &IUIAutomation,
          started: Instant,
 diff --git a/src/desktop/win32.rs b/src/desktop/win32.rs
-index 1d7247d..00109ab 100644
+index 1d7247d..bee727a 100644
 --- a/src/desktop/win32.rs
 +++ b/src/desktop/win32.rs
 @@ -40,6 +40,8 @@ pub(crate) use input::{
@@ -2789,7 +3455,7 @@ index 1d7247d..00109ab 100644
  pub(crate) fn enumerate_monitors() -> Result<Vec<MonitorInfo>, DesktopError> {
      enumerate_topology().map(|(monitors, _)| monitors)
  }
-@@ -626,6 +667,19 @@ impl Driver for Win32Desktop {
+@@ -626,6 +667,35 @@ impl Driver for Win32Desktop {
          Box::pin(launcher::dispatch_url(url, cancel))
      }
  
@@ -2804,6 +3470,22 @@ index 1d7247d..00109ab 100644
 +            .as_ref()
 +            .ok_or_else(|| DesktopError::Unavailable("Exact native button unavailable".into()))?;
 +        provider.named_button(expected, label, excluded_apps).await
++    }
++
++    async fn point_button(
++        &self,
++        expected: &WindowIdentity,
++        label: &str,
++        point: (i32, i32),
++        excluded_apps: &[String],
++    ) -> Result<semantic::PointButtonProof, DesktopError> {
++        let provider = self
++            .semantics
++            .as_ref()
++            .ok_or_else(|| DesktopError::Unavailable("Checked point unavailable".into()))?;
++        provider
++            .point_button(expected, label, point, excluded_apps)
++            .await
 +    }
 +
      async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
@@ -3378,10 +4060,10 @@ index d41359a..a79d13d 100644
              for locale in Locale::ALL {
 diff --git a/src/jayflow_setup.rs b/src/jayflow_setup.rs
 new file mode 100644
-index 0000000..fcc0068
+index 0000000..6a9be40
 --- /dev/null
 +++ b/src/jayflow_setup.rs
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,720 @@
 +//! Experimental JayFlow native setup. No live provider calls happen here.
 +//! Credentials are session-only, never passed through argv or environment and
 +//! never serialized. The actual existing Owner still controls all desktop input.
@@ -3514,6 +4196,7 @@ index 0000000..fcc0068
 +    model: String,
 +    key: Option<SecretValue>,
 +    medium_reasoning: bool,
++    checked_click: bool,
 +}
 +impl Choice {
 +    fn into_config(self) -> Result<(AppConfig, BoundSession), ModelError> {
@@ -3548,6 +4231,7 @@ index 0000000..fcc0068
 +        app.routing.speech = "disabled".into();
 +        app.control.review_policy = crate::control::ReviewPolicy::Standard;
 +        app.control.execution_mode = crate::control::ExecutionMode::Standard;
++        app.control.checked_click_enabled = self.checked_click;
 +        app.ui.onboarding_completed = true;
 +        RoutePlan::resolve(&app, &Catalog::builtin())?;
 +        Ok((
@@ -3807,6 +4491,7 @@ index 0000000..fcc0068
 +        let (hosted, _) = Choice {
 +            provider: Provider::Gemini,
 +            medium_reasoning: false,
++            checked_click: false,
 +            model: "synthetic-test-model".into(),
 +            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
 +        }
@@ -3822,6 +4507,7 @@ index 0000000..fcc0068
 +            let choice = Choice {
 +                provider: p,
 +                medium_reasoning: false,
++                checked_click: false,
 +                model: "synthetic-test-model".into(),
 +                key: p
 +                    .hosted()
@@ -3850,6 +4536,7 @@ index 0000000..fcc0068
 +        let (app, _) = Choice {
 +            provider: Provider::Gemini,
 +            medium_reasoning: false,
++            checked_click: false,
 +            model: "synthetic-model".into(),
 +            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
 +        }
@@ -3876,6 +4563,7 @@ index 0000000..fcc0068
 +            model: "gemini-3.5-flash-lite".into(),
 +            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
 +            medium_reasoning: true,
++            checked_click: false,
 +        }
 +        .into_config()
 +        .unwrap();
@@ -3903,6 +4591,7 @@ index 0000000..fcc0068
 +                    model: model.into(),
 +                    key: Some(SecretValue::new("synthetic-not-a-real-secret")),
 +                    medium_reasoning: true,
++                    checked_click: false,
 +                }
 +                .into_config()
 +                .is_err()
@@ -3923,6 +4612,7 @@ index 0000000..fcc0068
 +        let (_, bound) = Choice {
 +            provider: Provider::Gemini,
 +            medium_reasoning: false,
++            checked_click: false,
 +            model: "synthetic-test-model".into(),
 +            key: Some(SecretValue::new("  synthetic-not-a-real-secret  ")),
 +        }
@@ -3936,6 +4626,7 @@ index 0000000..fcc0068
 +            let result = Choice {
 +                provider: Provider::Gemini,
 +                medium_reasoning: false,
++                checked_click: false,
 +                model: "synthetic-test-model".into(),
 +                key: Some(SecretValue::new(invalid)),
 +            }
@@ -3962,6 +4653,7 @@ index 0000000..fcc0068
 +        let (app, bound) = Choice {
 +            provider: Provider::Gemini,
 +            medium_reasoning: false,
++            checked_click: false,
 +            model: "synthetic-test-model".into(),
 +            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
 +        }
@@ -4003,6 +4695,7 @@ index 0000000..fcc0068
 +        let (_, bound) = Choice {
 +            provider: Provider::Gemini,
 +            medium_reasoning: false,
++            checked_click: false,
 +            model: "synthetic-test-model".into(),
 +            key: Some(SecretValue::new("synthetic-not-a-real-secret")),
 +        }
@@ -4045,6 +4738,7 @@ index 0000000..fcc0068
 +            Choice {
 +                provider: Provider::Gemini,
 +                medium_reasoning: false,
++                checked_click: false,
 +                model: "synthetic-test-model".into(),
 +                key: None
 +            }
@@ -4070,12 +4764,32 @@ index 0000000..fcc0068
 +    assert_eq!(config.kind, "anthropic");
 +    assert!(Provider::Anthropic.hosted());
 +}
++
++#[test]
++fn jayflow_checked_click_settings_is_session_opt_in() {
++    for enabled in [false, true] {
++        let (app, _) = Choice {
++            provider: Provider::Ollama,
++            model: "fixture".into(),
++            key: None,
++            medium_reasoning: false,
++            checked_click: enabled,
++        }
++        .into_config()
++        .unwrap();
++        assert_eq!(app.control.checked_click_enabled, enabled);
++        assert_eq!(
++            app.control.review_policy,
++            crate::control::ReviewPolicy::Standard
++        );
++    }
++}
 diff --git a/src/jayflow_setup/win32.rs b/src/jayflow_setup/win32.rs
 new file mode 100644
-index 0000000..c242b36
+index 0000000..df129b6
 --- /dev/null
 +++ b/src/jayflow_setup/win32.rs
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,502 @@
 +use super::{Choice, ModelDrafts, Provider};
 +use crate::config::SecretValue;
 +use std::{
@@ -4103,6 +4817,7 @@ index 0000000..c242b36
 +const PROVIDER: usize = 103;
 +const MODEL: usize = 104;
 +const MEDIUM_REASONING: usize = 107;
++const CHECKED_CLICK: usize = 108;
 +const REFRESH_REASONING: u32 = WM_APP + 17;
 +struct State {
 +    provider: HWND,
@@ -4110,6 +4825,7 @@ index 0000000..c242b36
 +    key: HWND,
 +    consent: HWND,
 +    reasoning: HWND,
++    checked_click: HWND,
 +    answer: Option<Choice>,
 +    drafts: ModelDrafts,
 +}
@@ -4121,6 +4837,7 @@ index 0000000..c242b36
 +            key: null_mut(),
 +            consent: null_mut(),
 +            reasoning: null_mut(),
++            checked_click: null_mut(),
 +            answer: None,
 +            drafts: ModelDrafts::new(None),
 +        }
@@ -4344,6 +5061,17 @@ index 0000000..c242b36
 +                25,
 +            );
 +            refresh_reasoning(state, state.drafts.medium_prefill);
++            state.checked_click = child(
++                hwnd,
++                w!("BUTTON"),
++                w!("Allow AI to verify button labels (experimental)"),
++                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
++                CHECKED_CLICK,
++                26,
++                264,
++                480,
++                25,
++            );
 +            child(
 +                hwnd,
 +                w!("STATIC"),
@@ -4353,7 +5081,7 @@ index 0000000..c242b36
 +                0,
 +                0,
 +                26,
-+                265,
++                295,
 +                480,
 +                42,
 +            );
@@ -4364,7 +5092,7 @@ index 0000000..c242b36
 +                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
 +                106,
 +                26,
-+                312,
++                342,
 +                480,
 +                25,
 +            );
@@ -4375,7 +5103,7 @@ index 0000000..c242b36
 +                WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
 +                START,
 +                326,
-+                351,
++                381,
 +                180,
 +                32,
 +            );
@@ -4386,7 +5114,7 @@ index 0000000..c242b36
 +                WS_TABSTOP | BS_PUSHBUTTON as u32,
 +                CANCEL,
 +                226,
-+                351,
++                381,
 +                90,
 +                32,
 +            );
@@ -4396,6 +5124,7 @@ index 0000000..c242b36
 +                state.key,
 +                state.consent,
 +                state.reasoning,
++                state.checked_click,
 +            ]
 +            .iter()
 +            .any(|w| w.is_null())
@@ -4476,6 +5205,8 @@ index 0000000..c242b36
 +                    medium_reasoning: provider.supports_medium_reasoning(&model)
 +                        && unsafe { SendMessageW(state.reasoning, BM_GETCHECK, 0, 0) }
 +                            == BST_CHECKED as isize,
++                    checked_click: unsafe { SendMessageW(state.checked_click, BM_GETCHECK, 0, 0) }
++                        == BST_CHECKED as isize,
 +                });
 +                unsafe {
 +                    DestroyWindow(hwnd);
@@ -4532,7 +5263,7 @@ index 0000000..c242b36
 +            CW_USEDEFAULT,
 +            CW_USEDEFAULT,
 +            550,
-+            440,
++            470,
 +            null_mut(),
 +            null_mut(),
 +            instance,
@@ -4742,7 +5473,7 @@ index ea81598..f32ab06 100644
 +    }
 +}
 diff --git a/src/models/brain/gemini_http.rs b/src/models/brain/gemini_http.rs
-index 3d4eb2c..570c059 100644
+index 3d4eb2c..83f36cb 100644
 --- a/src/models/brain/gemini_http.rs
 +++ b/src/models/brain/gemini_http.rs
 @@ -17,7 +17,54 @@ pub(crate) const OPERATIONAL: bool = true;
@@ -4851,7 +5582,7 @@ index 3d4eb2c..570c059 100644
 +
 +fn grid_fields(name: &str) -> &'static [&'static str] {
 +    match name {
-+        "move" | "click" | "scroll" | "inspect" => &["target"],
++        "move" | "click" | "scroll" | "inspect" | "checked_click" => &["target"],
 +        "drag" => &["from", "to"],
 +        _ => &[],
 +    }
@@ -5019,7 +5750,7 @@ index 3d4eb2c..570c059 100644
                      extra_content: id.map(|s| json!(s)),
                  });
              } else if part["thought"] != true
-@@ -174,3 +357,214 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
+@@ -174,3 +357,225 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
      assert_eq!(contents[1]["parts"], parts);
      assert!(contents[2]["parts"][1]["inlineData"]["data"].is_string());
  }
@@ -5234,11 +5965,28 @@ index 3d4eb2c..570c059 100644
 +    decode_grid_args("action_block", &mut invalid);
 +    assert!(checked(MotorMode::Direct, "action_block", invalid, false).is_err());
 +}
++
++#[cfg(all(feature = "jayflow-desktop", windows))]
++#[test]
++fn jayflow_checked_click_gemini_grid_exact() {
++    let mut args = json!({"name":"Pencil","target":{"point_1000":{"x":100,"y":300}}});
++    decode_grid_args("checked_click", &mut args);
++    assert!(super::tools::checked(MotorMode::Direct, "checked_click", args, false).is_ok());
++    let mut args = json!({"name":"Pencil","target":{"point_1000":{"x":100.5,"y":300}}});
++    decode_grid_args("checked_click", &mut args);
++    assert!(super::tools::checked(MotorMode::Direct, "checked_click", args, false).is_err());
++}
 diff --git a/src/models/brain/history.rs b/src/models/brain/history.rs
-index 4bc2302..5fae0f7 100644
+index 4bc2302..dfbc164 100644
 --- a/src/models/brain/history.rs
 +++ b/src/models/brain/history.rs
-@@ -32,7 +32,8 @@ pub(in crate::models) fn tool_allowed(
+@@ -29,10 +29,14 @@ pub(in crate::models) fn tool_allowed(
+     blocks: bool,
+     still: bool,
+ ) -> bool {
++    if name == "checked_click" {
++        return false;
++    }
      if name == "save_screenshot" {
          return still && matches!(mode, ExecutionMode::Standard | ExecutionMode::StepConfirm);
      }
@@ -5248,7 +5996,7 @@ index 4bc2302..5fae0f7 100644
  }
  
  impl UsageMeter {
-@@ -44,6 +45,20 @@ impl UsageMeter {
+@@ -44,6 +48,20 @@ impl UsageMeter {
      }
  }
  
@@ -5269,7 +6017,7 @@ index 4bc2302..5fae0f7 100644
  pub(in crate::models) fn declarations_for_mode(
      motor: super::MotorMode,
      mode: ExecutionMode,
-@@ -52,13 +67,47 @@ pub(in crate::models) fn declarations_for_mode(
+@@ -52,13 +70,47 @@ pub(in crate::models) fn declarations_for_mode(
  ) -> Vec<Value> {
      let mut declarations = tools::declarations(motor);
      declarations.retain(|tool| {
@@ -5320,6 +6068,44 @@ index 4bc2302..5fae0f7 100644
  #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
  pub struct EpochId(pub u64);
  
+@@ -735,9 +787,19 @@ impl HttpEpoch {
+         chat: bool,
+         blocks: bool,
+         still: bool,
++        checked_click: bool,
+     ) -> Result<(Vec<Update>, tools::FinishOnSuccess), tools::RejectedBatch> {
+-        let allowed = |call: &Call| tool_allowed(&call.name, self.mode(), blocks, still);
+-        if calls.clone().any(|c| !allowed(c)) {
++        let allowed = |call: &Call| {
++            if call.name == "checked_click" {
++                checked_click
++            } else {
++                tool_allowed(&call.name, self.mode(), blocks, still)
++            }
++        };
++
++        let checked_single = calls.clone().filter(|c| c.name == "checked_click").count() == 0
++            || calls.clone().count() == 1;
++        if !checked_single || calls.clone().any(|c| !allowed(c)) {
+             let reason = if self.mode() == ExecutionMode::Guide {
+                 "Guide permits inspection and annotations only"
+             } else if calls
+@@ -745,12 +807,14 @@ impl HttpEpoch {
+                 .any(|c| c.name == "save_screenshot" && !allowed(c))
+             {
+                 crate::control::STILL_EXPORT_UNAVAILABLE
++            } else if calls.clone().any(|c| c.name == "checked_click") {
++                "Checked click unavailable or not a single proposal"
+             } else {
+                 "Action blocks are disabled"
+             };
+             let responses = calls
+                 .map(|call| {
+-                    let result = if allowed(call) {
++                    let result = if checked_single && allowed(call) {
+                         Ok(())
+                     } else {
+                         Err(ModelError::Protocol(reason.into()).into())
 diff --git a/src/models/brain/media.rs b/src/models/brain/media.rs
 index 441fc2c..d1f69fe 100644
 --- a/src/models/brain/media.rs
@@ -5501,7 +6287,7 @@ index 587581c..03269ae 100644
      }
  
 diff --git a/src/models/brain/tools.rs b/src/models/brain/tools.rs
-index 8a93f5c..e1012bd 100644
+index 8a93f5c..449185b 100644
 --- a/src/models/brain/tools.rs
 +++ b/src/models/brain/tools.rs
 @@ -33,6 +33,8 @@ impl FinishOnSuccess {
@@ -5526,7 +6312,7 @@ index 8a93f5c..e1012bd 100644
          json!({"name":"save_screenshot","description":"Save one local screenshot on the operator's request.",
              "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
          function(
-@@ -102,14 +104,20 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -102,14 +104,26 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          ),
          function(
              "click",
@@ -5536,6 +6322,12 @@ index 8a93f5c..e1012bd 100644
              "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
              &["target"],
          ),
++        function(
++            "checked_click",
++            "If a visible button has a visible known label and position, ask Windows to match the exact label at that point, then perform one normal left click only if all checks pass. No search or moved target. Use as first choice when both are known, not as fallback from a refused named button. If refused, inspect and do not retry or fall back to unchecked click for that same target.",
++            json!({"name":{"type":"string","description":"Exact already visible button label, up to 80 characters."},"target":target}),
++            &["name", "target"],
++        ),
 +        function(
 +            "click_named_button",
 +            "On Windows, click one visible native button by its exact accessible label when known (e.g. Seven, OK, or a button's visible text). This is a local read-only UI Automation lookup followed by a normal reviewed pointer click; no coordinate guess or UIA invoke. Use ordinary click only for controls not represented by a named button. If the exact button is unavailable, hidden, ambiguous, or stale, inspect and report rather than blindly guessing.",
@@ -5549,7 +6341,7 @@ index 8a93f5c..e1012bd 100644
              json!({"from":target,"to":target}),
              &["from", "to"],
          ),
-@@ -121,14 +129,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -121,14 +135,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          ),
          function(
              "key",
@@ -5566,7 +6358,7 @@ index 8a93f5c..e1012bd 100644
              json!({"target":target}),
              &[],
          ),
-@@ -170,7 +178,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -170,7 +184,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          ),
          function(
              "annotate",
@@ -5575,7 +6367,7 @@ index 8a93f5c..e1012bd 100644
              json!({"shapes":{
                  "type":"array",
                  "description":"1 to 16 overlay shapes; each item supplies one of circle, box, arrow, or label.",
-@@ -206,15 +214,37 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+@@ -206,15 +220,37 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
          function("clear", &drawing("Clear the annotations."), json!({}), &[]),
          function(
              "semantic_action",
@@ -5616,7 +6408,7 @@ index 8a93f5c..e1012bd 100644
  }
  
  pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
-@@ -353,7 +383,15 @@ fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolEr
+@@ -353,7 +389,15 @@ fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolEr
          return Ok(());
      };
      for step in steps {
@@ -5633,10 +6425,18 @@ index 8a93f5c..e1012bd 100644
              if let Some(args) = step.get(name) {
                  check_mode(motor, name, args)?;
              }
-@@ -424,6 +462,14 @@ fn coordinate_pair(query: &str) -> bool {
+@@ -424,6 +468,22 @@ fn coordinate_pair(query: &str) -> bool {
  }
  
  fn check_mode(motor: super::MotorMode, name: &str, args: &Value) -> Result<(), ToolError> {
++    if name == "checked_click"
++        && (!cfg!(all(feature = "jayflow-desktop", windows)) || motor != super::MotorMode::Direct)
++    {
++        return Err(ToolError {
++            error: invalid("Checked click requires native direct mode"),
++            code: TARGET_MODE_MISMATCH,
++        });
++    }
 +    if name == "stroke_path"
 +        && (!cfg!(feature = "jayflow-desktop") || motor != super::MotorMode::Direct)
 +    {
@@ -5648,7 +6448,7 @@ index 8a93f5c..e1012bd 100644
      if motor == super::MotorMode::Grounded {
          let valid = match name {
              "action_block" => {
-@@ -712,7 +758,7 @@ fn normalize_block_targets(steps: &mut Value, allow_strings: bool) -> Result<(),
+@@ -712,7 +772,7 @@ fn normalize_block_targets(steps: &mut Value, allow_strings: bool) -> Result<(),
          return Ok(());
      };
      for step in steps {
@@ -5657,7 +6457,7 @@ index 8a93f5c..e1012bd 100644
              if let Some(args) = step.get_mut(name) {
                  normalize_action_targets(name, args, allow_strings)?;
              }
-@@ -732,6 +778,44 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+@@ -732,6 +792,44 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
              .ok_or_else(|| invalid(format!("{key} must be a string")))
      };
      let action = match name {
@@ -5702,10 +6502,27 @@ index 8a93f5c..e1012bd 100644
          "action_block" => {
              let mut steps = args["steps"].clone();
              normalize_block_targets(&mut steps, true)?;
-@@ -758,9 +842,26 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+@@ -758,9 +856,43 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                  changes,
              });
          }
++        "checked_click" => {
++            let label = string("name")?;
++            let target = &args["target"];
++            if !args.as_object().is_some_and(|v| v.len() == 2)
++                || !target.as_object().is_some_and(|v| v.len() == 1)
++                || !target["point"].as_object().is_some_and(|v| v.len() == 2)
++                || !crate::desktop::semantic::valid_button_label(&label)
++            {
++                return Err(invalid("Checked click requires one exact label and point"));
++            }
++            let p = point(&target["point"], "target.point")?;
++            Action::Click {
++                target: Target::CheckedPoint { point: p, label },
++                button: MouseButton::Left,
++                count: 1,
++            }
++        }
 +        "click_named_button" => {
 +            let label = string("name")?;
 +            if !crate::desktop::semantic::valid_button_label(&label) {
@@ -5730,7 +6547,7 @@ index 8a93f5c..e1012bd 100644
                  target: string("target")?,
                  expected_effect: string("expected_effect")?,
              });
-@@ -930,6 +1031,86 @@ mod tests {
+@@ -930,6 +1062,86 @@ mod tests {
          );
      }
  
@@ -5817,7 +6634,7 @@ index 8a93f5c..e1012bd 100644
      #[test]
      fn annotate_requires_one_to_sixteen_shapes() {
          let shape = json!({"circle":{"center":{"x":0.5,"y":0.5},"radius_px":0.5}});
-@@ -1076,3 +1257,65 @@ mod tests {
+@@ -1076,3 +1288,121 @@ mod tests {
          );
      }
  }
@@ -5883,11 +6700,80 @@ index 8a93f5c..e1012bd 100644
 +        .is_err()
 +    );
 +}
++
++#[cfg(all(feature = "jayflow-desktop", windows))]
++#[test]
++fn jayflow_checked_click_is_strict_single_native_only() {
++    use crate::models::brain::MotorMode;
++    let args = json!({"name":"QA Unique","target":{"point":{"x":0.4,"y":0.5}}});
++    let (update, _) = checked(MotorMode::Direct, "checked_click", args.clone(), false)
++        .map_err(|failure| failure.error)
++        .unwrap();
++    let Update::Ready(Action::Click {
++        target: Target::CheckedPoint { point, label },
++        button: MouseButton::Left,
++        count: 1,
++    }) = update
++    else {
++        panic!("wrong target")
++    };
++    assert_eq!(label, "QA Unique");
++    assert_eq!(point.x, 0.4);
++    let target = Target::CheckedPoint { point, label };
++    assert!(serde_json::to_string(&target).is_err());
++    assert!(
++        ControlValidation::action(&Action::Move {
++            target: target.clone()
++        })
++        .is_err()
++    );
++    assert!(
++        ControlValidation::action(&Action::Click {
++            target: target.clone(),
++            button: MouseButton::Right,
++            count: 1
++        })
++        .is_err()
++    );
++    assert!(
++        ActionBlock::new(vec![crate::control::ActionBlockStep::Click {
++            target,
++            button: MouseButton::Left,
++            count: 1
++        }])
++        .is_err()
++    );
++    for mode in [MotorMode::Grounded, MotorMode::Unspecified] {
++        assert!(checked(mode, "checked_click", args.clone(), false).is_err());
++    }
++    for args in [
++        json!({"name":"QA Unique","target":{"query":"QA Unique"}}),
++        json!({"name":"QA Unique","target":{"point":{"x":0.5,"y":0.5,"z":1}}}),
++        json!({"name":"QA Unique","target":{"point":{"x":2,"y":0.5}}}),
++        json!({"name":"QA Unique","target":{"point":{"x":0.4,"y":0.5}},"count":2}),
++        json!({"name":"Bad\nlabel","target":{"point":{"x":0.4,"y":0.5}}}),
++    ] {
++        assert!(checked(MotorMode::Direct, "checked_click", args, false).is_err());
++    }
++}
 diff --git a/src/models/decider/local.rs b/src/models/decider/local.rs
-index 357747d..0547bff 100644
+index 357747d..7ef47d3 100644
 --- a/src/models/decider/local.rs
 +++ b/src/models/decider/local.rs
-@@ -406,6 +406,7 @@ fn risky(input: &RiskInput) -> bool {
+@@ -365,6 +365,12 @@ fn risky(input: &RiskInput) -> bool {
+     use TextFieldContext::{CommandOrKey, Prose};
+     let command = |text: &str| sensitive(text, CommandOrKey);
+     let target_risk = |target: &Target| match target {
++        Target::CheckedPoint { point, label } => {
++            !crate::desktop::semantic::valid_button_label(label)
++                || command(label)
++                || !(0.0..=1.0).contains(&point.x)
++                || !(0.0..=1.0).contains(&point.y)
++        }
+         Target::Node(_) => false, // Owner checks the protected flag and label before admission.
+         Target::Query(q) => q.trim().is_empty() || command(q),
+         Target::Point(p) => !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y),
+@@ -406,6 +412,7 @@ fn risky(input: &RiskInput) -> bool {
          Update::Ready(Action::Text(text)) => command(text),
          Update::Block(block) => match block.steps() {
              [ActionBlockStep::Click { target, .. }] => target_risk(target) || blank(),
@@ -5896,7 +6782,7 @@ index 357747d..0547bff 100644
              [ActionBlockStep::TypeText { text }] => command(text),
              [_] => false,
 diff --git a/src/models/exchange/bounded.rs b/src/models/exchange/bounded.rs
-index 9d9b54f..41544e9 100644
+index 9d9b54f..f23c8b4 100644
 --- a/src/models/exchange/bounded.rs
 +++ b/src/models/exchange/bounded.rs
 @@ -159,6 +159,16 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
@@ -5916,7 +6802,15 @@ index 9d9b54f..41544e9 100644
  
      fn user(&self, text: &str) -> Value;
      fn attach_image(
-@@ -282,14 +292,135 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
+@@ -197,6 +207,7 @@ pub(in crate::models) struct Settings {
+     vision: Vision,
+     timeout_secs: Option<u64>,
+     blocks: bool,
++    checked_click: bool,
+     still: bool,
+     billing: Billing,
+     usage: UsageMeter,
+@@ -282,14 +293,135 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
          lines.push(format!(
              "Task outcome: {}",
              json!({
@@ -6052,7 +6946,7 @@ index 9d9b54f..41544e9 100644
  enum AfterTools {
      Pending,
      Respond(Vec<Value>, u8),
-@@ -477,7 +608,9 @@ impl Transcript {
+@@ -477,7 +609,9 @@ impl Transcript {
              );
          let answers = codec.answers(
              batch
@@ -6063,7 +6957,56 @@ index 9d9b54f..41544e9 100644
                  .collect(),
          );
          if finish {
-@@ -631,12 +764,39 @@ impl<C: Codec> Client<C> {
+@@ -515,6 +649,7 @@ impl<C: Codec> Client<C> {
+                 vision: vision.validate()?,
+                 timeout_secs: profile.timeout_secs,
+                 blocks: false,
++                checked_click: false,
+                 still: false,
+                 billing: Billing::default(),
+                 usage: UsageMeter::default(),
+@@ -539,6 +674,25 @@ impl<C: Codec> Client<C> {
+         self
+     }
+ 
++    pub(in crate::models) fn checked_click(mut self, enabled: bool) -> Self {
++        self.config.checked_click = enabled;
++        self
++    }
++    fn checked_click_allowed(&self, history: &Transcript, turn: &Turn<'_>) -> bool {
++        cfg!(all(feature = "jayflow-desktop", windows))
++            && self.config.checked_click
++            && self.config.motor == MotorMode::Direct
++            && matches!(
++                history.epoch.mode(),
++                crate::control::ExecutionMode::Standard
++                    | crate::control::ExecutionMode::StepConfirm
++            )
++            && turn.image.is_some()
++            && turn.offered.is_some()
++            && turn.owner.is_some_and(|(_, snapshot)| {
++                snapshot.surface_kind == crate::surface::SurfaceKind::Native
++            })
++    }
+     fn request(&self, history: &Transcript, turn: &Turn<'_>) -> Result<RequestBuilder, ModelError> {
+         let cfg = &self.config;
+         let epoch = &history.epoch;
+@@ -546,6 +700,14 @@ impl<C: Codec> Client<C> {
+         if C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
+             tools::allow_finish_on_success(&mut tools);
+         }
++        if self.checked_click_allowed(history, turn) {
++            if let Some(tool) = tools::declarations(MotorMode::Direct)
++                .into_iter()
++                .find(|tool| tool["name"] == "checked_click")
++            {
++                tools.push(tool);
++            }
++        }
+         let mut messages: Vec<_> = history
+             .messages
+             .iter()
+@@ -631,12 +793,39 @@ impl<C: Codec> Client<C> {
      ) -> Result<(), ModelError> {
          let config = &self.config;
          let mut recovery = Recovery::default();
@@ -6103,7 +7046,15 @@ index 9d9b54f..41544e9 100644
                  Err(e) if e.limited => {
                      recovery.retry(e.error)?;
                      tokio::time::sleep(std::time::Duration::from_millis(
-@@ -751,6 +911,7 @@ impl<C: Codec> Brain for Client<C> {
+@@ -662,6 +851,7 @@ impl<C: Codec> Client<C> {
+                 C::CHAT,
+                 config.blocks,
+                 config.still,
++                self.checked_click_allowed(history, &turn),
+             ) {
+                 Ok((updates, finish)) => break (reply.calls, updates, finish, reply.text),
+                 Err(batch) => {
+@@ -751,6 +941,7 @@ impl<C: Codec> Brain for Client<C> {
                  .clone();
              let mut input = Box::pin(input.peekable());
              let mut screen = None;
@@ -6111,7 +7062,7 @@ index 9d9b54f..41544e9 100644
              let mut after_finish = false;
              while let Some(item) = input.next().await {
                  tokio::task::consume_budget().await;
-@@ -787,9 +948,11 @@ impl<C: Codec> Brain for Client<C> {
+@@ -787,9 +978,11 @@ impl<C: Codec> Brain for Client<C> {
                  }
                  ctx.memory.snapshot = None;
                  let (items, refused_batches) = match item {
@@ -6126,7 +7077,7 @@ index 9d9b54f..41544e9 100644
                      BrainInput::Observation {
                          observation,
                          scene_revision,
-@@ -798,6 +961,7 @@ impl<C: Codec> Brain for Client<C> {
+@@ -798,6 +991,7 @@ impl<C: Codec> Brain for Client<C> {
                          continue;
                      }
                      BrainInput::Text(ref text) => {
@@ -6134,7 +7085,7 @@ index 9d9b54f..41544e9 100644
                          if !idle {
                              return Err(ModelError::Protocol("Missing tool results".into()));
                          }
-@@ -813,6 +977,7 @@ impl<C: Codec> Brain for Client<C> {
+@@ -813,6 +1007,7 @@ impl<C: Codec> Brain for Client<C> {
                          }
                          AfterTools::Respond(answers, streak) => (answers, streak),
                          AfterTools::Finished => {
@@ -6142,7 +7093,7 @@ index 9d9b54f..41544e9 100644
                              screen = None;
                              after_finish = true;
                              history.stage(&item, "");
-@@ -880,7 +1045,20 @@ impl<C: Codec> Brain for Client<C> {
+@@ -880,7 +1075,20 @@ impl<C: Codec> Brain for Client<C> {
                          )?);
                          turn.scene.observation_id = Some(o.observation_id);
                          turn.scene.revision = revision;
@@ -6163,7 +7114,7 @@ index 9d9b54f..41544e9 100644
                          history.epoch.offer(&o, revision, &mut turn.scene);
                      }
                      let visual = BrainVisual {
-@@ -888,10 +1066,21 @@ impl<C: Codec> Brain for Client<C> {
+@@ -888,10 +1096,21 @@ impl<C: Codec> Brain for Client<C> {
                          scene_revision: revision,
                      };
                      turn.image = Some(
@@ -6188,7 +7139,7 @@ index 9d9b54f..41544e9 100644
                  }
                  client
                      .respond(&ctx, &mut history, turn, &item, &events)
-@@ -923,6 +1112,202 @@ pub(in crate::models) mod tests {
+@@ -923,6 +1142,259 @@ pub(in crate::models) mod tests {
      use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
      use tokio::net::TcpListener;
  
@@ -6366,6 +7317,63 @@ index 9d9b54f..41544e9 100644
 +        assert_eq!(actions, ["step-a", "step-b", "step-c", "step-d"]);
 +    }
 +
++    #[cfg(all(feature = "jayflow-desktop", windows))]
++    #[tokio::test]
++    async fn jayflow_checked_click_tool_only_on_opted_native_current_image_wire() {
++        for (enabled, native, with_frame, mode, expected) in [
++            (false, true, true, ExecutionMode::Standard, false),
++            (true, true, true, ExecutionMode::Standard, true),
++            (true, true, true, ExecutionMode::StepConfirm, true),
++            (true, true, true, ExecutionMode::Guide, false),
++            (true, true, true, ExecutionMode::DryRun, false),
++            (true, false, true, ExecutionMode::Standard, false),
++            (true, true, false, ExecutionMode::Standard, false),
++        ] {
++            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let model = crate::models::brain::gemini_http::GeminiHttp::new(
++                &profile("gemini-http", &listener),
++                None,
++                MotorMode::Direct,
++                Vision::default(),
++            )
++            .unwrap()
++            .checked_click(enabled);
++            let mut inputs = Vec::new();
++            if with_frame {
++                inputs.push(BrainInput::Observation {
++                    observation: cycle_frame(1, 32),
++                    scene_revision: 1,
++                });
++            }
++            inputs.push(BrainInput::Text("synthetic task".into()));
++            let mut owner = snapshot(&SessionContext::default(), 1);
++            if !native {
++                owner.surface_kind = crate::surface::SurfaceKind::ExternalControl;
++            }
++            Arc::make_mut(&mut owner.handover).snapshot.execution_mode = mode;
++            let (_owner, output) = ExchangeContext::open(
++                owner,
++                || None,
++                || model.open(context(), stream::iter(inputs).boxed()),
++            );
++            let records = [
++                json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"done"}]}}]}),
++            ];
++            let (events, body) =
++                tokio::join!(output.try_collect::<Vec<_>>(), reply(&listener, &records));
++            assert!(events.is_ok());
++            let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
++            let tool = tools.iter().find(|tool| tool["name"] == "checked_click");
++            assert_eq!(tool.is_some(), expected);
++            if let Some(tool) = tool {
++                assert_eq!(
++                    tool["parameters"]["properties"]["target"]["required"],
++                    json!(["point_1000"])
++                );
++            }
++        }
++    }
++
 +    #[cfg(feature = "jayflow-desktop")]
 +    #[test]
 +    fn jayflow_planner_receipt_does_not_mistake_action_verification_for_goal_completion() {
@@ -6391,7 +7399,7 @@ index 9d9b54f..41544e9 100644
      fn context() -> Ctx {
          Ctx {
              session_id: "session".into(),
-@@ -965,6 +1350,7 @@ pub(in crate::models) mod tests {
+@@ -965,6 +1437,7 @@ pub(in crate::models) mod tests {
                  surface_id: 12345,
                  binding_generation: 1,
              },
@@ -6399,7 +7407,7 @@ index 9d9b54f..41544e9 100644
              deadline: None,
              playback_precision: Default::default(),
              playback: None,
-@@ -1001,7 +1387,113 @@ pub(in crate::models) mod tests {
+@@ -1001,7 +1474,113 @@ pub(in crate::models) mod tests {
          serde_json::from_slice(&body).unwrap()
      }
  
@@ -6513,7 +7521,7 @@ index 9d9b54f..41544e9 100644
          use crate::desktop::{Observation, Rect};
          let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
          let mut profile = profile(adapter, &listener);
-@@ -1013,7 +1505,12 @@ pub(in crate::models) mod tests {
+@@ -1013,7 +1592,12 @@ pub(in crate::models) mod tests {
              keep_alive: Some("5m".into()),
              ..Default::default()
          });
@@ -6527,7 +7535,7 @@ index 9d9b54f..41544e9 100644
          let frame = |id| BrainInput::Observation {
              observation: Observation {
                  observation_id: id,
-@@ -1060,7 +1557,15 @@ pub(in crate::models) mod tests {
+@@ -1060,7 +1644,15 @@ pub(in crate::models) mod tests {
              })
              .collect();
          assert_eq!(sent, [1, 3]);
@@ -6569,11 +7577,88 @@ index e470843..a4dd1e4 100644
      pub deadline: Option<Instant>,
      pub playback_precision: super::PlaybackPrecision,
      pub playback: Option<super::PlaybackKey>,
+diff --git a/src/models/mod.rs b/src/models/mod.rs
+index e7d374b..5d7d1a3 100644
+--- a/src/models/mod.rs
++++ b/src/models/mod.rs
+@@ -392,6 +392,12 @@ impl std::fmt::Debug for BrainEvent {
+ #[serde(rename_all = "snake_case")]
+ pub enum Target {
+     Point(NormPoint),
++    /// Internal checked single click. Never accepted through raw IPC/blocks.
++    #[serde(skip)]
++    CheckedPoint {
++        point: NormPoint,
++        label: String,
++    },
+     Query(String),
+     /// Identifier in the most recent compatible semantic snapshot.
+     Node(u64),
+@@ -401,6 +407,7 @@ impl std::fmt::Debug for Target {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.write_str(match self {
+             Self::Point { .. } => "Target::Point",
++            Self::CheckedPoint { .. } => "Target::CheckedPoint",
+             Self::Query { .. } => "Target::Query",
+             Self::Node { .. } => "Target::Node",
+         })
+diff --git a/src/models/motor/mod.rs b/src/models/motor/mod.rs
+index f3e084d..d4b70ee 100644
+--- a/src/models/motor/mod.rs
++++ b/src/models/motor/mod.rs
+@@ -97,7 +97,7 @@ pub(crate) fn is_explicit_query(query: &str) -> bool {
+ 
+ pub(crate) fn is_explicit(target: &Target) -> bool {
+     match target {
+-        Target::Point(_) | Target::Node(_) => true,
++        Target::Point(_) | Target::Node(_) | Target::CheckedPoint { .. } => true,
+         Target::Query(query) => is_explicit_query(query),
+     }
+ }
+@@ -123,6 +123,9 @@ pub(crate) fn resolve_explicit(
+     screen: Rect,
+ ) -> Result<Option<(NormPoint, Option<Rect>)>, ModelError> {
+     match target {
++        Target::CheckedPoint { .. } => Err(ModelError::Config(
++            "Checked target must use native proof".into(),
++        )),
+         Target::Node(_) => Err(ModelError::Config("Unresolved semantic node".into())),
+         Target::Point(p) if valid_point(*p) => Ok(Some((*p, None))),
+         Target::Point(_) => Err(ModelError::Config("Invalid normalized point".into())),
 diff --git a/src/models/routing.rs b/src/models/routing.rs
-index ee4fad0..7649009 100644
+index ee4fad0..7cb5f98 100644
 --- a/src/models/routing.rs
 +++ b/src/models/routing.rs
-@@ -787,7 +787,7 @@ fn assemble_bundle(
+@@ -466,6 +466,7 @@ impl Selected {
+         (codec, transport): (C, Transport),
+         motor: brain::MotorMode,
+         blocks: bool,
++        checked_click: bool,
+     ) -> Result<Arc<dyn Brain>, ModelError> {
+         let client = bounded::Client::create(
+             codec,
+@@ -474,7 +475,11 @@ impl Selected {
+             motor,
+             self.vision.clone(),
+         )?;
+-        Ok(Arc::new(client.routed(self.billing.clone(), blocks)))
++        Ok(Arc::new(
++            client
++                .routed(self.billing.clone(), blocks)
++                .checked_click(checked_click),
++        ))
+     }
+ }
+ 
+@@ -717,6 +722,7 @@ fn assemble_bundle(
+     control: Option<&ControlSettings>,
+ ) -> Result<ModelBundle, ModelError> {
+     let blocks = control.is_some_and(|settings| settings.action_block_enabled);
++    let checked_click = control.is_some_and(|settings| settings.checked_click_enabled);
+     let speech_profile = speech_route.for_role("openai-transcribe")?;
+     let brain_profile = brain_route.for_role("openai-compat")?;
+     let motor_profile = motor_route.for_role("openai-grounding")?;
+@@ -787,25 +793,28 @@ fn assemble_bundle(
                  .routed(billing, blocks),
          ),
          Some(WireProtocol::GeminiHttp) => brain_route.http_brain(
@@ -6581,7 +7666,30 @@ index ee4fad0..7649009 100644
 +            brain::gemini_http::GeminiHttp::wire(&brain_profile, key, motor_mode)?,
              motor_mode,
              blocks,
++            checked_click,
          )?,
+         Some(WireProtocol::OpenAiResponses) => brain_route.http_brain(
+             brain::responses::Responses::wire(&brain_profile, key)?,
+             motor_mode,
+             blocks,
++            checked_click,
+         )?,
+         _ if brain_profile.adapter == "disabled" => brain::build(&brain_profile, None)?,
+         _ if billing
+             .route()
+             .is_some_and(|route| !route.http_headers.is_empty()) =>
+         {
+-            brain_route.http_brain(brain_route.chat_wire()?, motor_mode, blocks)?
++            brain_route.http_brain(brain_route.chat_wire()?, motor_mode, blocks, checked_click)?
+         }
+         _ => Arc::new(
+             brain::chat::Chat::new_with_motor(&brain_profile, key, motor_mode, vision)?
+-                .routed(billing, blocks),
++                .routed(billing, blocks)
++                .checked_click(checked_click),
+         ),
+     };
+     let timeout = brain_route
 diff --git a/src/overlay/foreground.rs b/src/overlay/foreground.rs
 index 75dba99..ebcbb6b 100644
 --- a/src/overlay/foreground.rs
