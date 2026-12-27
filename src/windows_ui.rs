@@ -384,6 +384,7 @@ mod cursor_overlay {
     pub enum Msg {
         To(f64, f64),
         Hide,
+        Ink(String),
     }
     pub fn sender() -> &'static mpsc::Sender<Msg> {
         static TX: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
@@ -394,6 +395,8 @@ mod cursor_overlay {
         })
     }
     static POS: Mutex<(f64, f64, bool)> = Mutex::new((0.0, 0.0, false));
+    /// Overlay ink (MiniSkydive verbs): (text, expiry). Capture-excluded.
+    static INK: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
     fn run(rx: mpsc::Receiver<Msg>) {
         use windows_sys::Win32::{
             Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -468,6 +471,38 @@ mod cursor_overlay {
                         DeleteObject(brush as _);
                         DeleteObject(pen as _);
                     }
+                    // AI badge (MiniSkydive cursor): indigo label by arrow.
+                    if visible {
+                        let (ox, oy) = (
+                            GetSystemMetrics(SM_XVIRTUALSCREEN) as f64,
+                            GetSystemMetrics(SM_YVIRTUALSCREEN) as f64,
+                        );
+                        let (cx, cy) = ((x - ox) as i32, (y - oy) as i32);
+                        let label: Vec<u16> = "AI".encode_utf16().chain([0]).collect();
+                        windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1);
+                        windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x00F88C81);
+                        windows_sys::Win32::Graphics::Gdi::TextOutW(
+                            dc,
+                            cx + 18,
+                            cy + 14,
+                            label.as_ptr(),
+                            2,
+                        );
+                    }
+                    if let Some((text, expiry)) = INK.lock().unwrap().as_ref() {
+                        if *expiry > std::time::Instant::now() {
+                            let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                            windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1);
+                            windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x0099D334);
+                            windows_sys::Win32::Graphics::Gdi::TextOutW(
+                                dc,
+                                40,
+                                40,
+                                wide.as_ptr(),
+                                (wide.len() - 1) as i32,
+                            );
+                        }
+                    }
                     EndPaint(w, &ps);
                     return 0;
                 }
@@ -519,6 +554,14 @@ mod cursor_overlay {
                             }
                             ShowWindow(w, SW_SHOWNOACTIVATE);
                         }
+                        Msg::Ink(text) => {
+                            *INK.lock().unwrap() = Some((
+                                text,
+                                std::time::Instant::now() + std::time::Duration::from_secs(8),
+                            ));
+                            ShowWindow(w, SW_SHOWNOACTIVATE);
+                            InvalidateRect(w, std::ptr::null(), 0);
+                        }
                         Msg::Hide => {
                             target = None;
                             POS.lock().unwrap().2 = false;
@@ -553,7 +596,7 @@ mod cursor_overlay {
                         };
                         InvalidateRect(w, &rect, 0);
                     }
-                    if last.elapsed() > std::time::Duration::from_millis(1600) {
+                    if last.elapsed() > std::time::Duration::from_millis(3200) {
                         target = None;
                         POS.lock().unwrap().2 = false;
                         ShowWindow(w, SW_HIDE);
@@ -588,6 +631,12 @@ pub fn virtual_cursor_hide() {
 }
 #[cfg(not(windows))]
 pub fn virtual_cursor_hide() {}
+#[cfg(windows)]
+pub fn overlay_ink(text: &str) {
+    let _ = cursor_overlay::sender().send(cursor_overlay::Msg::Ink(text.to_string()));
+}
+#[cfg(not(windows))]
+pub fn overlay_ink(_text: &str) {}
 
 /// Minimal tray icon: show/hide pill, settings, quit. Jay's stack and
 /// Skydive both keep a taskbar/menu-bar presence; shortcut-only leaves no
