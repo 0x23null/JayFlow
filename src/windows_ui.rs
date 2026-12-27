@@ -263,3 +263,73 @@ pub fn restore_foreground(f: Foreground) -> bool {
 pub fn restore_foreground(_: Foreground) -> bool {
     false
 }
+
+/// Deterministic app reuse: guidance alone did not stop the model launching
+/// a second Paint when one was already open (maintainer runs, 28 Dec 2026).
+/// Find a visible top-level window owned by one of `exe_names`, restore it
+/// if minimized, and bring it to the foreground before the brain starts.
+#[cfg(windows)]
+pub fn focus_existing_app(exe_names: &[&str]) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HWND, LPARAM},
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE,
+            SetForegroundWindow, ShowWindow,
+        },
+    };
+    struct Search<'a> {
+        names: &'a [&'a str],
+        found: HWND,
+    }
+    unsafe extern "system" fn visit(w: HWND, param: LPARAM) -> i32 {
+        let search = unsafe { &mut *(param as *mut Search) };
+        unsafe {
+            if IsWindowVisible(w) == 0 {
+                return 1;
+            }
+            let mut pid = 0;
+            if GetWindowThreadProcessId(w, &mut pid) == 0 || pid == std::process::id() {
+                return 1;
+            }
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc.is_null() {
+                return 1;
+            }
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(proc);
+            if !ok {
+                return 1;
+            }
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            let base = path.rsplit('\\').next().unwrap_or("");
+            if search.names.iter().any(|n| base.eq_ignore_ascii_case(n)) {
+                search.found = w;
+                return 0;
+            }
+            1
+        }
+    }
+    let mut search = Search {
+        names: exe_names,
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(visit), &mut search as *mut Search as LPARAM);
+        if search.found.is_null() {
+            return false;
+        }
+        if IsIconic(search.found) != 0 {
+            ShowWindow(search.found, SW_RESTORE);
+        }
+        SetForegroundWindow(search.found) != 0
+    }
+}
+#[cfg(not(windows))]
+pub fn focus_existing_app(_exe_names: &[&str]) -> bool {
+    false
+}
