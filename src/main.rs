@@ -233,6 +233,12 @@ impl App {
             if let Some(target) = engine::background_lane(&self.prompt) {
                 settings.mode = Mode::Background;
                 settings.target = target.into();
+                self.log.push(format!(
+                    "lane: background ({target}) — chuột của bạn vẫn tự do"
+                ));
+            } else {
+                self.log
+                    .push("lane: drive — agent dùng con trỏ thật, Esc×2 để dừng".into());
             }
         }
         settings.drive_approved = settings.mode == Mode::Drive;
