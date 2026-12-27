@@ -119,6 +119,7 @@ struct App {
     error: bool,
     job: Option<Job>,
     consent: Option<(String, Sender<ConsentChoice>)>,
+    confirm: Option<(String, Instant, Sender<bool>)>,
     since: Option<Instant>,
     duration: Option<Duration>,
     closing: bool,
@@ -177,6 +178,7 @@ impl App {
             error: false,
             job: None,
             consent: None,
+            confirm: None,
             since: None,
             duration: None,
             closing: false,
@@ -375,7 +377,8 @@ impl App {
                     if s.starts_with("action: acknowledged") {
                         self.status = "Đang thao tác…".into()
                     }
-                    self.log.push(s);
+                    let t = self.since.map(|i| i.elapsed().as_secs_f32()).unwrap_or(0.0);
+                    self.log.push(format!("[t+{t:.1}s] {s}"));
                     if self.log.len() > 2000 {
                         self.log.remove(0);
                     }
@@ -393,11 +396,31 @@ impl App {
                         self.consent = Some((question, answer));
                     }
                 }
+                Event::Confirm {
+                    summary,
+                    countdown_s,
+                    answer,
+                } => {
+                    self.collapsed = false;
+                    self.bubble_dismissed = false;
+                    if self
+                        .job
+                        .as_ref()
+                        .is_some_and(|j| j.cancel.load(std::sync::atomic::Ordering::SeqCst))
+                    {
+                        let _ = answer.send(false);
+                    } else {
+                        self.status = "Chờ bạn duyệt".into();
+                        let wait = std::time::Duration::from_secs_f64(countdown_s.clamp(3.0, 30.0));
+                        self.confirm = Some((summary, Instant::now() + wait, answer));
+                    }
+                }
                 Event::Finished(r) => {
                     if !self.steer.is_empty() {
                         let extra = self.steer.remove(0);
                         self.job = None;
                         self.consent = None;
+                        self.confirm = None;
                         self.prompt = format!(
                             "{}. Bổ sung từ người dùng trong lúc đang làm: {}",
                             self.running_prompt, extra
@@ -788,75 +811,152 @@ impl App {
         }
     }
     fn outcome_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Lean DeskDive card: status line, answer, one footer row.
+        // Details/log live behind the footer toggle, never clutter default.
         ui.add_space(6.);
+        let border = if self.error {
+            RED
+        } else if self.confirm.is_some() {
+            AMBER
+        } else {
+            C::from_rgb(66, 89, 120)
+        };
         egui::Frame::new()
             .fill(C::from_rgb(15, 23, 40))
-            .stroke(egui::Stroke::new(1_f32, C::from_rgb(66, 89, 120)))
-            .corner_radius(12)
-            .inner_margin(egui::Margin::same(10))
+            .stroke(egui::Stroke::new(1_f32, border))
+            .corner_radius(14)
+            .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    if self.busy() {
-                        ui.spinner();
-                    }
+                    let dot = if self.error {
+                        RED
+                    } else if self.confirm.is_some() {
+                        AMBER
+                    } else if self.busy() {
+                        MINT
+                    } else {
+                        MUTED
+                    };
+                    ui.label(Rich::new("●").size(9.).color(dot));
                     ui.label(
                         Rich::new(&self.status)
                             .strong()
-                            .size(12.)
+                            .size(12.5)
                             .color(status_tint(&self.status, self.error)),
                     );
-                    if let Some(t) = self.since {
-                        if self.busy() {
+                    if self.busy() {
+                        if let Some(t) = self.since {
                             ui.label(
-                                Rich::new(format!("{:.1}s", t.elapsed().as_secs_f32()))
+                                Rich::new(format!("{:.0}s", t.elapsed().as_secs_f32()))
                                     .size(11.)
                                     .color(MUTED),
                             );
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !self.busy()
-                            && ui.small_button("×").on_hover_text("Ẩn").clicked()
-                        {
+                        if !self.busy() && ui.small_button("×").on_hover_text("Ẩn").clicked() {
                             self.bubble_dismissed = true;
                         }
-                        if !self.log.is_empty()
-                            && ui
-                                .small_button(if self.details { "Ẩn chi tiết" } else { "Chi tiết" })
-                                .clicked()
+                    });
+                });
+                if let Some((summary, deadline, _)) = &self.confirm {
+                    let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+                    ui.add_space(4.);
+                    ui.label(
+                        Rich::new(format!(
+                            "Hành động cần duyệt: {summary} — tự từ chối sau {left}s"
+                        ))
+                        .size(13.)
+                        .color(AMBER),
+                    );
+                    ui.horizontal(|ui| {
+                        let mut decision = None;
+                        if ui
+                            .add(
+                                egui::Button::new(Rich::new("Duyệt").strong().color(BG))
+                                    .fill(MINT)
+                                    .corner_radius(10)
+                                    .min_size(egui::vec2(84., 32.)),
+                            )
+                            .clicked()
+                        {
+                            decision = Some(true);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new("Từ chối")
+                                    .corner_radius(10)
+                                    .min_size(egui::vec2(84., 32.)),
+                            )
+                            .clicked()
+                        {
+                            decision = Some(false);
+                        }
+                        if let Some(v) = decision {
+                            if let Some((_, _, answer)) = self.confirm.take() {
+                                let _ = answer.send(v);
+                                self.log.push(format!(
+                                    "confirm decision: {}",
+                                    if v {
+                                        "approved by user"
+                                    } else {
+                                        "denied by user"
+                                    }
+                                ));
+                                self.status = "Đang thao tác…".into();
+                            }
+                        }
+                    });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                } else if !self.bubble_message().is_empty() {
+                    ui.add_space(2.);
+                    egui::ScrollArea::vertical()
+                        .id_salt("outcome_card")
+                        .max_height(96.)
+                        .stick_to_bottom(self.busy())
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    Rich::new(self.bubble_message()).size(13.5).color(TEXT),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        });
+                }
+                if !self.log.is_empty() {
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button(if self.details {
+                                "Ẩn chi tiết"
+                            } else {
+                                "Chi tiết"
+                            })
+                            .clicked()
                         {
                             self.details = !self.details;
                         }
                         if !self.busy()
-                            && ui.small_button("Sao chép log đầy đủ").on_hover_text("Một lần sao chép đủ ngữ cảnh để gửi hỗ trợ; không chứa API key").clicked()
+                            && ui
+                                .small_button("Sao chép log đầy đủ")
+                                .on_hover_text("Một lần sao chép đủ ngữ cảnh; không chứa API key")
+                                .clicked()
                         {
                             ctx.copy_text(self.full_log());
                         }
                     });
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("outcome_card")
-                    .max_height(86.)
-                    .stick_to_bottom(self.busy())
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                Rich::new(self.bubble_message()).size(13.).color(TEXT),
-                            )
-                            .wrap()
-                            .selectable(true),
-                        );
-                    });
+                }
                 if self.details {
                     egui::ScrollArea::vertical()
                         .id_salt("outcome_details")
-                        .max_height(90.)
+                        .max_height(110.)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for s in &self.log {
-                                ui.label(Rich::new(format!("• {s}")).size(11.).color(MUTED));
+                                ui.label(Rich::new(s).size(11.).color(MUTED));
                             }
                         });
                 }
@@ -888,6 +988,15 @@ impl App {
                     self.settings.key = prefs::load_key(self.settings.provider).unwrap_or_default();
                     self.settings.base_url = self.settings.provider.default_url().into();
                 }
+                ui.label(Rich::new("Tốc độ hành động").size(12.).color(MUTED));
+                egui::ComboBox::from_id_salt("speed")
+                    .selected_text(["Chậm mà chắc", "Cân bằng", "Nhanh"][self.settings.speed.min(2) as usize])
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for (v, name) in [(0u8, "Chậm mà chắc"), (1, "Cân bằng"), (2, "Nhanh")] {
+                            ui.selectable_value(&mut self.settings.speed, v, name);
+                        }
+                    });
                 ui.label(Rich::new("Model ID").size(12.).color(MUTED));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings.model)
