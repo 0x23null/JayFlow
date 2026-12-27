@@ -280,6 +280,7 @@ impl App {
         for e in events {
             match e {
                 Event::Status(s) => {
+                    let s = engine::rebrand(&s);
                     if !self
                         .job
                         .as_ref()
@@ -292,6 +293,7 @@ impl App {
                     }
                 }
                 Event::Log(s) => {
+                    let s = engine::rebrand(&s);
                     if let Some(reply) = s.strip_prefix("reply: ") {
                         if !self.answer.is_empty() {
                             self.answer.push('\n')
@@ -344,6 +346,7 @@ impl App {
                             }
                         }
                         Err(e) => {
+                            let e = engine::rebrand(&e);
                             self.status = if e.contains("Stopped by you") {
                                 CANCELLED_STATUS.into()
                             } else {
@@ -1054,7 +1057,7 @@ impl App {
                 }
             });
         if let Some((q, _)) = &self.consent {
-            let question = q.replace("Freefall", "JayFlow");
+            let question = engine::rebrand(&q);
             let mut answer = None;
             egui::Window::new(if self.settings.mode==Mode::Drive{"Cho phép điều khiển màn hình?"}else{"Cho phép chia sẻ màn hình?"}).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,egui::vec2(0.,0.)).show(ctx,|ui|{
                 ui.set_max_width(550.);
@@ -1174,6 +1177,9 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let smoke = std::env::args().any(|s| s == "--smoke-ui");
+    if !smoke && !windows_ui::claim_single_instance() {
+        return Ok(());
+    }
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(windows_ui::TITLE)
