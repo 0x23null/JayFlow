@@ -346,6 +346,29 @@ fn drive_interaction_prompt(prefix: &str, original: &str) -> String {
         "{prefix}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Work efficiently: batch as many safe actions into one turn as the action limits allow instead of ending a turn after one small action. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 1500 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, do not retry or find another way around it. Never assume unknown focus. Original request: {original}"
     )
 }
+/// Apps JayFlow can reuse deterministically: if the request names one and a
+/// window of it is already open, focus that window before the brain starts
+/// instead of trusting guidance to stop a second launch.
+fn known_app(prompt: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let request = prompt.to_lowercase();
+    [
+        ("Paint", &["mspaint.exe"][..], &["paint"][..]),
+        ("Notepad", &["notepad.exe"][..], &["notepad", "sổ tay"][..]),
+        (
+            "Calculator",
+            &["calculatorapp.exe", "calculator.exe", "calc.exe"][..],
+            &["calculator", "máy tính"][..],
+        ),
+        (
+            "File Explorer",
+            &["explorer.exe"][..],
+            &["file explorer", "explorer"][..],
+        ),
+    ]
+    .into_iter()
+    .find(|(_, _, words)| words.iter().any(|w| request.contains(w)))
+    .map(|(label, exes, _)| (label, exes))
+}
 /// Recognize only the safe common "open Notepad and type text" prefix;
 /// the model still plans and performs the remaining screen interactions.
 fn notepad_compound(prompt: &str) -> bool {
@@ -515,10 +538,17 @@ fn real(
     let prompt = if s.mode == Mode::Drive {
         let prefix = if notepad_compound(prompt) {
             run_quick(QuickAction::Notepad, tx)?;
-            "Notepad has already been launched locally. Inspect the actual screen and use a blank editor; do not overwrite existing text. "
+            "Notepad has already been launched locally. Inspect the actual screen and use a blank editor; do not overwrite existing text. ".to_string()
+        } else if let Some((label, _exes)) =
+            known_app(prompt).filter(|(_, exes)| crate::windows_ui::focus_existing_app(exes))
+        {
+            format!(
+                "{label} is already open and has been brought to the front for you. Use this existing {label} window; do not launch another instance of it. "
+            )
         } else {
-            ""
+            String::new()
         };
+        let prefix = prefix.as_str();
         // Focus changes invalidate the brain's previous state until a fresh
         // report arrives. Do not combine a focus-changing action with typing.
         enhanced = drive_interaction_prompt(prefix, prompt);
