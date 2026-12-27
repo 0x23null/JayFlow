@@ -358,7 +358,7 @@ fn interaction_prompt(prefix: &str, original: &str, background: bool) -> String 
         ""
     };
     format!(
-        "{prefix}{lane}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Work efficiently: chunk 3-5 predictable actions into one turn (click field, type, click button) instead of one action per turn; only end a turn early when the next step depends on seeing the result. Never press return or space when the focused element is unknown: click the visible button/control explicitly instead, so no safety confirmation is triggered. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. Editing: preserve unrelated content, verify the exact selection before typing, never select all unless the user asked for full replacement. Save flow is deterministic, follow exactly: 1) click inside the app window first so it has foreground focus; 2) press ctrl+s; 3) end turn, wait fresh screenshot of the save dialog; 4) click the filename field explicitly; 5) type only the filename; 6) click the Save button explicitly (never blind Enter); 7) verify dialog closed and the window title shows the filename, then finish immediately. Never repeat a completed save: if the title already shows the requested filename, the goal is done, stop. Completion detection: after any action, check whether the goal state is already visible; if yes finish instead of acting again. If focus reports WrongProcess repeatedly, click the target app window/title bar to refocus before any typing; never type while focus is WrongProcess. If the same action/dialog repeats 3 times without state change, stop repeating: replan from the fresh screenshot with a different control or approach. Completion: an acknowledged action is only a receipt, not proof the goal is done; before finishing, verify the visible end state matches the request, and if you cannot verify it, say so plainly. If an action is refused or the screen does not change as expected, do not repeat the identical action: pick a different point, control, or approach from the fresh screenshot. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 700 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, wait for the user decision; if denied, choose an explicit visible click instead of the blind key. Never assume unknown focus. Original request: {original}"
+        "{prefix}{lane}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Work efficiently: chunk 3-5 predictable actions into one turn (click field, type, click button) instead of one action per turn; only end a turn early when the next step depends on seeing the result. Never press return or space when the focused element is unknown: click the visible button/control explicitly instead, so no safety confirmation is triggered. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. Editing: preserve unrelated content, verify the exact selection before typing, never select all unless the user asked for full replacement. Save flow is deterministic, follow exactly: 1) click inside the app window first so it has foreground focus; 2) press ctrl+s; 3) end turn, wait fresh screenshot of the save dialog; 4) click the filename field explicitly; 5) type only the filename; 6) click the Save button explicitly (never blind Enter); 7) verify dialog closed and the window title shows the filename, then finish immediately. Never repeat a completed save: if the title already shows the requested filename, the goal is done, stop. Completion detection: after any action, check whether the goal state is already visible; if yes finish instead of acting again. If focus reports WrongProcess repeatedly, click the target app window/title bar to refocus before any typing; never type while focus is WrongProcess. If the same action/dialog repeats 3 times without state change, stop repeating: replan from the fresh screenshot with a different control or approach. Completion: an acknowledged action is only a receipt, not proof the goal is done; before finishing, verify the visible end state matches the request, and if you cannot verify it, say so plainly. If an action is refused or the screen does not change as expected, do not repeat the identical action: pick a different point, control, or approach from the fresh screenshot. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 700 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, wait for the user decision; if denied, choose an explicit visible click instead of the blind key. Interact like a human through the visible UI: click the site's own search field, type the query, pick the visible result. Do not use URL tricks, query-string deep links, or address-bar search shortcuts unless the user gave a direct link or the visible UI path already failed. Original request: {original}"
     )
 }
 /// Apps JayFlow can reuse deterministically: if the request names one and a
@@ -379,16 +379,20 @@ fn known_app(prompt: &str) -> Option<(&'static str, &'static [&'static str])> {
             &["explorer.exe"][..],
             &["file explorer", "explorer"][..],
         ),
+        ("Chrome", &["chrome.exe"][..], &["chrome"][..]),
+        ("Edge", &["msedge.exe"][..], &["edge", "trình duyệt"][..]),
     ]
     .into_iter()
     .find(|(_, _, words)| words.iter().any(|w| request.contains(w)))
     .map(|(label, exes, _)| (label, exes))
 }
-/// Background lane default: single known app, no canvas/drawing intent.
-/// Paint/drawing stays Drive (posted input cannot draw reliably).
+/// Background lane default (cursor isolation): posted input to the target
+/// window, user pointer parked. Coverage: Notepad, Calculator, Explorer,
+/// Chrome, Edge, Paint for non-drawing work (save/open). Drawing/drag/
+/// canvas stays Drive — posted input cannot draw reliably there.
 pub fn background_lane(prompt: &str) -> Option<&'static str> {
     let r = prompt.to_lowercase();
-    if ["vẽ", "draw", "paint", "sketch", "kéo", "drag"]
+    if ["vẽ", "draw", "sketch", "kéo", "drag", "chơi cờ", "game"]
         .iter()
         .any(|w| r.contains(w))
     {
@@ -397,6 +401,10 @@ pub fn background_lane(prompt: &str) -> Option<&'static str> {
     match known_app(prompt)?.0 {
         "Notepad" => Some("notepad"),
         "Calculator" => Some("calculator"),
+        "File Explorer" => Some("explorer"),
+        "Chrome" => Some("chrome"),
+        "Edge" => Some("msedge"),
+        "Paint" => Some("mspaint"),
         _ => None,
     }
 }
