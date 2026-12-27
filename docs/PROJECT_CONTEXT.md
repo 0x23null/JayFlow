@@ -45,10 +45,26 @@ Compact egui GUI / global hotkey / optional microphone
   protocol version. See vendor and the patch notes. The authenticated owned
   brain starts on an ephemeral loopback port and is reused across
   compatible requests; configuration changes restart it.
-- Provider: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio,
-  local OpenAI-compatible endpoint. Gemini Flash-Lite is a default, not
-  a dependency of planner architecture. A fast-decision model is optional.
-  Do not assume any service/model is free or available without checking.
+- Provider: OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek (custom
+  endpoint), Ollama, LM Studio, OpenAI-compatible (custom endpoint).
+  Gemini Flash-Lite is a default, not a dependency of planner architecture.
+  A fast-decision model is optional. Do not assume any service/model is
+  free or available without checking.
+- Custom endpoints (maintainer-assigned, 27 Dec 2026): DeepSeek and generic
+  OpenAI-compatible endpoints may be remote https (http only for loopback,
+  no credentials/query/fragment in the URL; a pasted `/chat/completions`
+  suffix is stripped). Ollama/LM Studio remain loopback-only. The DeepSeek
+  preset is model `deepseek-v4.1-flash-1214` at `https://xai247.xyz/v1`
+  (editable to the official `https://api.deepseek.com`); it routes through
+  the brain's `deepseek` vendor, which disables thinking and points on the
+  0-1000 grid — the generic compatible route does neither, so DeepSeek
+  models should use the DeepSeek provider, not the generic one. The consent
+  question names the custom endpoint host, and remembered permission is
+  scoped to the endpoint. Root cause of "cannot request the API": the
+  compatible provider was classified local-only, so every remote endpoint
+  was rejected before any request was sent. Verified by unit tests and a
+  mock-endpoint brain run; live reseller + real-Windows task still need
+  maintainer confirmation with their own key entered in Settings (DPAPI).
 - Execution: guide/read-only, private-app background, explicit GUI Drive
   on primary monitor. Foreground input is guarded by the upstream input
   arbiter, process ownership checks, safety gate and cancellation.
