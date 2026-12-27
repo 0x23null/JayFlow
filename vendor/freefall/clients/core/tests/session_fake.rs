@@ -1639,3 +1639,27 @@ fn desktop_drive_reports_verified_focus_and_clears_stale_or_password_focus() {
     brain.expect("media.frame.meta");
     assert!(h.ax_reads.borrow().is_empty());
 }
+
+#[test]
+fn auto_confirm_safe_enter_and_approve_click_do_not_kill_next_command() {
+    // Paint flower 28 Dec: confirm approved, then cmd6 NACKed
+    // bad_command interrupted-by-user (the approve click) and task died.
+    let (mut c, mut brain, _h) = session_with(Mode::Drive, false, |cfg| {
+        cfg.drive_consent = true;
+        cfg.auto_confirm_safe = true;
+    });
+    brain.say("confirm.request", json!({"confirm_id":"k_1","summary":"press return (the focused element is unknown)","countdown_s":10.0}));
+    c.pump(T).unwrap();
+    let reply = brain.expect("confirm.reply");
+    assert_eq!(reply["approved"], json!(true), "safe Enter auto-approved");
+    // The user's approve click arrives via the OS monitor right after.
+    let d = c.on_user_event(UserEvent { kind: UserEventKind::MouseDown, tag: 0, t: 1.0 }).unwrap();
+    assert_eq!(d, Decision::Ignore, "confirm grace ignores approve click");
+    assert!(!c.stopped());
+    // Next command still runs and reports ok: recovery continues.
+    brain.say("computer.commands", json!({"cmds":[{"cmd_id":"c_6","line":"ellipse 500 500 80 40"}]}));
+    c.pump(T).unwrap();
+    let results = brain.expect("computer.command.results");
+    assert_eq!(results["results"][0]["ok"], json!(true));
+    assert!(c.log.iter().any(|l| l.contains("auto-confirm safe action")));
+}

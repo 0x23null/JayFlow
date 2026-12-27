@@ -217,6 +217,7 @@ pub struct RunHooks {
     pub owner_token: Option<String>,
     /// Timed review hook for confirm.request; None = headless deny.
     pub confirm: Option<Box<dyn FnMut(&str, f64) -> bool + Send>>,
+    pub auto_confirm_safe: bool,
 }
 
 impl RunHooks {
@@ -229,6 +230,7 @@ impl RunHooks {
             consent: None,
             owner_token: None,
             confirm: None,
+            auto_confirm_safe: false,
         }
     }
 }
@@ -300,6 +302,7 @@ pub fn run_with_gui_consent(
     cfg.mode = a.mode;
     cfg.drive_consent = a.mode == Mode::Drive && gui_drive_consent;
     cfg.hide_password_managers = !a.show_password_managers;
+    cfg.auto_confirm_safe = hooks.auto_confirm_safe;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if picks_private_display(cfg.platform.as_deref()) {

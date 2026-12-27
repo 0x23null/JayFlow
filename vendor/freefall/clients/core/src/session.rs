@@ -42,6 +42,8 @@ pub struct ClientConfig {
     /// Black out password manager windows in every frame (on by default;
     /// `--show-password-managers` turns it off).
     pub hide_password_managers: bool,
+    /// Auto-approve safe press return/space confirms (search/dialog default).
+    pub auto_confirm_safe: bool,
 }
 
 impl ClientConfig {
@@ -55,6 +57,7 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
+            auto_confirm_safe: false,
         }
     }
 }
@@ -146,7 +149,16 @@ fn recoverable(error: &str) -> bool {
         || error.starts_with("off_target_window")
         || error.starts_with("bad_command:")
             && !error.contains("stopped by the user")
+            && !error.contains("interrupted by the user")
             && !error.contains("nothing is posted")
+}
+/// Safe auto-enter: press return/space only, never secure/destructive.
+fn safe_auto_confirm(summary: &str, secure_focus: bool) -> bool {
+    if secure_focus { return false; }
+    let s = summary.to_ascii_lowercase();
+    let key = s.starts_with("press return") || s.starts_with("press space");
+    let risky = ["send","delete","pay","password","credential","purchase","transfer","remove","erase","submit payment","confirm order"].iter().any(|w| s.contains(w));
+    key && !risky
 }
 const KEEP_TABLES: usize = 8;
 
@@ -254,6 +266,10 @@ pub struct Client<T: Transport> {
     /// None: headless policy (deny unless Approve). A denied/timed-out review
     /// is logged; guidance tells the model to click explicitly instead.
     confirm_hook: Option<Box<dyn FnMut(&str, f64) -> bool + Send>>,
+    /// Clicking Duyệt/Từ chối is not a takeover: ignore non-Esc user
+    /// input briefly after a confirm decision (Paint flower 28 Dec:
+    /// approve click NACKed cmd6 as interrupted-by-user, task died).
+    confirm_grace_until: Option<Instant>,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -312,6 +328,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             confirm_hook: None,
+            confirm_grace_until: None,
             clicked: None,
             secure_focus: false,
             last_desktop_focus: None,
@@ -666,11 +683,17 @@ impl<T: Transport> Client<T> {
                 // deny / countdown timeout). Headless keeps deny-by-default.
                 // Chess run 28 Dec: auto-deny of "press return (focused
                 // element unknown)" killed the task with no user chance.
+                let auto = self.cfg.auto_confirm_safe
+                    && safe_auto_confirm(&r.summary, self.secure_focus);
+                if auto {
+                    self.log.push(format!("auto-confirm safe action: {}", without_typed_text(&r.summary)));
+                }
                 let approved = !self.stopped
-                    && match self.confirm_hook.as_mut() {
+                    && (auto || match self.confirm_hook.as_mut() {
                         Some(hook) => hook(&without_typed_text(&r.summary), r.countdown_s),
                         None => self.cfg.confirm == ConfirmPolicy::Approve,
-                    };
+                    });
+                self.confirm_grace_until = Some(Instant::now() + Duration::from_millis(2500));
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -848,13 +871,20 @@ impl<T: Transport> Client<T> {
                 error: None,
                 observed: Some(observed),
             },
-            Err(error) => CommandResult {
+            Err(error) => {
+                self.log.push(format!(
+                    "recovery aborted: {error} (recoveries {}/{MAX_RECOVERIES}, recoverable={})",
+                    self.recoveries,
+                    recoverable(&error)
+                ));
+                CommandResult {
                 cmd_id: c.cmd_id.clone(),
                 ok: false,
                 at,
                 error: Some(error),
                 observed: None,
-            },
+                }
+            }
         }
     }
 
@@ -1205,6 +1235,11 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        let escape = matches!(e.kind, crate::safety::UserEventKind::KeyDown { escape: true });
+        if !escape && self.confirm_grace_until.is_some_and(|t| Instant::now() < t) {
+            self.log.push("confirm grace: ignored user input right after confirm decision".into());
+            return Ok(Decision::Ignore);
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
@@ -1300,6 +1335,12 @@ mod tests {
         assert!(!recoverable("consent_denied"));
         assert!(recoverable("unknown_element: #3"));
         assert!(!recoverable("no_target_app"));
+        assert!(!recoverable("bad_command: interrupted by the user"));
+        assert!(safe_auto_confirm("press return (the focused element is unknown)", false));
+        assert!(safe_auto_confirm("press space", false));
+        assert!(!safe_auto_confirm("press return to send message", false));
+        assert!(!safe_auto_confirm("press return (password field)", true));
+        assert!(!safe_auto_confirm("click delete", false));
     }
 
     #[test]
