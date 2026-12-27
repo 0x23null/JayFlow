@@ -1174,6 +1174,9 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let smoke = std::env::args().any(|s| s == "--smoke-ui");
+    if !smoke && !windows_ui::claim_single_instance() {
+        return Ok(());
+    }
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(windows_ui::TITLE)
