@@ -770,16 +770,6 @@ impl App {
                                             {
                                                 self.start();
                                             }
-                                            let mic = if self.voice.is_some() { "Xong" } else { "Nói" };
-                                            if ui
-                                                .add_enabled(
-                                                    cfg!(windows) && !self.settings.demo,
-                                                    egui::Button::new(mic).corner_radius(16).min_size(egui::vec2(56., 36.)),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.begin_voice();
-                                            }
                                             // Mode chip: Guide vs Drive, on the pill.
                                             let mode_label = if self.settings.mode == Mode::Guide {
                                                 "Hướng dẫn"

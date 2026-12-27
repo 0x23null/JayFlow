@@ -391,11 +391,18 @@ pub fn run_with_gui_consent(
     // for error paths; this one reports what was released).
     let released = c.release_input();
     for r in &c.results {
+        let desc = c
+            .cmd_lines
+            .iter()
+            .find(|(id, _)| id == &r.cmd_id)
+            .map(|(_, l)| l.as_str())
+            .unwrap_or("");
         output(format!(
-            "{} ok={} {}",
+            "{} ok={} {} | {}",
             r.cmd_id,
             r.ok,
-            r.error.as_deref().unwrap_or_default()
+            r.error.as_deref().unwrap_or_default(),
+            desc
         ));
     }
     for s in &c.said {
