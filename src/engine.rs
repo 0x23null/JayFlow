@@ -827,10 +827,21 @@ fn real(
             {
                 let _ = tx.send(Event::Status("Working in selected app".into()));
             }
+            if let Some(rest) = line.strip_prefix("cursor: ") {
+                let mut it = rest.split_whitespace();
+                if let (Some(x), Some(y)) = (
+                    it.next().and_then(|v| v.parse::<f64>().ok()),
+                    it.next().and_then(|v| v.parse::<f64>().ok()),
+                ) {
+                    crate::windows_ui::virtual_cursor(x, y);
+                }
+                return;
+            }
             let _ = tx.send(Event::Log(line));
         },
     )
     .map_err(|e| redact(&e, &s.key));
+    crate::windows_ui::virtual_cursor_hide();
     drop(pool);
     result
 }
