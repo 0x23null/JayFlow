@@ -8905,10 +8905,20 @@ index a8c8f5d..b073559 100644
      Rect {
          x,
 diff --git a/tests/control_support.rs b/tests/control_support.rs
-index a8663c0..8cdf0e8 100644
+index a8663c0..a1a3ba9 100644
 --- a/tests/control_support.rs
 +++ b/tests/control_support.rs
-@@ -588,6 +588,7 @@ pub fn query_click(label: &str) -> Update {
+@@ -545,6 +545,9 @@ impl Motor for Harness {
+                         Target::Node(_) => {
+                             panic!("Owner must resolve node targets before the Motor")
+                         }
++                        Target::CheckedPoint { .. } => {
++                            panic!("Owner must verify checked point targets before the Motor")
++                        }
+                     },
+                     bounds: None,
+                 })
+@@ -588,6 +591,7 @@ pub fn query_click(label: &str) -> Update {
  
  #[derive(Default)]
  pub struct Recorder {
@@ -8916,7 +8926,7 @@ index a8663c0..8cdf0e8 100644
      pub io: Arc<Harness>,
      pub shown: Mutex<Vec<(Scene, HudContext)>>,
      pub cues: Mutex<Vec<HudCue>>,
-@@ -603,6 +604,10 @@ impl Speech for Recorder {
+@@ -603,6 +607,10 @@ impl Speech for Recorder {
  }
  
  impl Overlay for Recorder {
