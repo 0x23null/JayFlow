@@ -43,6 +43,36 @@ fn status_tint(status: &str, error: bool) -> C {
     }
 }
 
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum PillState {
+    Disconnected,
+    Ready,
+    Editing,
+    Running,
+    Listening,
+    Paused,
+}
+fn derive_pill_state(
+    connected: bool,
+    running: bool,
+    listening: bool,
+    paused: bool,
+    editing: bool,
+) -> PillState {
+    if paused {
+        PillState::Paused
+    } else if listening {
+        PillState::Listening
+    } else if running {
+        PillState::Running
+    } else if !connected {
+        PillState::Disconnected
+    } else if editing {
+        PillState::Editing
+    } else {
+        PillState::Ready
+    }
+}
 #[derive(PartialEq, Eq)]
 enum Page {
     Home,
@@ -383,227 +413,370 @@ impl App {
             }
         }
     }
-    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn connected(&self) -> bool {
+        self.settings.demo
+            || self.settings.provider.key_env().is_none()
+            || !self.settings.key.is_empty()
+    }
+    fn pill_state(&self) -> PillState {
+        derive_pill_state(
+            self.connected(),
+            self.job.is_some(),
+            self.voice.is_some(),
+            self.consent.is_some(),
+            !self.collapsed,
+        )
+    }
+    /// DeskDive/Jay pill: orb + status/editor on the pill itself, gear on
+    /// the pill, Stop always reserved while running. No panel-first UI.
+    fn pill(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let state = self.pill_state();
         let busy = self.busy();
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.selectable_value(&mut self.settings.mode, Mode::Guide, "Hướng dẫn");
-            });
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.selectable_value(&mut self.settings.mode, Mode::Drive, "Thao tác");
-            });
-            if self.settings.mode == Mode::Background {
-                ui.label(Rich::new("Ứng dụng riêng").size(12.).color(MINT));
-            }
-            if self.settings.demo {
-                ui.label(Rich::new("DEMO").size(10.).strong().color(AMBER));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hint = if self.hotkey.as_ref().is_some_and(|h| h.registered) {
-                    "Ctrl + Shift + Space"
-                } else {
-                    "Enter để chạy"
-                };
-                ui.label(Rich::new(hint).size(11.).color(MUTED));
-            });
-        });
-        ui.horizontal(|ui| {
-            let available = (ui.available_width() - 174.).max(160.);
-            let edit = ui.add_enabled(
-                true,
-                egui::TextEdit::singleline(&mut self.prompt)
-                    .hint_text("Bạn muốn làm gì?")
-                    .desired_width(available)
-                    .font(egui::TextStyle::Heading),
-            );
-            if self.focus_prompt {
-                edit.request_focus();
-                self.focus_prompt = false;
-            }
-            let mic = if self.voice.is_some() { "Xong" } else { "Nói" };
-            let voice_button = egui::Button::new(Rich::new(mic).strong().color(TEXT))
-                .fill(SURFACE)
-                .corner_radius(10)
-                .min_size(egui::vec2(62., 36.));
-            if ui
-                .add_enabled(
-                    cfg!(windows) && self.job.is_none() && !self.settings.demo,
-                    voice_button,
-                )
-                .on_hover_text("Bấm để ghi âm; bấm Xong để phiên âm bằng Gemini")
-                .clicked()
-            {
-                self.begin_voice()
-            }
-            if busy {
-                if ui
-                    .add(
-                        egui::Button::new(Rich::new("Gửi thêm").strong().color(BG))
-                            .fill(MINT)
-                            .corner_radius(10)
-                            .min_size(egui::vec2(88., 36.)),
-                    )
-                    .on_hover_text("Dừng lượt hiện tại và chạy lại kèm lệnh bổ sung này")
-                    .clicked()
-                    && !self.prompt.trim().is_empty()
-                    && self.prompt != self.running_prompt
-                {
-                    self.steer = Some(self.prompt.clone());
-                    self.stop();
-                }
-                if ui
-                    .add(
-                        egui::Button::new(Rich::new("Dừng").strong().color(BG))
-                            .fill(RED)
-                            .corner_radius(10)
-                            .min_size(egui::vec2(88., 36.)),
-                    )
-                    .clicked()
-                {
-                    self.stop();
-                }
-            } else {
-                let btn = egui::Button::new(
-                    Rich::new(if self.settings.mode == Mode::Guide {
-                        "Hỏi"
-                    } else {
-                        "Chạy"
-                    })
-                    .strong()
-                    .color(BG),
-                )
-                .fill(MINT)
-                .corner_radius(10)
-                .min_size(egui::vec2(88., 36.));
-                if ui.add(btn).clicked()
-                    || (edit.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
-                {
-                    self.start()
-                }
-            }
-        });
-        if busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(Rich::new(&self.status).size(12.).color(MINT));
-                if let Some(t) = self.since {
-                    ui.label(
-                        Rich::new(format!("{:.1}s", t.elapsed().as_secs_f32()))
-                            .size(11.)
-                            .color(MUTED),
-                    );
-                }
-            });
-            let message = if self.answer.is_empty() {
-                &self.live_message
-            } else {
-                &self.answer
-            };
-            if !message.is_empty() {
-                egui::Frame::new()
-                    .fill(SURFACE)
-                    .corner_radius(12)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.label(Rich::new("JayFlow").size(10.).strong().color(MINT));
-                        egui::ScrollArea::vertical()
-                            .max_height(100.)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(Rich::new(message).size(13.).color(TEXT))
-                                        .wrap(),
+        egui::Frame::new()
+            .fill(BG)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .corner_radius(29)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Orb: drag body beside it, click opens editor/settings.
+                    let (rect, orb) =
+                        ui.allocate_exact_size(egui::vec2(36., 36.), egui::Sense::click_and_drag());
+                    let tint = match state {
+                        PillState::Disconnected => MUTED,
+                        PillState::Running | PillState::Listening => MINT,
+                        PillState::Paused => AMBER,
+                        _ => MINT,
+                    };
+                    for (r, c) in [(17., C::from_rgb(39, 84, 80)), (12., tint), (6., BG)] {
+                        ui.painter().circle_filled(rect.center(), r, c);
+                    }
+                    if orb.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag)
+                    }
+                    if orb.clicked() {
+                        match state {
+                            PillState::Disconnected => self.page = Page::Settings,
+                            _ => {
+                                self.collapsed = false;
+                                self.focus_prompt = true;
+                            }
+                        }
+                    }
+                    match state {
+                        PillState::Disconnected => {
+                            let label = ui.add(
+                                egui::Label::new(
+                                    Rich::new("Chưa kết nối AI").strong().size(14.),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            if label.clicked() {
+                                self.page = Page::Settings;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                Rich::new("⚙ AI settings").strong().color(BG),
+                                            )
+                                            .fill(MINT)
+                                            .corner_radius(16)
+                                            .min_size(egui::vec2(118., 36.)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.page = Page::Settings;
+                                    }
+                                },
+                            );
+                        }
+                        PillState::Ready => {
+                            let label = ui.add(
+                                egui::Label::new(
+                                    Rich::new("Sẵn sàng · nhấn để nhập lệnh").size(13.),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            if label.clicked() {
+                                self.collapsed = false;
+                                self.focus_prompt = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(egui::Button::new("⚙").corner_radius(16).min_size(egui::vec2(40., 36.)))
+                                        .on_hover_text("Cài đặt AI")
+                                        .clicked()
+                                    {
+                                        self.page = Page::Settings;
+                                    }
+                                },
+                            );
+                        }
+                        PillState::Editing | PillState::Running | PillState::Listening
+                        | PillState::Paused => {
+                            if self.collapsed && busy {
+                                // Compact running pill: status, steer, Stop reserved.
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        Rich::new(if state == PillState::Listening {
+                                            "Đang nghe…"
+                                        } else if state == PillState::Paused {
+                                            "Đang chờ bạn xác nhận"
+                                        } else {
+                                            "JayFlow đang làm"
+                                        })
+                                        .strong()
+                                        .size(13.),
+                                    );
+                                    ui.label(
+                                        Rich::new(format!(
+                                            "{} · Esc×2 dừng",
+                                            self.status
+                                        ))
+                                        .size(10.)
+                                        .color(MUTED),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    Rich::new("Dừng").strong().color(BG),
+                                                )
+                                                .fill(RED)
+                                                .corner_radius(16)
+                                                .min_size(egui::vec2(72., 36.)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.stop();
+                                        }
+                                        if state == PillState::Listening {
+                                            if ui
+                                                .add(egui::Button::new("Xong").corner_radius(16).min_size(egui::vec2(62., 36.)))
+                                                .clicked()
+                                            {
+                                                self.begin_voice();
+                                            }
+                                        } else if ui
+                                            .add(egui::Button::new("Nhập thêm").corner_radius(16).min_size(egui::vec2(92., 36.)))
+                                            .on_hover_text("Nhập yêu cầu bổ sung")
+                                            .clicked()
+                                        {
+                                            self.collapsed = false;
+                                            self.focus_prompt = true;
+                                        }
+                                    },
                                 );
-                            });
-                    });
-            }
-        } else if !self.answer.is_empty() || self.error {
-            ui.add_space(3.);
-            egui::Frame::new()
-                .fill(SURFACE)
-                .corner_radius(12)
-                .inner_margin(egui::Margin::same(11))
-                .show(ui, |ui| {
-                    ui.label(
-                        Rich::new(&self.status)
-                            .size(13.)
-                            .strong()
-                            .color(status_tint(&self.status, self.error)),
-                    );
-                    egui::ScrollArea::vertical()
-                        .max_height(110.)
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(Rich::new(&self.answer).size(13.).color(TEXT)).selectable(true));
-                        });
-                    if !self.log.is_empty() {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .small_button(if self.details {
-                                    "Ẩn chi tiết"
-                                } else {
-                                    "Chi tiết"
-                                })
-                                .clicked()
-                            {
-                                self.details = !self.details;
+                            } else {
+                                // Editor ON the pill (text-first, DeskDive style).
+                                let reserved = if busy { 252. } else { 196. };
+                                let available = (ui.available_width() - reserved).max(140.);
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut self.prompt)
+                                        .hint_text(if busy {
+                                            "Nhập thêm yêu cầu…"
+                                        } else {
+                                            "Bạn muốn làm gì?"
+                                        })
+                                        .desired_width(available)
+                                        .font(egui::TextStyle::Heading)
+                                        .frame(false),
+                                );
+                                if self.focus_prompt {
+                                    edit.request_focus();
+                                    self.focus_prompt = false;
+                                }
+                                let entered =
+                                    edit.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if busy {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        Rich::new("Dừng").strong().color(BG),
+                                                    )
+                                                    .fill(RED)
+                                                    .corner_radius(16)
+                                                    .min_size(egui::vec2(72., 36.)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.stop();
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        Rich::new("Gửi thêm").strong().color(BG),
+                                                    )
+                                                    .fill(MINT)
+                                                    .corner_radius(16)
+                                                    .min_size(egui::vec2(92., 36.)),
+                                                )
+                                                .on_hover_text("Dừng lượt hiện tại và chạy lại kèm lệnh bổ sung")
+                                                .clicked()
+                                                && !self.prompt.trim().is_empty()
+                                                && self.prompt != self.running_prompt
+                                            {
+                                                self.steer = Some(self.prompt.clone());
+                                                self.stop();
+                                            }
+                                        } else {
+                                            if ui
+                                                .add(egui::Button::new("⚙").corner_radius(16).min_size(egui::vec2(40., 36.)))
+                                                .on_hover_text("Cài đặt AI")
+                                                .clicked()
+                                            {
+                                                self.page = Page::Settings;
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        Rich::new(if self.settings.mode == Mode::Guide {
+                                                            "Hỏi"
+                                                        } else {
+                                                            "Chạy"
+                                                        })
+                                                        .strong()
+                                                        .color(BG),
+                                                    )
+                                                    .fill(MINT)
+                                                    .corner_radius(16)
+                                                    .min_size(egui::vec2(72., 36.)),
+                                                )
+                                                .clicked()
+                                                || entered
+                                            {
+                                                self.start();
+                                            }
+                                            let mic = if self.voice.is_some() { "Xong" } else { "Nói" };
+                                            if ui
+                                                .add_enabled(
+                                                    cfg!(windows) && !self.settings.demo,
+                                                    egui::Button::new(mic).corner_radius(16).min_size(egui::vec2(56., 36.)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.begin_voice();
+                                            }
+                                            // Mode chip: Guide vs Drive, on the pill.
+                                            let mode_label = if self.settings.mode == Mode::Guide {
+                                                "Hướng dẫn"
+                                            } else {
+                                                "Thao tác"
+                                            };
+                                            if ui
+                                                .add(egui::Button::new(Rich::new(mode_label).size(11.).color(MINT)).corner_radius(16).min_size(egui::vec2(76., 36.)))
+                                                .on_hover_text("Chuyển Hướng dẫn / Thao tác")
+                                                .clicked()
+                                            {
+                                                self.settings.mode = if self.settings.mode == Mode::Guide {
+                                                    Mode::Drive
+                                                } else {
+                                                    Mode::Guide
+                                                };
+                                            }
+                                        }
+                                    },
+                                );
                             }
-                            if ui.small_button("Sao chép lỗi").on_hover_text("Sao chép thông báo và chi tiết phiên; kiểm tra dữ liệu nhạy cảm trước khi gửi").clicked() {
-                                ctx.copy_text(format!("JayFlow 0.2.3\n{}\n{}\n\n{}",self.status,self.answer,self.log.join("\n")));
-                                // Preserve the terminal result label when copying diagnostics.
-                            }
-                            if ui.small_button("Xoá").clicked() {
-                                self.answer.clear();
-                                self.live_message.clear();
-                                self.log.clear();
-                                self.error = false;
-                                self.status = "Sẵn sàng".into();
-                                self.details = false;
-                            }
-                        });
+                        }
                     }
                 });
-        } else {
-            ui.label(
-                Rich::new(if self.settings.mode == Mode::Guide {
-                    "Xem và giải thích màn hình, không tự thao tác."
-                } else if self.settings.key.is_empty() && self.settings.provider.key_env().is_some()
-                {
-                    "Chưa kết nối AI · bấm ⚙ để nhập key một lần."
-                } else {
-                    "Cho phép điều khiển chuột và bàn phím sau khi bạn xác nhận."
-                })
-                .size(11.)
-                .color(MUTED),
-            );
+            });
+        // Outcome card below the pill; never shifts the Stop hit target.
+        if self.bubble_visible() && (busy || !self.answer.is_empty() || self.error) {
+            self.outcome_card(ui, ctx);
         }
-        if busy && !self.log.is_empty() {
-            if ui
-                .small_button(if self.details {
-                    "Ẩn chi tiết"
-                } else {
-                    "Chi tiết tác vụ"
-                })
-                .clicked()
-            {
-                self.details = !self.details;
-            }
-        }
-        if self.details {
-            egui::Frame::new()
-                .fill(SURFACE)
-                .corner_radius(10)
-                .inner_margin(egui::Margin::same(9))
-                .show(ui, |ui| {
+    }
+    fn outcome_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(6.);
+        egui::Frame::new()
+            .fill(C::from_rgb(15, 23, 40))
+            .stroke(egui::Stroke::new(1_f32, C::from_rgb(66, 89, 120)))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if self.busy() {
+                        ui.spinner();
+                    }
+                    ui.label(
+                        Rich::new(&self.status)
+                            .strong()
+                            .size(12.)
+                            .color(status_tint(&self.status, self.error)),
+                    );
+                    if let Some(t) = self.since {
+                        if self.busy() {
+                            ui.label(
+                                Rich::new(format!("{:.1}s", t.elapsed().as_secs_f32()))
+                                    .size(11.)
+                                    .color(MUTED),
+                            );
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.busy()
+                            && ui.small_button("×").on_hover_text("Ẩn").clicked()
+                        {
+                            self.bubble_dismissed = true;
+                        }
+                        if !self.log.is_empty()
+                            && ui
+                                .small_button(if self.details { "Ẩn chi tiết" } else { "Chi tiết" })
+                                .clicked()
+                        {
+                            self.details = !self.details;
+                        }
+                        if !self.busy()
+                            && ui.small_button("Sao chép").on_hover_text("Sao chép thông báo và chi tiết; kiểm tra dữ liệu nhạy cảm trước khi gửi").clicked()
+                        {
+                            ctx.copy_text(format!(
+                                "JayFlow 0.2.3\n{}\n{}\n\n{}",
+                                self.status,
+                                self.answer,
+                                self.log.join("\n")
+                            ));
+                        }
+                    });
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("outcome_card")
+                    .max_height(86.)
+                    .stick_to_bottom(self.busy())
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                Rich::new(self.bubble_message()).size(13.).color(TEXT),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    });
+                if self.details {
                     egui::ScrollArea::vertical()
-                        .max_height(135.)
+                        .id_salt("outcome_details")
+                        .max_height(90.)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for s in &self.log {
                                 ui.label(Rich::new(format!("• {s}")).size(11.).color(MUTED));
                             }
                         });
-                });
-        }
+                }
+            });
     }
     fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(Rich::new("Cài đặt").strong().size(21.));
@@ -795,57 +968,6 @@ impl App {
             "Đang xử lý yêu cầu của bạn…"
         }
     }
-    fn response_bubble(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(5.);
-        egui::Frame::new()
-            .fill(SURFACE)
-            .stroke(egui::Stroke::new(1_f32, BORDER))
-            .corner_radius(14)
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if self.busy() {
-                        ui.spinner();
-                    }
-                    ui.label(
-                        Rich::new(&self.status)
-                            .strong()
-                            .size(11.)
-                            .color(status_tint(&self.status, self.error)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !self.busy()
-                            && ui.small_button("×").on_hover_text("Ẩn phản hồi").clicked()
-                        {
-                            self.bubble_dismissed = true;
-                        }
-                        if ui
-                            .small_button("Mở")
-                            .on_hover_text("Mở chat và chẩn đoán")
-                            .clicked()
-                        {
-                            self.collapsed = false;
-                            self.focus_prompt = !self.busy();
-                        }
-                    });
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("floating_response")
-                    .max_height(86.)
-                    .stick_to_bottom(self.busy())
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                Rich::new(self.bubble_message()).size(13.).color(TEXT),
-                            )
-                            .wrap()
-                            .selectable(true),
-                        );
-                    });
-            });
-    }
     fn render(&mut self, ctx: &egui::Context) {
         if !self.smoke {
             if let Some(foreground) = windows_ui::external_foreground() {
@@ -907,15 +1029,11 @@ impl App {
         if busy || self.runtime_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(34))
         }
-        if self.consent.is_some() || self.mic_question || self.page == Page::Settings {
-            self.collapsed = false;
-        }
         // The capture-excluded pill must not occlude the agent's own clicks:
         // while a task runs collapsed, the overlay is click-through and the
         // pointer lands on the target app. Expanding (hotkey) or a consent
         // question turns it off so Stop and answers stay clickable.
         let through = self.job.is_some()
-            && self.collapsed
             && !windows_ui::cursor_over_own_window()
             && self.consent.is_none()
             && !self.mic_question
@@ -924,26 +1042,28 @@ impl App {
         if self.click_through != through && windows_ui::set_click_through(through) {
             self.click_through = through;
         }
-        let bubble = self.collapsed && self.bubble_visible();
-        let width = if self.collapsed {
-            if bubble { 390. } else { 198. }
+        let state = self.pill_state();
+        let card = self.page == Page::Home
+            && self.bubble_visible()
+            && (busy || !self.answer.is_empty() || self.error);
+        let (width, height) = if self.page == Page::Settings {
+            (560., 595.)
         } else {
-            560.
-        };
-        let height = if self.collapsed {
-            if bubble { 190. } else { 58. }
-        } else if self.page == Page::Settings {
-            595.
-        } else if self.consent.is_some() || self.mic_question {
-            345.
-        } else if self.details {
-            430.
-        } else if !self.answer.is_empty() || !self.live_message.is_empty() || self.error {
-            310.
-        } else if busy {
-            188.
-        } else {
-            164.
+            let w = match state {
+                PillState::Disconnected | PillState::Ready => 400.,
+                PillState::Running | PillState::Listening | PillState::Paused if self.collapsed => {
+                    470.
+                }
+                _ => 600.,
+            };
+            let mut h: f32 = 58.;
+            if card {
+                h += if self.details { 196. } else { 132. };
+            }
+            if self.consent.is_some() || self.mic_question {
+                h = h.max(345.);
+            }
+            (w, h)
         };
         if !self.smoke
             && ((self.last_height - height).abs() > 1. || (self.last_width - width).abs() > 1.)
@@ -960,165 +1080,18 @@ impl App {
             self.last_width = width;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
         }
-        if self.collapsed {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                if self.page == Page::Settings {
                     egui::Frame::new()
                         .fill(BG)
                         .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(23)
-                        .inner_margin(egui::Margin::symmetric(9, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(34., 34.),
-                                    egui::Sense::click_and_drag(),
-                                );
-                                for (r, c) in [
-                                    (16., C::from_rgb(39, 84, 80)),
-                                    (12., C::from_rgb(88, 194, 177)),
-                                    (7., MINT),
-                                ] {
-                                    ui.painter().circle_filled(rect.center(), r, c);
-                                }
-                                if response.drag_started() {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag)
-                                }
-                                if response.clicked() {
-                                    self.collapsed = false;
-                                    self.focus_prompt = true;
-                                }
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        Rich::new(if busy {
-                                            "JayFlow đang làm"
-                                        } else {
-                                            "JayFlow"
-                                        })
-                                        .strong()
-                                        .size(13.),
-                                    );
-                                    if ui
-                                        .add(
-                                            egui::Label::new(
-                                                Rich::new(if busy {
-                                                    "Nhấn để nhập thêm · Esc×2 dừng"
-                                                } else {
-                                                    "Nhấn để nhập lệnh"
-                                                })
-                                                .size(10.)
-                                                .color(MUTED),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.collapsed = false;
-                                        self.focus_prompt = true;
-                                    }
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if busy {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        Rich::new("Dừng").color(BG).strong(),
-                                                    )
-                                                    .fill(RED)
-                                                    .corner_radius(10),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.stop();
-                                            }
-                                        } else {
-                                            if ui.small_button("+").clicked() {
-                                                self.collapsed = false;
-                                                self.focus_prompt = true;
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    if bubble {
-                        self.response_bubble(ui);
-                    }
-                });
-            return;
-        }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(BG)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                    .corner_radius(16)
-                    .inner_margin(egui::Margin::same(13)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    egui::Frame::new()
-                        .fill(MINT)
-                        .corner_radius(9)
-                        .inner_margin(egui::Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.label(Rich::new("J").size(18.).strong().color(BG));
-                        });
-                    let title = ui.add(
-                        egui::Label::new(Rich::new("JayFlow").strong().size(17.))
-                            .sense(egui::Sense::drag()),
-                    );
-                    if title.drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag)
-                    }
-                    ui.label(
-                        Rich::new(if self.voice.is_some() {
-                            "ĐANG NGHE"
-                        } else if self.job.is_some() {
-                            "ĐANG LÀM"
-                        } else {
-                            "AIO"
-                        })
-                        .size(10.)
-                        .strong()
-                        .color(if busy { MINT } else { MUTED }),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Thoát JayFlow")
-                            .clicked()
-                        {
-                            if busy {
-                                self.closing = true;
-                                self.stop()
-                            } else {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
-                            }
-                        }
-                        if ui.small_button("–").on_hover_text("Thu nhỏ").clicked() {
-                            self.collapsed = true;
-                            self.page = Page::Home;
-                        }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("⚙").small())
-                            .clicked()
-                        {
-                            self.page = if self.page == Page::Home {
-                                Page::Settings
-                            } else {
-                                Page::Home
-                            }
-                        }
-                    });
-                });
-                ui.add_space(2.);
-                match self.page {
-                    Page::Home => self.home(ui, ctx),
-                    Page::Settings => self.settings(ui, ctx),
+                        .corner_radius(16)
+                        .inner_margin(egui::Margin::same(13))
+                        .show(ui, |ui| self.settings(ui, ctx));
+                } else {
+                    self.pill(ui, ctx);
                 }
             });
         if let Some((q, _)) = &self.consent {
@@ -1248,12 +1221,12 @@ fn main() -> eframe::Result<()> {
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(windows_ui::TITLE)
-            .with_inner_size(if smoke { [610., 300.] } else { [198., 58.] })
+            .with_inner_size(if smoke { [600., 220.] } else { [400., 58.] })
             .with_min_inner_size([180., 50.])
             .with_position(windows_ui::initial_position(if smoke {
-                610.
+                600.
             } else {
-                198.
+                400.
             }))
             .with_always_on_top()
             .with_decorations(false)
@@ -1299,6 +1272,39 @@ mod overlay_tests {
         assert_eq!(app.bubble_message(), "AI says result is 167");
         assert_eq!(status_tint(&app.status, app.error), AMBER);
         assert!(!app.busy());
+    }
+
+    #[test]
+    fn pill_state_transitions_follow_deskdive_states() {
+        // disconnected: no key, no fake editor
+        assert_eq!(
+            derive_pill_state(false, false, false, false, true),
+            PillState::Disconnected
+        );
+        assert_eq!(
+            derive_pill_state(true, false, false, false, false),
+            PillState::Ready
+        );
+        assert_eq!(
+            derive_pill_state(true, false, false, false, true),
+            PillState::Editing
+        );
+        assert_eq!(
+            derive_pill_state(true, true, false, false, false),
+            PillState::Running
+        );
+        assert_eq!(
+            derive_pill_state(true, true, false, false, true),
+            PillState::Running
+        );
+        assert_eq!(
+            derive_pill_state(true, false, true, false, false),
+            PillState::Listening
+        );
+        assert_eq!(
+            derive_pill_state(true, true, false, true, false),
+            PillState::Paused
+        );
     }
 
     #[test]
