@@ -5,7 +5,7 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -202,8 +202,16 @@ fn frame_diff_ratio(a: &[u8], b: &[u8]) -> f64 {
 /// thin ink diff <1.5% blinded the model to its own drawing). Reuse is
 /// only for a truly idle screen: never after executed actions, never in
 /// a drawing task, never when a fresh frame was forced.
-fn frame_reuse_allowed(actions_since_frame: u64, drawing_task: bool, force_fresh: bool) -> bool {
-    actions_since_frame == 0 && !drawing_task && !force_fresh
+fn frame_reuse_allowed(actions_since_frame: u64, drawing_task: bool, force_fresh: bool, drive_mode: bool) -> bool {
+    // Drive tasks: reuse still fired x13/x14 in the 101s flower run and
+    // starved the brain of post-action frames. Never reuse in Drive.
+    !drive_mode && actions_since_frame == 0 && !drawing_task && !force_fresh
+}
+
+/// No-op lines never enter cycle signatures and never reset streaks
+/// (flower 101s: click/wait/drag/wait loop, wait reset escalation).
+fn is_noop_line(line: &str) -> bool {
+    matches!(lines::parse(line), Ok(lines::Line::Wait { .. } | lines::Line::Move { .. }))
 }
 
 /// Palette sweep: many clicks along one toolbar row at varying x means
@@ -327,6 +335,8 @@ pub struct Client<T: Transport> {
     drawing_task: bool,
     force_fresh_frame: bool,
     cycle_streak: u32,
+    cycle_refusals_by_sig: HashMap<String, u32>,
+    drag_executions: HashMap<String, u32>,
     palette_clicks: VecDeque<(i64, i64)>,
     last_cmd_line: String,
     same_cmd_streak: u32,
@@ -386,6 +396,8 @@ impl<T: Transport> Client<T> {
             drawing_task: false,
             force_fresh_frame: false,
             cycle_streak: 0,
+            cycle_refusals_by_sig: HashMap::new(),
+            drag_executions: HashMap::new(),
             palette_clicks: VecDeque::new(),
             last_cmd_line: String::new(),
             same_cmd_streak: 0,
@@ -561,6 +573,7 @@ impl<T: Transport> Client<T> {
                 self.actions_executed - self.actions_at_last_frame,
                 self.drawing_task,
                 self.force_fresh_frame,
+                self.cfg.mode == Mode::Drive,
             )
             && self.results.len() == self.results_at_last_frame
             && self.last_frame_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
@@ -868,15 +881,33 @@ impl<T: Transport> Client<T> {
         }
         // Cycle detection length 1-3 (MiniSkydive): ABAB spinning is a
         // loop even when no single command repeats 4x consecutively.
-        self.sig_history.push_back(action_signature(&c.line));
-        while self.sig_history.len() > 12 { self.sig_history.pop_front(); }
+        if !is_noop_line(&c.line) {
+            self.sig_history.push_back(action_signature(&c.line));
+            while self.sig_history.len() > 12 { self.sig_history.pop_front(); }
+        }
         let sigs: Vec<String> = self.sig_history.iter().cloned().collect();
+        if is_drawing_line(&c.line) {
+            let n = self.drag_executions.entry(action_signature(&c.line)).or_insert(0);
+            if *n >= 2 {
+                self.force_fresh_frame = true;
+                self.last_frame_jpeg.clear();
+                self.log.push(format!("drag guard: refusing identical drag #{} {}", *n + 1, without_typed_text(&c.line)));
+                return CommandResult {
+                    cmd_id: c.cmd_id.clone(), ok: true, at: self.now(), error: None,
+                    observed: Some(json!({"via":"drag-guard","hint":"identical drag coordinates already executed twice; that stroke exists or the tool is wrong. Draw the NEXT part with different coordinates (petals: ellipse shape-tool drags at varied angles around the center), or finish if recognizable"})),
+                };
+            }
+            *n += 1;
+        }
         if self.same_cmd_streak < 4
-            && !matches!(lines::parse(&c.line), Ok(Line::Wait { .. }))
+            && !is_noop_line(&c.line)
             && detect_cycle(&sigs).is_some()
         {
             self.cycle_refusals += 1;
-            self.cycle_streak += 1;
+            let key = action_signature(&c.line);
+            let cum = self.cycle_refusals_by_sig.entry(key).or_insert(0);
+            *cum += 1;
+            self.cycle_streak = (*cum).max(self.cycle_streak + 1);
             let level = cycle_escalation(self.cycle_streak);
             self.log.push(format!("cycle breaker: refusing cyclic repeat #{} of {}", self.cycle_streak, without_typed_text(&c.line)));
             if level == 2 {
@@ -891,8 +922,11 @@ impl<T: Transport> Client<T> {
                 self.force_fresh_frame = true;
                 self.last_frame_jpeg.clear();
             }
+            let state_summary = format!("STATE SUMMARY: {} commands executed, cycle refusals total {}, recent actions [{}]. Reflector: is the goal visibly achieved in the fresh screenshot? If yes finish; if no, name the missing part and do exactly that next with different coordinates/control.", self.actions_executed, self.cycle_refusals, sigs.iter().rev().take(6).cloned().collect::<Vec<_>>().join(" | "));
+            let hint_owned;
             let hint = if level == 1 {
-                "STOP repeating: a fresh screenshot is forced next. Replan explicitly from it: either the goal is already visibly achieved and you finish now, or you choose a DIFFERENT control/point/strategy. Repeating this cycle again will stop the task with partial progress."
+                hint_owned = format!("STOP repeating: a fresh screenshot is forced next. Replan explicitly from it: either the goal is already visibly achieved and you finish now, or you choose a DIFFERENT control/point/strategy. Repeating this cycle again will stop the task with partial progress. {state_summary}");
+                &hint_owned
             } else {
                 "your recent actions form a repeating cycle; reflect: verify whether the goal is already achieved and finish if so, otherwise switch strategy/control instead of repeating"
             };
@@ -901,9 +935,7 @@ impl<T: Transport> Client<T> {
                 observed: Some(json!({ "via": "cycle-breaker", "hint": hint })),
             };
         }
-        if !matches!(lines::parse(&c.line), Ok(Line::Wait { .. })) {
-            self.cycle_streak = 0;
-        }
+        // cycle_streak cumulative: wait/no-op/other never reset escalation.
         if self.same_cmd_streak >= 4 {
             // Loop breaker (Paint save 28 Dec: file saved, agent kept
             // saving): refuse the repeat as recoverable feedback so the
@@ -1446,10 +1478,11 @@ mod tests {
     #[test]
     fn flower_loop_guards() {
         // Frame reuse: never after actions, drawing, or forced fresh.
-        assert!(frame_reuse_allowed(0, false, false));
-        assert!(!frame_reuse_allowed(1, false, false));
-        assert!(!frame_reuse_allowed(0, true, false));
-        assert!(!frame_reuse_allowed(0, false, true));
+        assert!(frame_reuse_allowed(0, false, false, false));
+        assert!(!frame_reuse_allowed(0, false, false, true), "never reuse in Drive");
+        assert!(!frame_reuse_allowed(1, false, false, false));
+        assert!(!frame_reuse_allowed(0, true, false, false));
+        assert!(!frame_reuse_allowed(0, false, true, false));
         assert!(is_drawing_line("drag 960 410 960 604"));
         assert!(!is_drawing_line("click 960 540"));
         // Palette sweep y=84 varying x (flower run).
@@ -1460,6 +1493,17 @@ mod tests {
         assert_eq!(cycle_escalation(1), 0);
         assert_eq!(cycle_escalation(2), 1);
         assert_eq!(cycle_escalation(3), 1);
+        assert_eq!(cycle_escalation(4), 2);
+    }
+    #[test]
+    fn flower_101s_log_sequence_cycle() {
+        let seq = ["click 796 88 left","wait 500","drag 960 324 960 756","wait 500",
+                   "click 796 88 left","wait 500","drag 960 324 960 756","wait 500"];
+        let sigs: Vec<String> = seq.iter().filter(|l| !is_noop_line(l)).map(|l| action_signature(l)).collect();
+        assert_eq!(sigs.len(), 4, "waits excluded from signatures");
+        assert_eq!(detect_cycle(&sigs), Some(2), "click/drag cycle detected despite waits");
+        assert!(is_noop_line("wait 500"));
+        assert!(!is_noop_line("click 796 88 left"));
         assert_eq!(cycle_escalation(4), 2);
     }
     #[test]
