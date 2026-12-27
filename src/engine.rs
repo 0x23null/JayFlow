@@ -819,6 +819,13 @@ fn real(
     drop(pool);
     result
 }
+/// User-facing rebrand: brain/runner strings name the upstream runtime
+/// ("Another Freefall agent is acting…"); the product is JayFlow. Internal
+/// protocol/session names stay untouched — this only filters display text.
+pub fn rebrand(text: &str) -> String {
+    text.replace("Freefall", "JayFlow")
+        .replace("freefall", "JayFlow")
+}
 #[cfg(any(windows, test))]
 fn redact(text: &str, key: &str) -> String {
     if key.is_empty() {

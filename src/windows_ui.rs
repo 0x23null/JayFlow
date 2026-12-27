@@ -333,3 +333,42 @@ pub fn focus_existing_app(exe_names: &[&str]) -> bool {
 pub fn focus_existing_app(_exe_names: &[&str]) -> bool {
     false
 }
+
+/// Single-instance guard (maintainer evidence 28 Dec 2026: two JayFlow
+/// windows open at once, second run died with `agent_acting`). A named
+/// mutex is held for the process lifetime; the OS releases it on exit or
+/// crash, so there is no stale lock to recover. A second launch focuses
+/// the existing pill and exits instead of opening another window.
+#[cfg(windows)]
+pub fn claim_single_instance() -> bool {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateMutexW,
+        UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow},
+    };
+    let name: Vec<u16> = "Local\\JayFlowSingleInstance"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if mutex.is_null() {
+            return true; // fail open: never block the only instance on error
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+            let w = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !w.is_null() {
+                ShowWindow(w, SW_RESTORE);
+                SetForegroundWindow(w);
+            }
+            return false;
+        }
+        // Leak the handle on purpose: it must live as long as the process.
+        true
+    }
+}
+#[cfg(not(windows))]
+pub fn claim_single_instance() -> bool {
+    true
+}
