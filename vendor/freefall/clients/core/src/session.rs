@@ -221,6 +221,11 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// cmd_id -> redacted command line, for full-log descriptions.
+    pub cmd_lines: Vec<(String, String)>,
+    wrong_process_streak: u32,
+    last_cmd_line: String,
+    same_cmd_streak: u32,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
     /// What [`Client::keep_alive`] read and did not act on, oldest first;
@@ -263,6 +268,10 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            cmd_lines: Vec::new(),
+            wrong_process_streak: 0,
+            last_cmd_line: String::new(),
+            same_cmd_streak: 0,
             refusals: Vec::new(),
             unread: VecDeque::new(),
         }
@@ -440,6 +449,17 @@ impl<T: Transport> Client<T> {
                 if self.last_desktop_focus != Some(safety) {
                     self.log.push(format!("desktop focus report: {safety:?}"));
                     self.last_desktop_focus = Some(safety);
+                }
+                if safety == crate::backend::FocusSafety::WrongProcess {
+                    self.wrong_process_streak += 1;
+                    if self.wrong_process_streak == 3 {
+                        self.log.push(
+                            "focus loop: WrongProcess x3 — target app lost foreground; refocus it before typing"
+                                .into(),
+                        );
+                    }
+                } else {
+                    self.wrong_process_streak = 0;
                 }
                 let mut focus = report.ok();
                 if let Some(f) = &mut focus {
@@ -654,6 +674,43 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        self.cmd_lines
+            .push((c.cmd_id.clone(), without_typed_text(&c.line)));
+        // Progress watchdog: identical command repeated = loop, log it so
+        // the full log shows where the task spun (Paint save, 28 Dec).
+        if c.line == self.last_cmd_line {
+            self.same_cmd_streak += 1;
+            if self.same_cmd_streak >= 3 {
+                self.log.push(format!(
+                    "watchdog: same command repeated {}x: {}",
+                    self.same_cmd_streak,
+                    without_typed_text(&c.line)
+                ));
+            }
+        } else {
+            self.last_cmd_line = c.line.clone();
+            self.same_cmd_streak = 1;
+        }
+        if self.same_cmd_streak >= 4 {
+            // Loop breaker (Paint save 28 Dec: file saved, agent kept
+            // saving): refuse the repeat as recoverable feedback so the
+            // model verifies the goal state and finishes.
+            self.log.push(format!(
+                "loop breaker: refusing repeat #{} of {}",
+                self.same_cmd_streak,
+                without_typed_text(&c.line)
+            ));
+            return CommandResult {
+                cmd_id: c.cmd_id.clone(),
+                ok: true,
+                at: self.now(),
+                error: None,
+                observed: Some(json!({
+                    "via": "loop-breaker",
+                    "hint": "you already did this repeatedly; verify whether the goal is already achieved (e.g. dialog closed, title shows filename) and finish if so, otherwise choose a different action",
+                })),
+            };
+        }
         let outcome = match self.run(c) {
             Err(error) if recoverable(&error) && self.recoveries < MAX_RECOVERIES => {
                 // One refused command must not kill the whole task: the
