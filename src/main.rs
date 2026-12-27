@@ -52,6 +52,13 @@ enum PillState {
     Listening,
     Paused,
 }
+/// Editor grows with the prompt so the full command stays visible
+/// instead of clipping in a narrow single line (maintainer screenshot).
+fn editor_rows(prompt: &str) -> usize {
+    let lines = prompt.lines().count().max(1);
+    let wrapped = prompt.chars().count() / 52 + 1;
+    lines.max(wrapped).clamp(1, 3)
+}
 fn derive_pill_state(
     connected: bool,
     running: bool,
@@ -579,8 +586,10 @@ impl App {
                                 // Editor ON the pill (text-first, DeskDive style).
                                 let reserved = if busy { 252. } else { 196. };
                                 let available = (ui.available_width() - reserved).max(140.);
+                                let rows = editor_rows(&self.prompt);
                                 let edit = ui.add(
-                                    egui::TextEdit::singleline(&mut self.prompt)
+                                    egui::TextEdit::multiline(&mut self.prompt)
+                                        .desired_rows(rows)
                                         .hint_text(if busy {
                                             "Nhập thêm yêu cầu…"
                                         } else {
@@ -594,8 +603,15 @@ impl App {
                                     edit.request_focus();
                                     self.focus_prompt = false;
                                 }
-                                let entered =
-                                    edit.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                let entered = edit.has_focus()
+                                    && ctx.input(|i| {
+                                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                    });
+                                if entered {
+                                    while self.prompt.ends_with('\n') {
+                                        self.prompt.pop();
+                                    }
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -1054,9 +1070,12 @@ impl App {
                 PillState::Running | PillState::Listening | PillState::Paused if self.collapsed => {
                     470.
                 }
-                _ => 600.,
+                _ => 760.,
             };
             let mut h: f32 = 58.;
+            if state == PillState::Editing || (busy && !self.collapsed) {
+                h += (editor_rows(&self.prompt) - 1) as f32 * 24.;
+            }
             if card {
                 h += if self.details { 196. } else { 132. };
             }
@@ -1274,6 +1293,15 @@ mod overlay_tests {
         assert!(!app.busy());
     }
 
+    #[test]
+    #[test]
+    fn editor_grows_with_prompt() {
+        assert_eq!(editor_rows(""), 1);
+        assert_eq!(editor_rows("mở paint"), 1);
+        assert_eq!(editor_rows(&"x".repeat(60)), 2);
+        assert_eq!(editor_rows(&"x".repeat(200)), 3);
+        assert_eq!(editor_rows("a\nb\nc"), 3);
+    }
     #[test]
     fn pill_state_transitions_follow_deskdive_states() {
         // disconnected: no key, no fake editor
