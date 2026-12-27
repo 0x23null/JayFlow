@@ -18,16 +18,18 @@ pub enum Provider {
     Anthropic,
     Gemini,
     OpenRouter,
+    DeepSeek,
     Ollama,
     LmStudio,
     Compatible,
 }
 impl Provider {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::OpenAi,
         Self::Anthropic,
         Self::Gemini,
         Self::OpenRouter,
+        Self::DeepSeek,
         Self::Ollama,
         Self::LmStudio,
         Self::Compatible,
@@ -38,9 +40,13 @@ impl Provider {
             Self::Anthropic => "Anthropic",
             Self::Gemini => "Google Gemini",
             Self::OpenRouter => "OpenRouter",
+            // The brain's deepseek vendor disables thinking and points on the
+            // 0-1000 grid; the endpoint is editable so a DeepSeek reseller
+            // (the preset below) works with the same route as the official API.
+            Self::DeepSeek => "DeepSeek (custom endpoint)",
             Self::Ollama => "Ollama (local)",
             Self::LmStudio => "LM Studio (local)",
-            Self::Compatible => "OpenAI-compatible",
+            Self::Compatible => "OpenAI-compatible (custom endpoint)",
         }
     }
     pub fn vendor(self) -> &'static str {
@@ -49,6 +55,7 @@ impl Provider {
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
+            Self::DeepSeek => "deepseek",
             Self::Ollama => "ollama",
             Self::LmStudio => "lmstudio",
             Self::Compatible => "openai-compatible",
@@ -60,20 +67,105 @@ impl Provider {
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::Gemini => Some("GEMINI_API_KEY"),
             Self::OpenRouter => Some("OPENROUTER_API_KEY"),
+            Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
             Self::Compatible => Some("OPENAI_COMPATIBLE_API_KEY"),
             _ => None,
         }
     }
+    /// Providers that must stay on this computer.
     pub fn local(self) -> bool {
-        matches!(self, Self::Ollama | Self::LmStudio | Self::Compatible)
+        matches!(self, Self::Ollama | Self::LmStudio)
+    }
+    /// Providers whose endpoint the user sets. DeepSeek and generic
+    /// OpenAI-compatible endpoints may be remote (https only); Ollama and
+    /// LM Studio stay loopback-only.
+    pub fn uses_base_url(self) -> bool {
+        matches!(
+            self,
+            Self::DeepSeek | Self::Ollama | Self::LmStudio | Self::Compatible
+        )
+    }
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini-3.5-flash-lite",
+            Self::DeepSeek => "deepseek-v4.1-flash-1214",
+            _ => "",
+        }
     }
     pub fn default_url(self) -> &'static str {
         match self {
+            Self::DeepSeek => "https://xai247.xyz/v1",
             Self::Ollama => "http://127.0.0.1:11434/v1",
             Self::LmStudio => "http://127.0.0.1:1234/v1",
             Self::Compatible => "http://127.0.0.1:8000/v1",
             _ => "",
         }
+    }
+    /// Validate and normalize a user-entered endpoint for this provider.
+    /// The brain appends `/chat/completions`, so a pasted full request URL
+    /// has that suffix stripped instead of doubling it.
+    pub fn normalized_base_url(self, raw: &str) -> Result<String, String> {
+        let mut url = raw.trim().trim_end_matches('/').to_string();
+        if let Some(stripped) = url.strip_suffix("/chat/completions") {
+            url = stripped.trim_end_matches('/').to_string();
+        }
+        if self.local() {
+            return loopback_url(&url).then_some(url).ok_or_else(|| {
+                "Local provider URL must be an explicit loopback HTTP(S) address with a port."
+                    .into()
+            });
+        }
+        let err = || {
+            "Provider base URL must be an https:// address (http:// only for loopback), \
+             without credentials, query or fragment. Example: https://xai247.xyz/v1"
+                .to_string()
+        };
+        let (scheme, rest) = url.split_once("://").ok_or_else(err)?;
+        if !matches!(scheme, "http" | "https")
+            || rest.is_empty()
+            || rest.contains(['@', '#', '?', '\\', '\n', '\r', ' ', '\t'])
+        {
+            return Err(err());
+        }
+        let (authority, path) = match rest.split_once('/') {
+            Some((a, p)) => (a, format!("/{p}")),
+            None => (rest, String::new()),
+        };
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            let (host, tail) = v6.split_once(']').ok_or_else(err)?;
+            let port = match tail.strip_prefix(':') {
+                Some(p) => Some(p),
+                None if tail.is_empty() => None,
+                None => return Err(err()),
+            };
+            (host, port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (authority, None),
+            }
+        };
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b))
+            || port.is_some_and(|p| p.parse::<u16>().map_or(true, |n| n == 0))
+        {
+            return Err(err());
+        }
+        let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+        if scheme == "http" && !loopback {
+            return Err(err());
+        }
+        // The XAI247 preset needs the /v1 prefix; a bare host would post to
+        // /chat/completions and 404. The official DeepSeek host is the
+        // opposite (no /v1), so only this known reseller is completed.
+        let path = if host == "xai247.xyz" && path.is_empty() {
+            "/v1".to_string()
+        } else {
+            path
+        };
+        Ok(format!("{scheme}://{authority}{path}"))
     }
     pub fn spec(self, model: &str) -> Result<String, String> {
         let m = model.trim();
@@ -164,6 +256,15 @@ fn detect_python() -> Option<String> {
     None
 }
 impl Settings {
+    /// The endpoint handed to the brain, normalized; empty for providers
+    /// with a fixed official endpoint.
+    pub fn normalized_base_url(&self) -> Result<String, String> {
+        if self.provider.uses_base_url() {
+            self.provider.normalized_base_url(&self.base_url)
+        } else {
+            Ok(String::new())
+        }
+    }
     pub fn validate(&self, prompt: &str) -> Result<(), String> {
         if prompt.trim().is_empty() || prompt.len() > 8192 {
             return Err("Enter a request (max 8 KB).".into());
@@ -187,12 +288,7 @@ impl Settings {
         if !self.fast_model.trim().is_empty() {
             self.provider.spec(&self.fast_model)?;
         }
-        if self.provider.local() && !loopback_url(self.base_url.trim()) {
-            return Err(
-                "Local provider URL must be an explicit loopback HTTP(S) address with a port."
-                    .into(),
-            );
-        }
+        self.normalized_base_url()?;
         if self.mode == Mode::Background {
             let target = self.target.trim();
             if target.is_empty()
@@ -430,6 +526,7 @@ fn real(
     } else {
         prompt
     };
+    let base_url = s.normalized_base_url()?;
     let _ = tx.send(Event::Status("Chuẩn bị runtime AI…".into()));
     let python = if crate::runtime::embedded() {
         crate::runtime::ensure()?
@@ -452,7 +549,7 @@ fn real(
             s.provider,
             s.model,
             s.fast_model,
-            s.base_url,
+            base_url,
             python.display(),
             s.key
         )
@@ -520,13 +617,13 @@ fn real(
                 cmd.env(k, &s.key);
             }
         }
-        if s.provider.local() {
+        if s.provider.uses_base_url() {
             cmd.env(
                 format!(
                     "FREEFALL_{}_BASE_URL",
                     s.provider.vendor().to_ascii_uppercase().replace('-', "_")
                 ),
-                s.base_url.trim(),
+                &base_url,
             );
         }
         #[cfg(windows)]
@@ -585,6 +682,15 @@ fn real(
     });
     let ctx = tx.clone();
     let co = cancel.clone();
+    // The brain names the vendor company; with a custom endpoint the actual
+    // recipient is that host (e.g. a DeepSeek reseller), so name it in the
+    // consent question itself. The permission file is already scoped to the
+    // endpoint, so a remembered yes never carries to another host.
+    let endpoint_note = if s.provider.uses_base_url() && !s.provider.local() {
+        format!("\nEndpoint: {base_url} — screen and text go to this host.")
+    } else {
+        String::new()
+    };
     // A prior explicit "remember" is valid only for this model/scope and
     // the actual recipients verified by the authenticated brain.
     let consent = Gate::new(
@@ -594,7 +700,7 @@ fn real(
             let (answer, reply) = mpsc::channel();
             if ctx
                 .send(Event::Consent {
-                    question: q.to_string(),
+                    question: format!("{q}{endpoint_note}"),
                     answer,
                 })
                 .is_err()
@@ -753,6 +859,83 @@ mod tests {
         ] {
             assert!(!loopback_url(url), "{url}")
         }
+    }
+    #[test]
+    fn deepseek_preset_routes_through_brain_deepseek_vendor() {
+        // The brain's deepseek vendor disables thinking and points on the
+        // 0-1000 grid; a generic compatible route would do neither.
+        assert_eq!(
+            Provider::DeepSeek
+                .spec(Provider::DeepSeek.default_model())
+                .unwrap(),
+            "deepseek:deepseek-v4.1-flash-1214"
+        );
+        assert_eq!(Provider::DeepSeek.key_env(), Some("DEEPSEEK_API_KEY"));
+        assert_eq!(
+            Provider::DeepSeek
+                .normalized_base_url(Provider::DeepSeek.default_url())
+                .unwrap(),
+            "https://xai247.xyz/v1"
+        );
+    }
+    #[test]
+    fn custom_endpoint_normalization() {
+        let ds = Provider::DeepSeek;
+        // Bare reseller host gains /v1; official host stays bare.
+        assert_eq!(
+            ds.normalized_base_url("https://xai247.xyz").unwrap(),
+            "https://xai247.xyz/v1"
+        );
+        assert_eq!(
+            ds.normalized_base_url("https://api.deepseek.com/").unwrap(),
+            "https://api.deepseek.com"
+        );
+        // A pasted full request URL must not double /chat/completions.
+        assert_eq!(
+            ds.normalized_base_url("https://xai247.xyz/v1/chat/completions")
+                .unwrap(),
+            "https://xai247.xyz/v1"
+        );
+        assert_eq!(
+            Provider::Compatible
+                .normalized_base_url("https://api.example.com/v1/")
+                .unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            Provider::Compatible
+                .normalized_base_url("http://127.0.0.1:8000/v1")
+                .unwrap(),
+            "http://127.0.0.1:8000/v1"
+        );
+        for url in [
+            "http://xai247.xyz/v1",             // cleartext remote: key + frames leak
+            "https://user:pass@xai247.xyz/v1",  // credentials in URL
+            "https://xai247.xyz/v1?key=secret", // query
+            "https://xai247.xyz/v1#frag",       // fragment
+            "xai247.xyz/v1",                    // no scheme
+            "https://xai247.xyz:0/v1",          // bad port
+            "https://xai247.xyz:99999/v1",      // port out of range
+            "",                                 // empty
+        ] {
+            assert!(ds.normalized_base_url(url).is_err(), "{url}");
+            assert!(
+                Provider::Compatible.normalized_base_url(url).is_err(),
+                "{url}"
+            );
+        }
+        // Local providers stay loopback-only even over https.
+        assert!(
+            Provider::Ollama
+                .normalized_base_url("https://example.com:11434/v1")
+                .is_err()
+        );
+        assert_eq!(
+            Provider::Ollama
+                .normalized_base_url("http://127.0.0.1:11434/v1")
+                .unwrap(),
+            "http://127.0.0.1:11434/v1"
+        );
     }
     #[test]
     fn prompt_guard() {

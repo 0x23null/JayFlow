@@ -581,11 +581,7 @@ impl App {
                         }
                     });
                 if old != self.settings.provider {
-                    self.settings.model = if self.settings.provider == Provider::Gemini {
-                        "gemini-3.5-flash-lite".into()
-                    } else {
-                        String::new()
-                    };
+                    self.settings.model = self.settings.provider.default_model().into();
                     self.settings.fast_model.clear();
                     self.settings.key = prefs::load_key(self.settings.provider).unwrap_or_default();
                     self.settings.base_url = self.settings.provider.default_url().into();
@@ -618,11 +614,22 @@ impl App {
                             .color(MUTED),
                     );
                 }
-                if self.settings.provider.local() {
+                if self.settings.provider.uses_base_url() {
+                    ui.label(Rich::new("Base URL").size(12.).color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.settings.base_url)
-                            .hint_text("http://127.0.0.1:1234/v1")
+                            .hint_text(self.settings.provider.default_url())
                             .desired_width(f32::INFINITY),
+                    );
+                    ui.label(
+                        Rich::new(if self.settings.provider.local() {
+                            "Chỉ địa chỉ loopback trên máy này."
+                        } else {
+                            "Endpoint https:// (http:// chỉ cho loopback). \
+                             DeepSeek preset: XAI247, đổi sang https://api.deepseek.com nếu dùng key DeepSeek chính hãng."
+                        })
+                        .size(11.)
+                        .color(MUTED),
                     );
                 }
                 ui.collapsing("Nâng cao", |ui| {

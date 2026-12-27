@@ -39,6 +39,12 @@ Skydive and built on Freefall's Windows Rust client and Python brain.
   continuous realtime multimodal video inference.
 - Private app mode and model settings are in the expanded settings panel.
   Full-screen mode currently targets the primary monitor only.
+- DeepSeek via a reseller: Settings → provider "DeepSeek (custom
+  endpoint)" presets model `deepseek-v4.1-flash-1214` and base URL
+  `https://xai247.xyz/v1`; paste the reseller API key and Save. For an
+  official DeepSeek key, change the base URL to
+  `https://api.deepseek.com`. Generic OpenAI-compatible endpoints also
+  accept remote `https://` base URLs; `http://` is loopback-only.
 
 The personal test build may be compiled with `JAYFLOW_PERSONAL_GEMINI_KEY`
 as a one-time bootstrap. It is recoverable from the personal binary, so
