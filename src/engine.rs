@@ -342,8 +342,20 @@ pub fn quick_action(prompt: &str) -> Option<QuickAction> {
 /// The brain's original risk checks and native guards stay unchanged.
 #[cfg(any(windows, test))]
 fn drive_interaction_prompt(prefix: &str, original: &str) -> String {
+    interaction_prompt(prefix, original, false)
+}
+/// Mode-aware guidance. Background previously got none (#28 gap). Includes
+/// Jay-stack lessons: targeted edit (#55), receipt-vs-completion (#44),
+/// save-dialog discipline (maintainer Paint save beep, WrongProcess focus).
+#[cfg(any(windows, test))]
+fn interaction_prompt(prefix: &str, original: &str, background: bool) -> String {
+    let lane = if background {
+        "You are in the background lane: input is posted to the target app window and the user's own mouse and keyboard stay free. Do not try to move the system pointer or steal foreground focus; if an action needs the real pointer (canvas drawing, drag, games), say so instead of forcing it. "
+    } else {
+        ""
+    };
     format!(
-        "{prefix}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Work efficiently: batch as many safe actions into one turn as the action limits allow instead of ending a turn after one small action. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 1500 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, do not retry or find another way around it. Never assume unknown focus. Original request: {original}"
+        "{prefix}{lane}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Work efficiently: batch as many safe actions into one turn as the action limits allow instead of ending a turn after one small action. For drawing, plan the whole simple figure first, prefer shape tools and drag strokes, put several strokes in one turn, and finish as soon as the figure is recognizable instead of perfecting it. Editing: preserve unrelated content, verify the exact selection before typing, never select all unless the user asked for full replacement. Save/file dialogs: after opening one, end the turn and wait for a fresh screenshot showing the dialog and its filename field focused before typing the name; press Enter or click Save only after that fresh focus evidence, never in the same batch as the shortcut that opened the dialog; if focus is reported for a different process, stop and re-check instead of pressing keys. Completion: an acknowledged action is only a receipt, not proof the goal is done; before finishing, verify the visible end state matches the request, and if you cannot verify it, say so plainly. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 1500 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, do not retry or find another way around it. Never assume unknown focus. Original request: {original}"
     )
 }
 /// Apps JayFlow can reuse deterministically: if the request names one and a
@@ -552,6 +564,9 @@ fn real(
         // Focus changes invalidate the brain's previous state until a fresh
         // report arrives. Do not combine a focus-changing action with typing.
         enhanced = drive_interaction_prompt(prefix, prompt);
+        enhanced.as_str()
+    } else if s.mode == Mode::Background {
+        enhanced = interaction_prompt("", prompt, true);
         enhanced.as_str()
     } else {
         prompt
@@ -862,6 +877,12 @@ mod tests {
         assert!(prompt.contains("never launch a second instance"));
         assert!(prompt.contains("batch as many safe actions into one turn"));
         assert!(prompt.contains("apply only to text fields"));
+        assert!(prompt.contains("Save/file dialogs"));
+        assert!(prompt.contains("only a receipt, not proof"));
+        assert!(prompt.contains("never select all"));
+        let bg = interaction_prompt("", original, true);
+        assert!(bg.contains("background lane"));
+        assert!(bg.contains("mouse and keyboard stay free"));
         assert!(prompt.ends_with(original));
     }
     #[test]
