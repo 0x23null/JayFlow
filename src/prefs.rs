@@ -12,6 +12,17 @@ struct Preferences {
     fast_model: String,
     base_url: String,
     top: bool,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    target: String,
+}
+/// Atomic write: tmp file + rename, so a crash mid-save cannot truncate
+/// settings (Anti #26 core). Rename replaces on Windows via std.
+fn write_atomic(path: &std::path::Path, raw: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 fn dir() -> Result<PathBuf, String> {
     let d = runtime::app_dir()?.join("settings");
@@ -29,13 +40,27 @@ pub fn load() -> (Settings, bool) {
     let mut s = Settings::default();
     let mut top = true;
     if let Ok(d) = dir() {
-        if let Ok(raw) = std::fs::read(d.join("preferences.json")) {
-            if let Ok(p) = serde_json::from_slice::<Preferences>(&raw) {
-                s.provider = p.provider;
-                s.model = p.model;
-                s.fast_model = p.fast_model;
-                s.base_url = p.base_url;
-                top = p.top
+        let file = d.join("preferences.json");
+        if let Ok(raw) = std::fs::read(&file) {
+            match serde_json::from_slice::<Preferences>(&raw) {
+                Ok(p) => {
+                    s.provider = p.provider;
+                    s.model = p.model;
+                    s.fast_model = p.fast_model;
+                    s.base_url = p.base_url;
+                    s.target = p.target;
+                    s.mode = match p.mode.as_str() {
+                        "guide" => freefall_client_core::protocol::Mode::Guide,
+                        "background" => freefall_client_core::protocol::Mode::Background,
+                        _ => freefall_client_core::protocol::Mode::Drive,
+                    };
+                    top = p.top
+                }
+                Err(_) => {
+                    // Keep the corrupt file for inspection instead of
+                    // silently overwriting it on next save.
+                    let _ = std::fs::rename(&file, d.join("preferences.corrupt.json"));
+                }
             }
         }
     }
@@ -49,9 +74,15 @@ pub fn save(s: &Settings, top: bool) -> Result<(), String> {
         fast_model: s.fast_model.clone(),
         base_url: s.base_url.clone(),
         top,
+        mode: match s.mode {
+            freefall_client_core::protocol::Mode::Guide => "guide".into(),
+            freefall_client_core::protocol::Mode::Background => "background".into(),
+            _ => "drive".into(),
+        },
+        target: s.target.clone(),
     };
     let raw = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
-    std::fs::write(dir()?.join("preferences.json"), raw).map_err(|e| e.to_string())?;
+    write_atomic(&dir()?.join("preferences.json"), &raw)?;
     save_key(s.provider, &s.key)
 }
 pub fn load_key(provider: Provider) -> Result<String, String> {
