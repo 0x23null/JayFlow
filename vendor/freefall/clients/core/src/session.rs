@@ -338,6 +338,7 @@ pub struct Client<T: Transport> {
     cycle_refusals_by_sig: HashMap<String, u32>,
     drag_executions: HashMap<String, u32>,
     palette_clicks: VecDeque<(i64, i64)>,
+    toolbar_clicks_since_drag: u32,
     last_cmd_line: String,
     same_cmd_streak: u32,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
@@ -399,6 +400,7 @@ impl<T: Transport> Client<T> {
             cycle_refusals_by_sig: HashMap::new(),
             drag_executions: HashMap::new(),
             palette_clicks: VecDeque::new(),
+            toolbar_clicks_since_drag: 0,
             last_cmd_line: String::new(),
             same_cmd_streak: 0,
             refusals: Vec::new(),
@@ -862,7 +864,20 @@ impl<T: Transport> Client<T> {
         if is_drawing_line(&c.line) {
             self.drawing_task = true;
         }
+        if is_drawing_line(&c.line) { self.toolbar_clicks_since_drag = 0; }
         if let Ok(lines::Line::Click { x, y, .. }) = lines::parse(&c.line) {
+            // Toolbar guard (flower3 log: click 960,89 tool loop): after
+            // tool/color picked (2 toolbar clicks), forbid more toolbar
+            // clicks until a canvas drag proves a part was drawn.
+            if y <= 140 {
+                self.toolbar_clicks_since_drag += 1;
+                if self.toolbar_clicks_since_drag > 2 {
+                    self.force_fresh_frame = true;
+                    self.log.push(format!("toolbar guard: refusing toolbar click #{} without canvas drag {}", self.toolbar_clicks_since_drag, without_typed_text(&c.line)));
+                    return CommandResult { cmd_id: c.cmd_id.clone(), ok: true, at: self.now(), error: None,
+                        observed: Some(json!({"via":"toolbar-guard","hint":"tool/color already selected; toolbar clicks are blocked until you draw a part on the canvas with a drag at varied coordinates, then verify ink in the fresh screenshot. Checklist: stem, leaves, 5 petals, center — draw the next missing part now"})) };
+                }
+            }
             self.palette_clicks.push_back((x, y));
             while self.palette_clicks.len() > 12 { self.palette_clicks.pop_front(); }
             let clicks: Vec<(i64, i64)> = self.palette_clicks.iter().copied().collect();
