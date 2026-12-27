@@ -916,6 +916,7 @@ impl App {
         // question turns it off so Stop and answers stay clickable.
         let through = self.job.is_some()
             && self.collapsed
+            && !windows_ui::cursor_over_own_window()
             && self.consent.is_none()
             && !self.mic_question
             && self.page != Page::Settings
@@ -1002,7 +1003,7 @@ impl App {
                                         .add(
                                             egui::Label::new(
                                                 Rich::new(if busy {
-                                                    "Esc×2 để dừng"
+                                                    "Nhấn để nhập thêm · Esc×2 dừng"
                                                 } else {
                                                     "Nhấn để nhập lệnh"
                                                 })
