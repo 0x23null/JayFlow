@@ -700,3 +700,40 @@ pub fn tray_poll() -> Option<TrayCmd> {
 pub fn tray_poll() -> Option<TrayCmd> {
     None
 }
+
+/// True when the physical cursor is over JayFlow's own window. The busy
+/// pill is click-through so agent clicks land on the target app, but that
+/// also made its own Stop/expand controls unclickable (maintainer run,
+/// 28 Dec 2026). Hover-aware toggling: click-through only while the user's
+/// cursor is elsewhere; over the pill, the pill is interactive again.
+#[cfg(windows)]
+pub fn cursor_over_own_window() -> bool {
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        UI::WindowsAndMessaging::{
+            FindWindowW, GetCursorPos, GetWindowRect, GetWindowThreadProcessId,
+        },
+    };
+    let name: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+    unsafe {
+        let w = FindWindowW(std::ptr::null(), name.as_ptr());
+        if w.is_null() {
+            return false;
+        }
+        let mut pid = 0;
+        if GetWindowThreadProcessId(w, &mut pid) == 0 || pid != std::process::id() {
+            return false;
+        }
+        let (mut pt, mut rect) = (POINT::default(), RECT::default());
+        GetCursorPos(&mut pt) != 0
+            && GetWindowRect(w, &mut rect) != 0
+            && pt.x >= rect.left
+            && pt.x < rect.right
+            && pt.y >= rect.top
+            && pt.y < rect.bottom
+    }
+}
+#[cfg(not(windows))]
+pub fn cursor_over_own_window() -> bool {
+    false
+}
