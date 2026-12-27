@@ -67,6 +67,7 @@ struct App {
     details: bool,
     hotkey: Option<windows_ui::Hotkey>,
     excluded: bool,
+    click_through: bool,
     voice: Option<voice::VoiceJob>,
     mic_question: bool,
     voice_approved: bool,
@@ -126,6 +127,7 @@ impl App {
                 Some(windows_ui::Hotkey::new(ctx.clone()))
             },
             excluded: false,
+            click_through: false,
             voice: None,
             mic_question: false,
             voice_approved: false,
@@ -841,6 +843,19 @@ impl App {
         if self.consent.is_some() || self.mic_question || self.page == Page::Settings {
             self.collapsed = false;
         }
+        // The capture-excluded pill must not occlude the agent's own clicks:
+        // while a task runs collapsed, the overlay is click-through and the
+        // pointer lands on the target app. Expanding (hotkey) or a consent
+        // question turns it off so Stop and answers stay clickable.
+        let through = self.job.is_some()
+            && self.collapsed
+            && self.consent.is_none()
+            && !self.mic_question
+            && self.page != Page::Settings
+            && !self.smoke;
+        if self.click_through != through && windows_ui::set_click_through(through) {
+            self.click_through = through;
+        }
         let bubble = self.collapsed && self.bubble_visible();
         let width = if self.collapsed {
             if bubble { 390. } else { 198. }
@@ -920,7 +935,7 @@ impl App {
                                         .add(
                                             egui::Label::new(
                                                 Rich::new(if busy {
-                                                    "Nhấn để xem"
+                                                    "Esc×2 để dừng"
                                                 } else {
                                                     "Nhấn để nhập lệnh"
                                                 })

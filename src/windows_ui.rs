@@ -122,6 +122,45 @@ pub fn set_capture_protection(_enabled: bool) -> bool {
     true
 }
 
+/// While a task runs, the pill is excluded from capture, so the model cannot
+/// see it — but it still physically occludes the top-center of the screen.
+/// A click or stroke aimed under it hit JayFlow itself and the input guard
+/// refused the command, killing the task (maintainer Paint run, 28 Dec 2026:
+/// 10 commands ok, the 11th refused off_target_window). Make the overlay
+/// click-through while it is only reporting status; Stop stays reachable via
+/// Esc twice and the global hotkey, which expands the window and turns this
+/// off. Consent/settings are never click-through.
+#[cfg(windows)]
+pub fn set_click_through(enabled: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW,
+        WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+    let name: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+    unsafe {
+        let w = FindWindowW(std::ptr::null(), name.as_ptr());
+        if w.is_null() {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, &mut pid);
+        if pid != std::process::id() {
+            return false;
+        }
+        let style = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        let bits = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
+        let next = if enabled { style | bits } else { style & !bits };
+        if next == style {
+            return true;
+        }
+        SetWindowLongPtrW(w, GWL_EXSTYLE, next) != 0 || GetWindowLongPtrW(w, GWL_EXSTYLE) == next
+    }
+}
+#[cfg(not(windows))]
+pub fn set_click_through(_enabled: bool) -> bool {
+    true
+}
+
 #[cfg(windows)]
 pub fn initial_position(width: f32) -> eframe::egui::Pos2 {
     use windows_sys::Win32::UI::{
