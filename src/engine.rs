@@ -381,6 +381,22 @@ fn known_app(prompt: &str) -> Option<(&'static str, &'static [&'static str])> {
     .find(|(_, _, words)| words.iter().any(|w| request.contains(w)))
     .map(|(label, exes, _)| (label, exes))
 }
+/// Background lane default: single known app, no canvas/drawing intent.
+/// Paint/drawing stays Drive (posted input cannot draw reliably).
+pub fn background_lane(prompt: &str) -> Option<&'static str> {
+    let r = prompt.to_lowercase();
+    if ["vẽ", "draw", "paint", "sketch", "kéo", "drag"]
+        .iter()
+        .any(|w| r.contains(w))
+    {
+        return None;
+    }
+    match known_app(prompt)?.0 {
+        "Notepad" => Some("notepad"),
+        "Calculator" => Some("calculator"),
+        _ => None,
+    }
+}
 /// Recognize only the safe common "open Notepad and type text" prefix;
 /// the model still plans and performs the remaining screen interactions.
 fn notepad_compound(prompt: &str) -> bool {

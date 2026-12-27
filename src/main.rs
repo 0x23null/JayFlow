@@ -80,6 +80,8 @@ struct App {
     focus_prompt: bool,
     last_foreground: Option<windows_ui::Foreground>,
     save_status: String,
+    running_prompt: String,
+    steer: Option<String>,
 }
 impl App {
     fn new(ctx: &egui::Context, smoke: bool) -> Self {
@@ -140,6 +142,8 @@ impl App {
             focus_prompt: true,
             last_foreground: windows_ui::external_foreground(),
             save_status: String::new(),
+            running_prompt: String::new(),
+            steer: None,
         };
         if smoke {
             a.prompt = "Mở ứng dụng ghi chú".into();
@@ -165,7 +169,14 @@ impl App {
         // Selecting "Thao tác" and pressing its explicit action button is
         // followed by the actual-recipient + desktop-control consent screen.
         let mut settings = self.settings.clone();
+        if settings.mode == Mode::Drive {
+            if let Some(target) = engine::background_lane(&self.prompt) {
+                settings.mode = Mode::Background;
+                settings.target = target.into();
+            }
+        }
         settings.drive_approved = settings.mode == Mode::Drive;
+        self.running_prompt = self.prompt.clone();
         if settings.drive_approved && !settings.demo && !self.smoke {
             if let Some(previous) = self.last_foreground {
                 windows_ui::restore_foreground(previous);
@@ -324,6 +335,17 @@ impl App {
                     }
                 }
                 Event::Finished(r) => {
+                    if let Some(extra) = self.steer.take() {
+                        self.job = None;
+                        self.consent = None;
+                        self.prompt = format!(
+                            "{}. Bổ sung từ người dùng trong lúc đang làm: {}",
+                            self.running_prompt, extra
+                        );
+                        self.status = "Đang chạy lại với lệnh bổ sung…".into();
+                        self.start();
+                        continue;
+                    }
                     if !self.smoke {
                         self.collapsed = true;
                     }
@@ -388,13 +410,13 @@ impl App {
         ui.horizontal(|ui| {
             let available = (ui.available_width() - 174.).max(160.);
             let edit = ui.add_enabled(
-                !busy,
+                true,
                 egui::TextEdit::singleline(&mut self.prompt)
                     .hint_text("Bạn muốn làm gì?")
                     .desired_width(available)
                     .font(egui::TextStyle::Heading),
             );
-            if self.focus_prompt && !busy {
+            if self.focus_prompt {
                 edit.request_focus();
                 self.focus_prompt = false;
             }
@@ -414,6 +436,21 @@ impl App {
                 self.begin_voice()
             }
             if busy {
+                if ui
+                    .add(
+                        egui::Button::new(Rich::new("Gửi thêm").strong().color(BG))
+                            .fill(MINT)
+                            .corner_radius(10)
+                            .min_size(egui::vec2(88., 36.)),
+                    )
+                    .on_hover_text("Dừng lượt hiện tại và chạy lại kèm lệnh bổ sung này")
+                    .clicked()
+                    && !self.prompt.trim().is_empty()
+                    && self.prompt != self.running_prompt
+                {
+                    self.steer = Some(self.prompt.clone());
+                    self.stop();
+                }
                 if ui
                     .add(
                         egui::Button::new(Rich::new("Dừng").strong().color(BG))
