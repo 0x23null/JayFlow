@@ -55,27 +55,6 @@ enum PillState {
 }
 /// Editor grows with the prompt so the full command stays visible
 /// instead of clipping in a narrow single line (maintainer screenshot).
-fn save_rolling_log(text: &str) -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
-        })?;
-    let dir = base.join("JayFlow").join("logs");
-    std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join("jayflow.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
-        let _ = std::fs::rename(&path, dir.join("jayflow.log.1"));
-    }
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .ok()?;
-    writeln!(f, "\n===== run =====\n{text}").ok()?;
-    Some(path)
-}
 fn editor_rows(prompt: &str) -> usize {
     let lines = prompt.lines().count().max(1);
     let wrapped = prompt.chars().count() / 52 + 1;
@@ -94,10 +73,10 @@ fn derive_pill_state(
         PillState::Listening
     } else if running {
         PillState::Running
-    } else if !connected {
-        PillState::Disconnected
     } else if editing {
         PillState::Editing
+    } else if !connected {
+        PillState::Disconnected
     } else {
         PillState::Ready
     }
@@ -141,6 +120,8 @@ struct App {
     focus_prompt: bool,
     last_foreground: Option<windows_ui::Foreground>,
     save_status: String,
+    run_mode: Mode,
+    local_launch: bool,
     running_prompt: String,
     steer: Vec<String>,
 }
@@ -156,7 +137,7 @@ impl App {
             settings.demo = true;
         }
         let runtime_ready = runtime::detected().is_some();
-        let runtime_rx = if cfg!(windows) && !runtime_ready && runtime::embedded() {
+        let runtime_rx = if cfg!(windows) && !smoke && !runtime_ready && runtime::embedded() {
             let (tx, rx) = mpsc::channel();
             let c = ctx.clone();
             std::thread::spawn(move || {
@@ -205,6 +186,8 @@ impl App {
             focus_prompt: true,
             last_foreground: windows_ui::external_foreground(),
             save_status: String::new(),
+            run_mode: Mode::Drive,
+            local_launch: false,
             running_prompt: String::new(),
             steer: Vec::new(),
         };
@@ -233,7 +216,13 @@ impl App {
         // Selecting "Thao tác" and pressing its explicit action button is
         // followed by the actual-recipient + desktop-control consent screen.
         let mut settings = self.settings.clone();
-        if settings.mode == Mode::Drive {
+        self.local_launch = settings.mode == Mode::Drive
+            && !settings.demo
+            && engine::quick_action(&self.prompt).is_some();
+        if self.local_launch {
+            self.log
+                .push("Mở ứng dụng cục bộ · không gọi AI hoặc chia sẻ màn hình".into());
+        } else if settings.mode == Mode::Drive {
             if let Some(target) = engine::background_lane(&self.prompt) {
                 settings.mode = Mode::Background;
                 settings.target = target.into();
@@ -246,8 +235,14 @@ impl App {
             }
         }
         settings.drive_approved = settings.mode == Mode::Drive;
+        self.run_mode = settings.mode;
         self.running_prompt = self.prompt.clone();
-        if settings.drive_approved && !settings.demo && !self.smoke {
+        if settings.drive_approved
+            && !settings.demo
+            && !self.smoke
+            && !self.local_launch
+            && settings.validate(&self.prompt).is_ok()
+        {
             if let Some(previous) = self.last_foreground {
                 windows_ui::restore_foreground(previous);
             }
@@ -267,7 +262,8 @@ impl App {
                 self.answer = e;
                 self.error = true;
                 if !self.smoke {
-                    self.collapsed = true;
+                    self.collapsed = false;
+                    self.focus_prompt = true;
                 }
             }
         }
@@ -358,20 +354,24 @@ impl App {
                 }
             }
         }
-        let events = self
-            .job
-            .as_ref()
-            .map(|j| j.rx.try_iter().take(150).collect::<Vec<_>>())
-            .unwrap_or_default();
-        for e in events {
+        for _ in 0..150 {
+            let Some(job) = self.job.as_ref() else { break };
+            let cancelled = job.cancel.load(std::sync::atomic::Ordering::SeqCst);
+            let e = match job.rx.try_recv() {
+                Ok(e) => e,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // No terminal event. Do not replay a potentially partial task.
+                    self.steer.clear();
+                    Event::Finished(Err(
+                        "Phiên bị ngắt. Kiểm tra màn hình trước khi thử lại.".into()
+                    ))
+                }
+            };
             match e {
                 Event::Status(s) => {
                     let s = engine::rebrand(&s);
-                    if !self
-                        .job
-                        .as_ref()
-                        .is_some_and(|j| j.cancel.load(std::sync::atomic::Ordering::SeqCst))
-                    {
+                    if !cancelled {
                         if !self.smoke && s == "Working in selected app" {
                             self.collapsed = true;
                         }
@@ -385,12 +385,19 @@ impl App {
                             self.answer.push('\n')
                         }
                         self.answer.push_str(reply);
+                        continue;
                     } else if let Some(reply) = s.strip_prefix("say: ") {
                         self.live_message = reply.to_owned();
+                        continue;
                     }
                     if s == "action: acknowledged" {
                         self.actions += 1;
-                        self.status = "Đang thao tác…".into()
+                        if !cancelled {
+                            self.status = "Đang thao tác…".into()
+                        }
+                    }
+                    if !self.settings.demo && !safe_stage(&s) {
+                        continue;
                     }
                     let t = self.since.map(|i| i.elapsed().as_secs_f32()).unwrap_or(0.0);
                     self.log.push(format!("[t+{t:.1}s] {s}"));
@@ -404,11 +411,7 @@ impl App {
                     answer,
                 } => {
                     self.collapsed = false;
-                    if self
-                        .job
-                        .as_ref()
-                        .is_some_and(|j| j.cancel.load(std::sync::atomic::Ordering::SeqCst))
-                    {
+                    if cancelled {
                         let _ = answer.send(ConsentChoice::Deny);
                     } else {
                         self.status = "Cần bạn xác nhận".into();
@@ -423,11 +426,7 @@ impl App {
                     self.page = Page::Home;
                     self.collapsed = false;
                     self.bubble_dismissed = false;
-                    if self
-                        .job
-                        .as_ref()
-                        .is_some_and(|j| j.cancel.load(std::sync::atomic::Ordering::SeqCst))
-                    {
+                    if cancelled {
                         let _ = answer.send(false);
                     } else {
                         self.status = "Chờ bạn duyệt".into();
@@ -456,7 +455,20 @@ impl App {
                     self.duration = self.since.take().map(|t| t.elapsed());
                     self.consent = None;
                     self.job = None;
+                    if cancelled || matches!(&r, Err(e) if e == "Stopped by you.") {
+                        self.status = CANCELLED_STATUS.into();
+                        self.answer =
+                            "Đã dừng. Kiểm tra các thao tác đã thực hiện trước khi chạy tiếp."
+                                .into();
+                        self.error = false;
+                        break;
+                    }
                     match r {
+                        Ok(()) if self.local_launch => {
+                            self.status = "Đã gửi lệnh mở ứng dụng".into();
+                            self.answer = "Windows đã nhận lệnh. Kiểm tra cửa sổ vừa mở. Không gọi AI hoặc chia sẻ màn hình.".into();
+                            self.error = false;
+                        }
                         Ok(()) => {
                             self.status = completion_label(self.settings.demo).into();
                             self.error = false;
@@ -472,12 +484,7 @@ impl App {
                         }
                         Err(e) => {
                             let e = engine::rebrand(&e);
-                            self.status = if e.contains("Stopped by you") {
-                                CANCELLED_STATUS.into()
-                            } else {
-                                "Không thực hiện được".into()
-                            };
-                            self.log.push(format!("ERROR: {e}"));
+                            self.status = "Không thực hiện được".into();
                             self.answer = e;
                             self.error = true;
                         }
@@ -486,42 +493,29 @@ impl App {
             }
         }
     }
-    /// One copy = full context for support: version, prompt, provider/model
-    /// (never the key), every stage/command/focus line, outcome, duration.
-    /// Also appends to a rolling local log file and names its path.
-    fn full_log(&self) -> String {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let host = self
-            .settings
-            .base_url
-            .split("://")
-            .nth(1)
-            .unwrap_or(&self.settings.base_url)
-            .split('/')
-            .next()
-            .unwrap_or("");
-        let mut out = format!(
-            "JayFlow {} full log\ntimestamp_unix: {secs}\nmode: {:?}\nprovider: {:?}\nmodel: {}\nbase_host: {host}\nprompt: {}\nstatus: {}\nduration_s: {}\nanswer: {}\n--- log ---\n{}",
+    // Only fixed fields and allowlisted stage telemetry can leave the UI.
+    fn diagnostics(&self) -> String {
+        let stages = self
+            .log
+            .iter()
+            .filter_map(|line| {
+                let (_, stage) = line.split_once("] ")?;
+                safe_stage(stage).then_some(stage)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "JayFlow {}\nmode={:?} local_launch={} demo={} error={} stopped={} actions={} duration_ms={}\n{}",
             env!("CARGO_PKG_VERSION"),
-            self.settings.mode,
-            self.settings.provider,
-            self.settings.model,
-            self.running_prompt,
-            self.status,
-            self.duration.map(|d| d.as_secs()).unwrap_or(0),
-            self.answer,
-            self.log.join("\n")
-        );
-        if !self.settings.key.is_empty() {
-            out = out.replace(&self.settings.key, "[redacted-key]");
-        }
-        if let Some(path) = save_rolling_log(&out) {
-            out.push_str(&format!("\nlog_file: {}", path.display()));
-        }
-        out
+            self.run_mode,
+            self.local_launch,
+            self.settings.demo,
+            self.error,
+            self.status == CANCELLED_STATUS,
+            self.actions,
+            self.duration.unwrap_or_default().as_millis(),
+            stages
+        )
     }
     fn connected(&self) -> bool {
         self.settings.demo
@@ -565,24 +559,24 @@ impl App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag)
                     }
                     if orb.clicked() {
-                        match state {
-                            PillState::Disconnected => self.page = Page::Settings,
-                            _ => {
-                                self.collapsed = false;
-                                self.focus_prompt = true;
-                            }
-                        }
+                        self.collapsed = false;
+                        self.focus_prompt = true;
                     }
                     match state {
                         PillState::Disconnected => {
                             let label = ui.add(
                                 egui::Label::new(
-                                    Rich::new("Thiết lập JayFlow").strong().size(14.),
+                                    Rich::new(if self.settings.mode == Mode::Drive {
+                                        "Nhập lệnh · thử “mở Notepad”"
+                                    } else {
+                                        "Nhập lệnh · cần thiết lập AI"
+                                    }).strong().size(14.),
                                 )
                                 .sense(egui::Sense::click()),
                             );
                             if label.clicked() {
-                                self.page = Page::Settings;
+                                self.collapsed = false;
+                                self.focus_prompt = true;
                             }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -637,6 +631,10 @@ impl App {
                                             "Đang nghe…"
                                         } else if state == PillState::Paused {
                                             "Đang chờ bạn xác nhận"
+                                        } else if !self.steer.is_empty() {
+                                            "Đang chuyển sang lệnh bổ sung"
+                                        } else if self.status == "Đang dừng…" {
+                                            "Đang dừng…"
                                         } else {
                                             "JayFlow đang làm"
                                         })
@@ -645,24 +643,13 @@ impl App {
                                     );
                                     ui.label(
                                         Rich::new(format!(
-                                            "{} · {}s · {} thao tác · Esc×2 dừng",
-                                            self.status,
+                                            "{}s · {} thao tác · Esc×2 để dừng",
                                             self.since.map(|t| t.elapsed().as_secs()).unwrap_or(0),
                                             self.actions
                                         ))
                                         .size(10.)
                                         .color(MUTED),
                                     );
-                                    if !self.steer.is_empty() {
-                                        ui.label(
-                                            Rich::new(format!(
-                                                "Hàng đợi: {}",
-                                                self.steer.join(" · ")
-                                            ))
-                                            .size(10.)
-                                            .color(MINT),
-                                        );
-                                    }
                                 });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -790,10 +777,10 @@ impl App {
                                                 self.start();
                                             }
                                             // Mode chip: Guide vs Drive, on the pill.
-                                            let mode_label = if self.settings.mode == Mode::Guide {
-                                                "Hướng dẫn"
-                                            } else {
-                                                "Thao tác"
+                                            let mode_label = match self.settings.mode {
+                                                Mode::Guide => "Hướng dẫn",
+                                                Mode::Background => "App riêng",
+                                                _ => "Thao tác",
                                             };
                                             if ui
                                                 .add(egui::Button::new(Rich::new(mode_label).size(11.).color(MINT)).corner_radius(16).min_size(egui::vec2(76., 36.)))
@@ -847,22 +834,20 @@ impl App {
                     } else {
                         MUTED
                     };
-                    ui.label(Rich::new("●").size(9.).color(dot));
-                    ui.label(
-                        Rich::new(&self.status)
-                            .strong()
-                            .size(12.5)
-                            .color(status_tint(&self.status, self.error)),
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(9., 9.), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 3., dot);
+                    ui.add_sized(
+                        [ui.available_width() - 36., 18.],
+                        egui::Label::new(
+                            Rich::new(&self.status)
+                                .strong()
+                                .size(12.5)
+                                .color(status_tint(&self.status, self.error)),
+                        )
+                        .truncate()
+                        .halign(egui::Align::Min),
                     );
-                    if self.busy() {
-                        if let Some(t) = self.since {
-                            ui.label(
-                                Rich::new(format!("{:.0}s", t.elapsed().as_secs_f32()))
-                                    .size(11.)
-                                    .color(MUTED),
-                            );
-                        }
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.busy() && ui.small_button("×").on_hover_text("Ẩn").clicked() {
                             self.bubble_dismissed = true;
@@ -873,12 +858,16 @@ impl App {
                     let left = deadline.saturating_duration_since(Instant::now()).as_secs();
                     ui.add_space(4.);
                     ui.label(
-                        Rich::new(format!(
-                            "Hành động cần duyệt: {summary} — tự từ chối sau {left}s"
-                        ))
-                        .size(13.)
-                        .color(AMBER),
+                        Rich::new(format!("Hành động cần duyệt · tự từ chối sau {left}s"))
+                            .size(13.)
+                            .color(AMBER),
                     );
+                    egui::ScrollArea::vertical()
+                        .id_salt("confirmation_summary")
+                        .max_height(100.)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(summary).wrap());
+                        });
                     ui.horizontal(|ui| {
                         let mut decision = None;
                         if ui
@@ -935,9 +924,27 @@ impl App {
                             );
                         });
                 }
-                if !self.log.is_empty() {
+                let can_edit = !self.busy()
+                    && (self.error || self.status == CANCELLED_STATUS)
+                    && self.prompt.is_empty()
+                    && !self.running_prompt.is_empty();
+                if !self.log.is_empty() || can_edit {
                     ui.add_space(4.);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if can_edit
+                            && ui
+                                .small_button("Sửa lệnh")
+                                .on_hover_text("Đưa lệnh cũ vào ô nhập để sửa. Không tự chạy lại.")
+                                .clicked()
+                        {
+                            self.prompt.clone_from(&self.running_prompt);
+                            self.collapsed = false;
+                            self.focus_prompt = true;
+                            self.bubble_dismissed = true;
+                        }
+                        if self.log.is_empty() {
+                            return;
+                        }
                         if ui
                             .small_button(if self.details {
                                 "Ẩn chi tiết"
@@ -950,11 +957,13 @@ impl App {
                         }
                         if !self.busy()
                             && ui
-                                .small_button("Sao chép log đầy đủ")
-                                .on_hover_text("Một lần sao chép đủ ngữ cảnh; không chứa API key")
+                                .small_button("Sao chép chẩn đoán")
+                                .on_hover_text(
+                                    "Chỉ sao chép số liệu, giai đoạn và chế độ. Không lưu tệp.",
+                                )
                                 .clicked()
                         {
-                            ctx.copy_text(self.full_log());
+                            ctx.copy_text(self.diagnostics());
                         }
                     });
                 }
@@ -1278,7 +1287,10 @@ impl App {
                 h += (editor_rows(&self.prompt) - 1) as f32 * 24.;
             }
             if card {
-                h += if self.details { 196. } else { 132. };
+                h += if self.confirm.is_some() { 260. } else { 180. };
+                if self.details {
+                    h += 120.;
+                }
             }
             if self.consent.is_some() || self.mic_question {
                 h = h.max(345.);
@@ -1406,6 +1418,42 @@ impl App {
         }
     }
 }
+/// Never retain arbitrary runner output (session IDs, URLs, command lines,
+/// focus data, model responses or provider errors) as diagnostics.
+fn safe_stage(s: &str) -> bool {
+    if matches!(
+        s,
+        "action: acknowledged"
+            | "action: refused"
+            | "stage: capturing first screen frame"
+            | "stage: first screen frame captured"
+            | "stage: request sent to AI"
+            | "brain verified: it is the brain this launch started"
+            | "stopped: user cancellation"
+    ) {
+        return true;
+    }
+    let Some(fields) = s.strip_prefix("timing: ") else {
+        return false;
+    };
+    !fields.is_empty()
+        && fields.split(' ').all(|field| {
+            let Some((name, value)) = field.split_once('=') else {
+                return false;
+            };
+            match name {
+                "warm" => matches!(value, "true" | "false"),
+                "brain_ready_ms"
+                | "edge"
+                | "jpeg"
+                | "first_capture_ms"
+                | "task_sent_ms"
+                | "first_input_after_send_ms" => value.parse::<u32>().is_ok(),
+                _ => false,
+            }
+        })
+}
+
 fn translate_status(s: &str) -> String {
     match s {
         "Starting local brain" => "Đang kết nối AI…".into(),
@@ -1485,6 +1533,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let native = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title(windows_ui::TITLE)
             .with_inner_size(if smoke { [600., 220.] } else { [400., 58.] })
@@ -1499,11 +1548,37 @@ fn main() -> eframe::Result<()> {
             .with_transparent(true),
         ..Default::default()
     };
-    eframe::run_native(
-        windows_ui::TITLE,
-        native,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, smoke)))),
-    )
+    let run = |options| {
+        eframe::run_native(
+            windows_ui::TITLE,
+            options,
+            Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, smoke)))),
+        )
+    };
+    #[cfg(not(windows))]
+    return run(native);
+    #[cfg(windows)]
+    match run(native.clone()) {
+        // A Windows VM or remote session can expose only legacy OpenGL.
+        // Retry graphics initialization, never an application or job error.
+        Err(
+            eframe::Error::NoGlutinConfigs(..)
+            | eframe::Error::Glutin(_)
+            | eframe::Error::OpenGL(_),
+        ) => {
+            eprintln!("JayFlow: OpenGL unavailable, trying DX12");
+            let mut fallback = native;
+            fallback.renderer = eframe::Renderer::Wgpu;
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) =
+                &mut fallback.wgpu_options.wgpu_setup
+            {
+                setup.instance_descriptor.backends = wgpu::Backends::DX12;
+                setup.trace_path = None;
+            }
+            run(fallback)
+        }
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -1553,6 +1628,53 @@ mod overlay_tests {
         assert!(app.confirm.is_none());
     }
     #[test]
+    fn diagnostics_exclude_content_and_interrupted_worker_does_not_restart() {
+        let mut app = App::new(&egui::Context::default(), true);
+        app.stop();
+        app.settings.demo = false;
+        app.running_prompt = "private prompt".into();
+        app.settings.base_url = "private endpoint".into();
+        app.settings.model = "private model".into();
+        app.steer.push("do not replay".into());
+        let (tx, rx) = mpsc::channel();
+        app.job = Some(Job {
+            rx,
+            cancel: Default::default(),
+        });
+        for line in [
+            "reply: private reply",
+            "private focus",
+            "timing: edge=1 private=data",
+            "timing: first_capture_ms=28",
+        ] {
+            tx.send(Event::Log(line.into())).unwrap();
+        }
+        drop(tx);
+        app.drain();
+        assert!(!app.busy() && app.error && app.steer.is_empty());
+        assert!(!app.log.join("").contains("private"));
+        assert!(!app.diagnostics().contains("private"));
+        assert!(app.diagnostics().contains("first_capture_ms=28"));
+    }
+
+    #[test]
+    fn stop_wins_over_a_queued_completion() {
+        let mut app = App::new(&egui::Context::default(), true);
+        let (tx, rx) = mpsc::channel();
+        app.job = Some(Job {
+            rx,
+            cancel: Default::default(),
+        });
+        tx.send(Event::Log("action: acknowledged".into())).unwrap();
+        tx.send(Event::Finished(Ok(()))).unwrap();
+        app.stop();
+        app.drain();
+        assert_eq!(app.status, CANCELLED_STATUS);
+        assert_eq!(app.actions, 1);
+        assert!(!app.busy());
+    }
+
+    #[test]
     fn editor_grows_with_prompt() {
         assert_eq!(editor_rows(""), 1);
         assert_eq!(editor_rows("mở paint"), 1);
@@ -1562,10 +1684,14 @@ mod overlay_tests {
     }
     #[test]
     fn pill_state_transitions_follow_deskdive_states() {
-        // disconnected: no key, no fake editor
+        // An exact local command has no AI credential requirement.
+        assert_eq!(
+            derive_pill_state(false, false, false, false, false),
+            PillState::Disconnected
+        );
         assert_eq!(
             derive_pill_state(false, false, false, false, true),
-            PillState::Disconnected
+            PillState::Editing
         );
         assert_eq!(
             derive_pill_state(true, false, false, false, false),
@@ -1611,3 +1737,6 @@ mod overlay_tests {
         assert_eq!(translate_status("Thinking"), "Đang suy nghĩ…");
     }
 }
+
+#[cfg(all(windows, test, feature = "aio"))]
+mod native_aio_tests;

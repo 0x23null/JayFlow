@@ -18,3 +18,43 @@
 - Đã tái hiện **14/40 test session_fake thất bại trên core cũ**. Bản cũ biến cả lỗi Guide và sai cửa sổ thành thành công, lấy tọa độ ảnh khác thay ảnh hết hạn, đồng nhất các chuỗi gõ cùng độ dài. Runtime MSI bỏ qua observed.hint. Đã trả lỗi thật cho brain, không cho note tạo input, giữ lệnh vẽ chuẩn, bỏ phê duyệt Enter/Space bằng chuỗi và khoảng bỏ qua người dùng 2,5 s. Chỉ kiểm tra lặp tọa độ khi ảnh vẫn như cũ, giữ guard của brain. Gộp chụp sau thao tác trong khoảng 50 ms, duy trì ảnh định kỳ.
 - Thử lại MeoAI thật với ảnh giả 3 nút + lặp xen kẽ cả hai cấu hình. Cũ 6/6 trúng, mới 6/6 trúng. TTFT giây, cũ [3.721,2.346,2.349,2.716,1.764,2.020], mới [1.291,2.072,0.969,1.125,0.970,1.759]. Mỗi lượt 3266 → 1660 token. Dùng phần prompt và provider của MSI, ảnh JPEG giả lập 1920x1080/70 hoặc 1280x720/74 bằng PIL, LineParser đối chiếu vùng nút. Không chạy thao tác OS. Mạng/cache có thể ảnh hưởng.
 - Tiếp theo kiểm tra test và cross-build lần cuối. Mã thử tạm không chứa key ở /workspace/scratch/{trial,paired}.py, không được lưu key vào file hoặc tham số.
+
+## Tiếp quản 02/01/2027 ICT — codex/portable-stabilization
+- Đã fetch và đối chiếu main tại `6ba5bf4682587c94d61c969927ef2eb287207038` (20 tệp của Cris, 0.2.4). Giữ nguyên mốc này làm gốc.
+- GitHub Actions 53210612807 (Linux và Windows) và 53210612829 (native Windows smoke) đều thành công. Smoke kiểm tra chụp màn hình, focus/Unicode, từ chối ô mật khẩu, nhập nền và Esc hai lần trên fixture. Chưa build hoặc chạy EXE AIO trong các job này.
+- Máy mới chạy Linux, không có runtime đã đóng gói. Tiếp theo kiểm tra MSI và SBOM 0.3.1, đóng gói lại theo tools/README-portable.md, kiểm tra khởi động Windows và phục hồi khi dừng. Không dùng key hay dịch vụ AI thật.
+
+## Đóng gói 0.2.5
+- Bản sửa tiếp theo tăng patch từ 0.2.4. Đã kiểm tra SHA256SUMS (ghim theo release), MSI và SBOM Freefall 0.3.1. Tách bằng msiextract, không chạy MSI. ZIP cục bộ `d40ab05e2a97a755a42055c84b4d99db9277c374a3cce2ae9f933520b213e91d` gồm brain, giấy phép và SBOM. ZIP cũ không có trên máy này.
+- Thêm quy trình build Windows x64, từ chối biến key cá nhân, kiểm tra AIO, mở chính EXE và nạp CLI từ runtime vừa giải nén. Chưa có kết quả Windows ở mốc này.
+- Đồng bộ hai job theo cùng SHA của nhánh, đặt ZIP trong workspace của job Windows để đường dẫn hợp lệ ngay khi đánh giá cấu hình.
+
+## Luồng lần đầu, chẩn đoán và phục hồi
+- Cho mở ô lệnh từ pill khi chưa có key. Chỉ lệnh chính xác trong danh sách có thể mở app cục bộ. Lỗi kiểm tra đầu vào giữ nguyên nội dung để sửa. Hiển thị riêng chế độ app riêng.
+- Không ghi prompt, câu trả lời, URL, dữ liệu focus hay log thô ra tệp khi sao chép chẩn đoán. Chỉ giữ mốc đã lọc và số đo. Dừng thắng kết quả đang chờ; nếu worker ngắt kênh, không tự phát lại tác vụ dang dở.
+- Linux: app và kiểm tra phục hồi mới qua. Bản trước thay đổi UI qua test AIO (gồm giải nén, tái dùng, phục hồi), core lib/session_fake/spec qua. Đã sửa tham chiếu workspace chưa hợp lệ ở cấu hình workflow đầu tiên. Cho job đang build chạy đến hết để giữ bằng chứng Windows.
+
+## Khởi động và bố cục
+- Actions 53212582782 build Windows MSVC và test AIO thành công nhưng EXE thoát mã 1 trước khi thấy cửa sổ. Chưa rõ nguyên nhân ở lần này. Giữ Glow mặc định, thử DX12 nếu khởi tạo OpenGL báo lỗi. Thêm chẩn đoán theo loại lỗi đồ họa trên máy ảo, không xuất stderr thô.
+- Renderer Linux cũ kiểm tra cứng số dòng log và sai kích cỡ. Đã tái hiện chữ chồng nút Dừng và Cài đặt, rút gọn nhãn và chuyển trạng thái dài xuống thẻ. Kiểm tra lại ảnh dựng egui ở 400/470/760 px. Chưa phải kiểm tra UI Windows.
+
+## Kiểm tra tích hợp Windows ngoại tuyến
+- Thêm test chỉ chạy trên Windows VM dùng một lần. Dùng Guide thật, brain AIO và mock LM Studio chỉ tại 127.0.0.1, kiểm tra hình đã đến trong RAM rồi bỏ, không ghi ảnh hay nội dung. Dừng ở bước xin quyền, gửi lại có nhớ quyền và chạy lại với cùng phạm vi. Thử DPAPI bằng dữ liệu giả. Chưa đo model thật.
+- Linux cargo check --locked --target x86_64-pc-windows-msvc --features aio và kiểm tra với --tests đều qua. Đợi chạy native, không dùng cross-check làm bằng chứng chạy.
+
+## Dừng trước khi có khung hình
+- Trước đây hook chỉ hoạt động sau khi brain sẵn sàng, worker không đọc sự kiện khi đợi câu trả lời. Bản vá nhỏ vendor Windows dùng InputArbiter hiện có để báo KillAll ngay trên hook, vẫn chuyển nguyên sự kiện cho core. Không đổi quy tắc takeover, phân biệt phím của agent và phím người dùng hay giao thức. Test native kiểm tra cờ trước khi drain. Kiểm tra lại thời hạn khi nhận quyết định.
+- Có thể hủy lúc chờ khóa hoặc đang giải nén. Linux AIO đã kiểm tra hủy sau vài mục trong ZIP, dọn staging, cài lại, dùng lại và phục hồi. Cross-check MSVC với --tests qua. Chờ xác minh native.
+
+## Gói phát hành và kiểm tra lệnh cục bộ
+- Dựng lại ZIP lần hai, cmp trùng khớp, 2.543 tệp runtime khớp MSI. ZIP của runner Ubuntu có cùng digest. Cập nhật hướng dẫn tiếng Việt, phiên bản và lệnh tái tạo từ đầu. Linux fmt, test, check và core lib/session_fake/spec qua. Windows smoke 53213547342 qua gồm kiểm tra Esc trước khi drain.
+- Mở rộng smoke của EXE trên VM GitHub trống: đo phím tắt, kiểm tra đúng HWND có focus rồi gửi “open notepad”, chỉ xác nhận khi có cửa sổ Notepad mới. Chưa kết luận trước khi workflow chạy.
+
+## Bằng chứng khởi động và phụ thuộc trước giải nén
+- Run 53213343880 tại 8b26935, Windows Server 2025 x64: xác nhận OpenGL không khả dụng, DX12 hoạt động. Thấy cửa sổ sau 719 ms, runtime sẵn sàng sau 3479 ms, CLI nạp được. DPAPI dữ liệu giả qua. Guide qua loopback, dừng ở consent trước khi chụp, lượt nhớ quyền và dùng lại mất 275/114 ms. Đây là hai lượt có reply lập trình sẵn, không phải latency model.
+- Kiểm tra EXE tải về: SHA khớp, PE GUI x64, ZIP nhúng đúng từng byte. Bản thử còn import VCRUNTIME140.dll trước khi có thể giải nén. Chuyển launcher sang CRT tĩnh, giữ nguyên DLL riêng của Python. Chưa phát bản thử đó.
+
+## Phản hồi khi lỗi và kiểm tra phím tắt
+- Windows Server 2025, 53213922682 (b28a480): EXE mở được, phím tắt mở rộng pill và thấy cửa sổ Notepad mới 128 ms sau Enter. Mốc 1118 ms của phím tắt gồm cả chi phí SendWait, nên tách thời gian gọi và quan sát 5 lần đổi trạng thái. 53214209035 (Linux và Windows) và 53214209024 (native) qua trên d5a73ac.
+- App riêng kiểm tra đúng tiến trình trước khi chuẩn bị AI. Nếu không tìm được, không đổi sang Drive, không đưa tên cửa sổ khác vào thông báo. Cho sửa lệnh sau lỗi hoặc Dừng, không tự chạy lại. Lệnh local báo đã gửi yêu cầu tới Windows, không khẳng định kết quả AI. Tránh trả focus khi lệnh không hợp lệ. Test demo không cần cài runtime vào hồ sơ thật.
+- Linux test, AIO và MSVC cross-check với test qua trước cập nhật preview. Đã xem thẻ phục hồi ở 400 px. Xác minh cuối bằng workflow riêng cùng SHA với bản phát, ghi kết quả và mã băm trong PR #87.

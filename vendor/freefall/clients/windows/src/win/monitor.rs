@@ -5,10 +5,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::safety::UserEvent;
+use freefall_client_core::safety::{Decision, InputArbiter, UserEvent};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -19,7 +19,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hooks::{self, Pumped};
 
-static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+struct Sink {
+    tx: Sender<UserEvent>,
+    cancel: Option<Arc<AtomicBool>>,
+    arbiter: InputArbiter,
+}
+
+static SINK: OnceLock<Mutex<Option<Sink>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -50,10 +56,18 @@ fn forward(e: Option<UserEvent>) {
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
     }
     if let (Some(e), Some(sink)) = (e, SINK.get())
-        && let Ok(guard) = sink.lock()
-        && let Some(tx) = guard.as_ref()
+        && let Ok(mut guard) = sink.lock()
+        && let Some(sink) = guard.as_mut()
     {
-        let _ = tx.send(e);
+        // The session cannot drain while waiting for startup or a GUI
+        // answer. Mirror only KillAll, leaving every event for the core
+        // to process (including takeover, release and tagged input).
+        if let Some(cancel) = &sink.cancel
+            && sink.arbiter.observe(e, false) == Decision::KillAll
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        let _ = sink.tx.send(e);
     }
 }
 
@@ -85,9 +99,17 @@ pub struct Monitor {
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
+        Self::start_with_cancel(None)
+    }
+
+    pub fn start_with_cancel(cancel: Option<Arc<AtomicBool>>) -> Result<Monitor, String> {
         let (tx, rx) = channel();
         let sink = SINK.get_or_init(|| Mutex::new(None));
-        *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
+        *sink.lock().map_err(|_| "monitor: poisoned")? = Some(Sink {
+            tx,
+            cancel: cancel.clone(),
+            arbiter: InputArbiter::new(),
+        });
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         std::thread::Builder::new()
@@ -124,6 +146,9 @@ impl Monitor {
                             Pumped::Failed => {
                                 // Never spin on -1: end the loop and stop the session.
                                 LOST.store(true, Ordering::SeqCst);
+                                if let Some(cancel) = &cancel {
+                                    cancel.store(true, Ordering::SeqCst);
+                                }
                                 break;
                             }
                         }

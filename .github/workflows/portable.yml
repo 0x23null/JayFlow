@@ -1,0 +1,95 @@
+name: Portable Windows AIO
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/portable.yml'
+      - 'tools/package-runtime.py'
+      - 'tools/smoke-portable.ps1'
+      - 'Cargo.*'
+      - 'src/**'
+      - 'vendor/freefall/clients/**'
+permissions:
+  contents: read
+concurrency:
+  group: portable-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - id: pack
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y msitools
+          cd "$RUNNER_TEMP"
+          for asset in SHA256SUMS Freefall-windows-x64.msi freefall-sbom.spdx.json; do
+            curl --retry 3 -fsSLO "https://github.com/walidboulanouar/freefall/releases/download/v0.3.1/$asset"
+          done
+          digest=$(python3 "$GITHUB_WORKSPACE/tools/package-runtime.py" . brain.zip)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          sha256sum brain.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-runtime
+          path: ${{ runner.temp }}/brain.zip
+          retention-days: 1
+          compression-level: 0
+  portable:
+    needs: runtime
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      JAYFLOW_RUNTIME_ZIP: ${{ github.workspace }}/brain.zip
+      JAYFLOW_RUNTIME_SHA256: ${{ needs.runtime.outputs.digest }}
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      # The launcher must start before Python's private runtime DLLs exist.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-runtime
+          path: ${{ github.workspace }}
+      - name: Verify inputs and build
+        run: |
+          if (Test-Path Env:JAYFLOW_PERSONAL_GEMINI_KEY) { throw "Personal build refused" }
+          if ((Get-FileHash $env:JAYFLOW_RUNTIME_ZIP).Hash -ne $env:JAYFLOW_RUNTIME_SHA256) { throw "Bad runtime" }
+          rustc +stable -Vv
+          git rev-parse HEAD
+          cargo +stable build --locked --release --features aio --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = (cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          mkdir dist
+          $exe = "JayFlow-AIO-$version.exe"
+          Copy-Item target/x86_64-pc-windows-msvc/release/jayflow.exe "dist/$exe"
+          $hash = (Get-FileHash "dist/$exe").Hash.ToLowerInvariant()
+          "$hash  $exe" | Tee-Object -FilePath "dist/$exe.sha256"
+      - name: Native AIO checks
+        id: aio_checks
+        run: cargo +stable test --locked --release --features aio --target x86_64-pc-windows-msvc -- --test-threads=1
+      - name: Launch the actual EXE and check its embedded Python
+        run: ./tools/smoke-portable.ps1 (Get-Item dist/*.exe).FullName
+      - name: Isolated Guide, DPAPI, Stop and warm recovery on loopback
+        if: "!cancelled() && steps.aio_checks.outcome == 'success'"
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
+          $env:JAYFLOW_FRESH_VM = '1'
+          cargo +stable test --locked --release --features aio --target x86_64-pc-windows-msvc native_aio_tests::hosted_guide -- --ignored --exact --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JayFlow-AIO-windows-x64
+          path: |
+            dist/*.exe
+            dist/*.exe.sha256
+          if-no-files-found: error
+          retention-days: 30

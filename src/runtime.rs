@@ -75,14 +75,30 @@ pub fn detected() -> Option<PathBuf> {
     }
 }
 pub fn ensure() -> Result<PathBuf, String> {
+    ensure_until(|| false)
+}
+
+pub fn ensure_until(cancelled: impl Fn() -> bool) -> Result<PathBuf, String> {
+    use std::sync::TryLockError;
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().map_err(|_| "Runtime lock unavailable")?;
+    let _guard = loop {
+        if cancelled() {
+            return Err("Stopped by you.".into());
+        }
+        match LOCK.try_lock() {
+            Ok(guard) => break guard,
+            Err(TryLockError::Poisoned(_)) => return Err("Runtime lock unavailable".into()),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(25))
+            }
+        }
+    };
     #[cfg(feature = "aio")]
     {
         let root = app_dir()?;
         let selected = match detected_in(&root) {
             Some(p) => p,
-            None => install(&root)?,
+            None => install(&root, &cancelled)?,
         };
         prune_stale_runtimes_at(
             &root,
@@ -287,7 +303,7 @@ fn prune_stale_runtimes_at(
     pruned
 }
 #[cfg(feature = "aio")]
-fn install(root: &Path) -> Result<PathBuf, String> {
+fn install(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
     use std::io::{Cursor, Read, Write};
     if owner::sha256_hex(ARCHIVE) != DIGEST {
         return Err("Embedded runtime checksum mismatch".into());
@@ -313,6 +329,9 @@ fn install(root: &Path) -> Result<PathBuf, String> {
     }
     let mut total = 0u64;
     for i in 0..archive.len() {
+        if cancelled() {
+            return Err("Stopped by you.".into());
+        }
         let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
         let relative = file.enclosed_name().ok_or("Unsafe runtime archive path")?;
         if !relative.starts_with("brain")
@@ -558,9 +577,16 @@ mod tests {
     fn full_embedded_runtime_installs_and_reuses() {
         let tmp =
             std::env::temp_dir().join(format!("jayflow-aio-test-{}", owner::random_hex().unwrap()));
-        let first = install(&tmp).unwrap();
+        let visits = std::cell::Cell::new(0);
+        let aborted = install(&tmp, &|| {
+            visits.set(visits.get() + 1);
+            visits.get() > 4
+        });
+        assert_eq!(aborted.unwrap_err(), "Stopped by you.");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        let first = install(&tmp, &|| false).unwrap();
         assert!(first.is_file());
-        assert_eq!(first, install(&tmp).unwrap());
+        assert_eq!(first, install(&tmp, &|| false).unwrap());
         // Simulate an existing damaged main and one healthy repair copy.
         let main = tmp.join(format!("runtime-{}", &DIGEST[..16]));
         let repair = tmp.join("runtime-repair-0123456789abcdef");
@@ -568,7 +594,7 @@ mod tests {
         std::fs::create_dir(&main).unwrap();
         let repaired = detected_in(&tmp).unwrap();
         assert!(repaired.starts_with(&repair));
-        assert_eq!(repaired, install(&tmp).unwrap());
+        assert_eq!(repaired, install(&tmp, &|| false).unwrap());
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 2);
         std::fs::remove_dir_all(tmp).unwrap();
     }

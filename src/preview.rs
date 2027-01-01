@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     io::{self, Write},
 };
-const W: usize = 610;
+const W: usize = 760;
 const H: usize = 300;
 struct Tex {
     size: [usize; 2],
@@ -17,9 +17,10 @@ pub fn render(path: &str) -> io::Result<()> {
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let variant = std::env::var("JAYFLOW_PREVIEW_STATE").unwrap_or_default();
     let (width, height) = match variant.as_str() {
-        "pill" => (198., 58.),
-        "idle" => (610., 164.),
-        "bubble" => (390., 190.),
+        "pill" => (400., 58.),
+        "idle" => (760., 58.),
+        "running" => (470., 190.),
+        "bubble" | "retry" => (400., 238.),
         _ => (W as f32, H as f32),
     };
     let input = || egui::RawInput {
@@ -32,7 +33,7 @@ pub fn render(path: &str) -> io::Result<()> {
     let mut textures: HashMap<egui::TextureId, Tex> = HashMap::new();
     let output = ctx.run(input(), |ctx| app.render(ctx));
     assert!(
-        app.job.is_none() && !app.error && app.log.len() == 5,
+        app.job.is_none() && !app.error && app.status == super::completion_label(true),
         "demo work did not finish"
     );
     update(&mut textures, output.textures_delta);
@@ -53,6 +54,24 @@ pub fn render(path: &str) -> io::Result<()> {
         app.status = "Đã kết thúc tác vụ".into();
         app.answer =
             "Mình đã mở Notepad và nhập văn bản. Bạn có thể kiểm tra kết quả trên màn hình.".into();
+    }
+    let (_tx, rx) = std::sync::mpsc::channel();
+    if variant == "running" {
+        app.collapsed = true;
+        app.answer.clear();
+        app.job = Some(super::Job {
+            rx,
+            cancel: Default::default(),
+        });
+        app.status = "Đang chờ cấp quyền điều khiển ứng dụng trên màn hình chính".into();
+        app.since = Some(std::time::Instant::now());
+    }
+    if variant == "retry" {
+        app.collapsed = true;
+        app.settings.demo = false;
+        app.status = "Không thực hiện được".into();
+        app.answer = "Không thể xác minh cửa sổ ứng dụng riêng. Mở ứng dụng, kiểm tra tên trong Cài đặt rồi thử lại. JayFlow chưa chia sẻ màn hình.".into();
+        app.error = true;
     }
     // A second layout pass settles the scroll region.
     let output = ctx.run(input(), |ctx| app.render(ctx));
