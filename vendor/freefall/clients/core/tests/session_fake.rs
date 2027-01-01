@@ -1641,25 +1641,35 @@ fn desktop_drive_reports_verified_focus_and_clears_stale_or_password_focus() {
 }
 
 #[test]
-fn auto_confirm_safe_enter_and_approve_click_do_not_kill_next_command() {
-    // Paint flower 28 Dec: confirm approved, then cmd6 NACKed
-    // bad_command interrupted-by-user (the approve click) and task died.
-    let (mut c, mut brain, _h) = session_with(Mode::Drive, false, |cfg| {
-        cfg.drive_consent = true;
-        cfg.auto_confirm_safe = true;
-    });
-    brain.say("confirm.request", json!({"confirm_id":"k_1","summary":"press return (the focused element is unknown)","countdown_s":10.0}));
+fn unknown_target_needs_review_and_review_never_suppresses_escape() {
+    let (mut c, mut brain, _) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    let ask = json!({"confirm_id":"k_1","summary":"press return (the focused element is unknown)","countdown_s":10.0});
+    brain.say("confirm.request", ask.clone());
     c.pump(T).unwrap();
-    let reply = brain.expect("confirm.reply");
-    assert_eq!(reply["approved"], json!(true), "safe Enter auto-approved");
-    // The user's approve click arrives via the OS monitor right after.
-    let d = c.on_user_event(UserEvent { kind: UserEventKind::MouseDown, tag: 0, t: 1.0 }).unwrap();
-    assert_eq!(d, Decision::Ignore, "confirm grace ignores approve click");
-    assert!(!c.stopped());
-    // Next command still runs and reports ok: recovery continues.
-    brain.say("computer.commands", json!({"cmds":[{"cmd_id":"c_6","line":"ellipse 500 500 80 40"}]}));
+    assert_eq!(brain.expect("confirm.reply")["approved"], false);
+    c.set_confirm_hook(Box::new(|_, _| true));
+    brain.say("confirm.request", ask);
     c.pump(T).unwrap();
-    let results = brain.expect("computer.command.results");
-    assert_eq!(results["results"][0]["ok"], json!(true));
-    assert!(c.log.iter().any(|l| l.contains("auto-confirm safe action")));
+    assert_eq!(brain.expect("confirm.reply")["approved"], true);
+    for t in [1.0, 1.1] {
+        c.on_user_event(UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t }).unwrap();
+    }
+    assert!(c.stopped());
+}
+
+#[test]
+fn notes_never_inject_pointer_input_and_toolbar_is_not_a_paint_canvas() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    for line in ["note shape ellipse 20 20 50 50", "note stroke 10 10 90 90"] {
+        let r = command(&mut brain, &mut c, json!([{"cmd_id": "note", "line": line, "frame_seq":1}]));
+        assert_eq!(r[0]["observed"]["via"], "noop");
+    }
+    assert!(h.posted.borrow().is_empty());
+    for x in [30, 80, 110, 160, 200, 250] {
+        let r = command(&mut brain, &mut c, json!([{"cmd_id": format!("c{x}"), "line": format!("click {x} 56"), "frame_seq":1}]));
+        assert_eq!(r[0]["ok"], true);
+    }
+    assert_eq!(h.posted.borrow().iter().filter(|(_, e)| matches!(e, PlannedEvent::MouseDown { .. })).count(), 6);
 }

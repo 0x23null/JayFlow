@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod engine;
+mod guidance;
 mod prefs;
 #[cfg(not(windows))]
 mod preview;
@@ -116,9 +117,10 @@ struct App {
     live_message: String,
     bubble_dismissed: bool,
     log: Vec<String>,
+    actions: usize,
     error: bool,
     job: Option<Job>,
-    consent: Option<(String, Sender<ConsentChoice>)>,
+    consent: Option<(Mode, String, Sender<ConsentChoice>)>,
     confirm: Option<(String, Instant, Sender<bool>)>,
     since: Option<Instant>,
     duration: Option<Duration>,
@@ -175,6 +177,7 @@ impl App {
             live_message: String::new(),
             bubble_dismissed: false,
             log: vec![],
+            actions: 0,
             error: false,
             job: None,
             consent: None,
@@ -223,6 +226,7 @@ impl App {
         self.live_message.clear();
         self.bubble_dismissed = false;
         self.log.clear();
+        self.actions = 0;
         self.duration = None;
         self.details = false;
         self.page = Page::Home;
@@ -269,6 +273,10 @@ impl App {
         }
     }
     fn stop(&mut self) {
+        self.steer.clear();
+        if let Some((_, _, answer)) = self.confirm.take() {
+            let _ = answer.send(false);
+        }
         if let Some(j) = &self.job {
             j.stop();
             self.status = "Đang dừng…".into()
@@ -276,7 +284,7 @@ impl App {
         if let Some(v) = &self.voice {
             v.cancel();
         }
-        if let Some((_, tx)) = self.consent.take() {
+        if let Some((_, _, tx)) = self.consent.take() {
             let _ = tx.send(ConsentChoice::Deny);
         }
     }
@@ -380,7 +388,8 @@ impl App {
                     } else if let Some(reply) = s.strip_prefix("say: ") {
                         self.live_message = reply.to_owned();
                     }
-                    if s.starts_with("action: acknowledged") {
+                    if s == "action: acknowledged" {
+                        self.actions += 1;
                         self.status = "Đang thao tác…".into()
                     }
                     let t = self.since.map(|i| i.elapsed().as_secs_f32()).unwrap_or(0.0);
@@ -389,7 +398,11 @@ impl App {
                         self.log.remove(0);
                     }
                 }
-                Event::Consent { question, answer } => {
+                Event::Consent {
+                    mode,
+                    question,
+                    answer,
+                } => {
                     self.collapsed = false;
                     if self
                         .job
@@ -399,7 +412,7 @@ impl App {
                         let _ = answer.send(ConsentChoice::Deny);
                     } else {
                         self.status = "Cần bạn xác nhận".into();
-                        self.consent = Some((question, answer));
+                        self.consent = Some((mode, question, answer));
                     }
                 }
                 Event::Confirm {
@@ -407,6 +420,7 @@ impl App {
                     countdown_s,
                     answer,
                 } => {
+                    self.page = Page::Home;
                     self.collapsed = false;
                     self.bubble_dismissed = false;
                     if self
@@ -422,11 +436,11 @@ impl App {
                     }
                 }
                 Event::Finished(r) => {
-                    if !self.steer.is_empty() {
+                    self.confirm = None;
+                    if !self.closing && !self.steer.is_empty() {
                         let extra = self.steer.remove(0);
                         self.job = None;
                         self.consent = None;
-                        self.confirm = None;
                         self.prompt = format!(
                             "{}. Bổ sung từ người dùng trong lúc đang làm: {}",
                             self.running_prompt, extra
@@ -519,7 +533,7 @@ impl App {
             self.connected(),
             self.job.is_some(),
             self.voice.is_some(),
-            self.consent.is_some(),
+            self.consent.is_some() || self.confirm.is_some(),
             !self.collapsed,
         )
     }
@@ -563,7 +577,7 @@ impl App {
                         PillState::Disconnected => {
                             let label = ui.add(
                                 egui::Label::new(
-                                    Rich::new("Chưa kết nối AI").strong().size(14.),
+                                    Rich::new("Thiết lập JayFlow").strong().size(14.),
                                 )
                                 .sense(egui::Sense::click()),
                             );
@@ -576,7 +590,7 @@ impl App {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                Rich::new("⚙ AI settings").strong().color(BG),
+                                                Rich::new("Cài đặt AI").strong().color(BG),
                                             )
                                             .fill(MINT)
                                             .corner_radius(16)
@@ -634,7 +648,7 @@ impl App {
                                             "{} · {}s · {} thao tác · Esc×2 dừng",
                                             self.status,
                                             self.since.map(|t| t.elapsed().as_secs()).unwrap_or(0),
-                                            self.log.iter().filter(|l| l.starts_with("action:")).count()
+                                            self.actions
                                         ))
                                         .size(10.)
                                         .color(MUTED),
@@ -744,9 +758,8 @@ impl App {
                                                 && !self.prompt.trim().is_empty()
                                                 && self.prompt != self.running_prompt
                                             {
-                                                self.steer.push(self.prompt.clone());
-                        self.prompt.clear();
                                                 self.stop();
+                                                self.steer.push(std::mem::take(&mut self.prompt));
                                             }
                                         } else {
                                             if ui
@@ -993,7 +1006,9 @@ impl App {
                             ui.selectable_value(&mut self.settings.speed, v, name);
                         }
                     });
-                ui.checkbox(&mut self.settings.auto_confirm_safe, "Tự Enter cho hành động an toàn (tìm kiếm, hộp thoại)");
+                if self.settings.provider == Provider::MeoAi {
+                    ui.label(Rich::new("Ảnh và yêu cầu gửi đến meoai.top sau khi bạn đồng ý.").size(12.).color(MUTED));
+                }
                 ui.label(Rich::new("Model ID").size(12.).color(MUTED));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings.model)
@@ -1168,6 +1183,16 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.drain();
+        if self
+            .confirm
+            .as_ref()
+            .is_some_and(|(_, t, _)| Instant::now() >= *t)
+        {
+            if let Some((_, _, answer)) = self.confirm.take() {
+                let _ = answer.send(false);
+                self.status = "Hết giờ duyệt".into();
+            }
+        }
         if !self.smoke {
             match windows_ui::tray_poll() {
                 Some(windows_ui::TrayCmd::Toggle) => {
@@ -1176,7 +1201,7 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                Some(windows_ui::TrayCmd::Settings) => {
+                Some(windows_ui::TrayCmd::Settings) if !self.busy() => {
                     self.collapsed = false;
                     self.page = Page::Settings;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1189,7 +1214,7 @@ impl App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
-                None => {}
+                None | Some(windows_ui::TrayCmd::Settings) => {}
             }
         }
         if self.hotkey.as_ref().is_some_and(|h| h.triggered()) {
@@ -1224,6 +1249,8 @@ impl App {
         // pointer lands on the target app. Expanding (hotkey) or a consent
         // question turns it off so Stop and answers stay clickable.
         let through = self.job.is_some()
+            && self.collapsed
+            && self.confirm.is_none()
             && !windows_ui::cursor_over_own_window()
             && self.consent.is_none()
             && !self.mic_question
@@ -1287,17 +1314,63 @@ impl App {
                     self.pill(ui, ctx);
                 }
             });
-        if let Some((q, _)) = &self.consent {
+        if let Some((mode, q, _)) = &self.consent {
             let question = engine::rebrand(&q);
             let mut answer = None;
-            egui::Window::new(if self.settings.mode==Mode::Drive{"Cho phép điều khiển màn hình?"}else{"Cho phép chia sẻ màn hình?"}).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,egui::vec2(0.,0.)).show(ctx,|ui|{
-                ui.set_max_width(550.);
-                ui.label(Rich::new(if self.settings.mode==Mode::Drive{"JayFlow sẽ thấy màn hình chính, di chuyển chuột và nhập phím cho tác vụ này."}else{"JayFlow chỉ đọc và giải thích, không bấm/gõ."}).strong());
-                ui.label(question);ui.label(Rich::new("Có thể dừng ngay bằng Dừng hoặc Esc hai lần. Tác vụ rủi ro cao bị từ chối.").color(AMBER).size(12.));
-                ui.horizontal(|ui|{if ui.button("Không").clicked(){answer=Some(ConsentChoice::Deny)}if ui.button("Chỉ lần này").clicked(){answer=Some(ConsentChoice::Once);}if ui.add(egui::Button::new(Rich::new("Cho phép & ghi nhớ").strong().color(BG)).fill(MINT).corner_radius(9)).clicked(){answer=Some(ConsentChoice::Remember)}});
-            });
+            let (title, scope) = match mode {
+                Mode::Drive => (
+                    "Cho phép điều khiển màn hình?",
+                    "JayFlow sẽ thấy màn hình chính, di chuyển chuột và nhập phím cho tác vụ này.",
+                ),
+                Mode::Background => (
+                    "Cho phép điều khiển ứng dụng riêng?",
+                    "JayFlow sẽ xem và thao tác trong ứng dụng được chỉ định.",
+                ),
+                _ => (
+                    "Cho phép chia sẻ màn hình?",
+                    "JayFlow chỉ đọc và giải thích, không bấm/gõ.",
+                ),
+            };
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0., 0.))
+                .show(ctx, |ui| {
+                    ui.set_max_width(550.);
+                    ui.label(Rich::new(scope).strong());
+                    egui::ScrollArea::vertical()
+                        .max_height(170.)
+                        .show(ui, |ui| {
+                            ui.label(question);
+                        });
+                    ui.label(
+                        Rich::new("Bấm Dừng hoặc Esc hai lần để kết thúc.")
+                            .color(AMBER)
+                            .size(12.),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Không").clicked() {
+                            answer = Some(ConsentChoice::Deny)
+                        }
+                        if ui.button("Chỉ lần này").clicked() {
+                            answer = Some(ConsentChoice::Once);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    Rich::new("Cho phép & ghi nhớ").strong().color(BG),
+                                )
+                                .fill(MINT)
+                                .corner_radius(9),
+                            )
+                            .clicked()
+                        {
+                            answer = Some(ConsentChoice::Remember)
+                        }
+                    });
+                });
             if let Some(value) = answer {
-                if value != ConsentChoice::Deny && self.settings.mode == Mode::Drive {
+                if value != ConsentChoice::Deny && *mode == Mode::Drive {
                     if let Some(previous) = self.last_foreground {
                         if !windows_ui::restore_foreground(previous) {
                             self.log.push(
@@ -1308,7 +1381,7 @@ impl App {
                     self.collapsed = true;
                     self.focus_prompt = false;
                 }
-                if let Some((_, tx)) = self.consent.take() {
+                if let Some((_, _, tx)) = self.consent.take() {
                     let _ = tx.send(value);
                 }
                 if value == ConsentChoice::Deny {
@@ -1468,6 +1541,17 @@ mod overlay_tests {
     }
 
     #[test]
+    fn stop_clears_steering_and_denies_pending_confirmation() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, true);
+        let (tx, rx) = mpsc::channel();
+        app.confirm = Some(("review".into(), Instant::now(), tx));
+        app.steer.push("extra".into());
+        app.stop();
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert!(app.steer.is_empty());
+        assert!(app.confirm.is_none());
+    }
     #[test]
     fn editor_grows_with_prompt() {
         assert_eq!(editor_rows(""), 1);

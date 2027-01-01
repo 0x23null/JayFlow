@@ -1,0 +1,20 @@
+# Nhật ký cải thiện JayFlow
+
+## Điểm tiếp quản
+- Repo 0x23null/JayFlow, nhánh `agent/desktop-latency`, nền `origin/main` 040c891 (flower5). Checkout ban đầu c927372 đã cũ. Không đưa key, log người dùng hoặc runtime vào Git.
+- Mục tiêu là giảm thời gian từ yêu cầu tới thao tác đúng, giữ quyền kiểm soát của người dùng. Môi trường Linux, không có desktop Windows. Đã đọc AGENTS, PROJECT_CONTEXT, ROADMAP và ISSUE_TRIAGE.
+- Đã đối chiếu mã trong MSI Freefall 0.3.1 thật. ZIP AIO chạy Python trong MSI, không chạy vendor/freefall/src. MSI và SBOM khớp SHA256SUMS. Trên máy này dùng `. /workspace/scratch/env.sh` để có Rust, MinGW và hai biến runtime AIO. Nếu chuyển máy xem tools/README-portable.md.
+- Trước sửa, 28 test app qua, cargo check Windows GNU qua. MeoAI /v1/models có deepseek/deepseek-v4.1-flash-1214. Thử streaming Chat Completions bằng DeepSeekProvider của MSI với ảnh giả lập 3 nút, 3 yêu cầu tiếng Việt độc lập, không thực thi lệnh. Cả 3 trúng, 3266 token đầu vào/lượt, thời gian tới token đầu 3.721, 2.346, 2.349 s. Đây là phép đo API, không phải desktop E2E.
+
+## Phát hiện và kế hoạch
+1. Hướng dẫn cố định 5794 byte lẫn bài vẽ hoa trong mọi yêu cầu, mâu thuẫn lưới DeepSeek. Chỉ hướng dẫn đúng tác vụ, dùng lệnh chuẩn có kiểm tra. Bỏ luật chặn toolbar toàn cục. Đo lại cùng fixture.
+2. UI gán Background ngay cả khi yêu cầu mở app. Tách mở cục bộ, ràng buộc app đang chạy và Drive. Hiển thị phạm vi thực lúc xin quyền.
+3. Thêm preset MeoAI tách riêng key. Áp dụng mức tốc độ ở WinCapture và nhận diện thay đổi cấu hình khi dùng lại brain. Đo thời gian từng mốc. Giảm lần chụp khi di chuyển chuột, làm mới sau tác động trong Background.
+4. Chạy các lệnh trong AGENTS, test gói AIO, cross-build EXE không key. Chưa xác nhận native Windows, cần smoke test thật trước khi kết luận.
+
+## Mốc 2 — thay đổi lõi 0.2.4
+- Đã tách hướng dẫn trong src/guidance.rs, bỏ ví dụ bắt buộc vẽ hoa, lệnh chờ 700 ms và hệ tọa độ tự chế. MeoAI dùng DeepSeekProvider (tên model có tiền tố deepseek/, thinking disabled, norm1000), URL cố định và kho DPAPI riêng, là mặc định cho cài mới. Không chuyển key cũ. Lệnh mở rõ ràng ưu tiên Drive và danh sách cục bộ, app riêng vẫn phải có cửa sổ đang chạy.
+- Mức tốc độ nay đi tới WinCapture/WIC thật. Chậm 1440/80, cân bằng 1280/74, nhanh 1024/66. Đổi mức sẽ đổi fingerprint brain. Thêm đo thời gian từ worker, bỏ đếm log mỗi khung UI. Dừng khi khởi tạo được kiểm tra giữa các lần thăm dò.
+- Đã tái hiện **14/40 test session_fake thất bại trên core cũ**. Bản cũ biến cả lỗi Guide và sai cửa sổ thành thành công, lấy tọa độ ảnh khác thay ảnh hết hạn, đồng nhất các chuỗi gõ cùng độ dài. Runtime MSI bỏ qua observed.hint. Đã trả lỗi thật cho brain, không cho note tạo input, giữ lệnh vẽ chuẩn, bỏ phê duyệt Enter/Space bằng chuỗi và khoảng bỏ qua người dùng 2,5 s. Chỉ kiểm tra lặp tọa độ khi ảnh vẫn như cũ, giữ guard của brain. Gộp chụp sau thao tác trong khoảng 50 ms, duy trì ảnh định kỳ.
+- Thử lại MeoAI thật với ảnh giả 3 nút + lặp xen kẽ cả hai cấu hình. Cũ 6/6 trúng, mới 6/6 trúng. TTFT giây, cũ [3.721,2.346,2.349,2.716,1.764,2.020], mới [1.291,2.072,0.969,1.125,0.970,1.759]. Mỗi lượt 3266 → 1660 token. Dùng phần prompt và provider của MSI, ảnh JPEG giả lập 1920x1080/70 hoặc 1280x720/74 bằng PIL, LineParser đối chiếu vùng nút. Không chạy thao tác OS. Mạng/cache có thể ảnh hưởng.
+- Tiếp theo kiểm tra test và cross-build lần cuối. Mã thử tạm không chứa key ở /workspace/scratch/{trial,paired}.py, không được lưu key vào file hoặc tham số.

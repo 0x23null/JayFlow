@@ -256,52 +256,6 @@ fn drag_events(map: &Mapping, x1: i64, y1: i64, x2: i64, y2: i64) -> Result<Vec<
     Ok(events)
 }
 
-/// Paced freehand path through frame-pixel points (MiniSkydive shape
-/// verbs): button down at the first point, interpolated moves, up at the
-/// last. No toolbar/shape-tool click needed in the target app.
-pub const SHAPE_STEP_POINTS: f64 = 10.0;
-pub const SHAPE_STEP_MS: u64 = 12;
-
-pub fn path_events(map: &Mapping, points: &[(i64, i64)]) -> Result<Vec<PlannedEvent>, String> {
-    use PlannedEvent::*;
-    if points.len() < 2 {
-        return Err("bad_command: shape needs at least 2 points".into());
-    }
-    let global: Vec<(f64, f64)> = points
-        .iter()
-        .map(|(x, y)| map.to_global(*x, *y))
-        .collect::<Result<_, _>>()?;
-    let mut events = vec![
-        MouseMove {
-            x: global[0].0,
-            y: global[0].1,
-        },
-        MouseDown { button: Button::Left },
-        Sleep { ms: 25 },
-    ];
-    let mut budget = DRAG_MAX_STEPS * 4;
-    for w in global.windows(2) {
-        let (sx, sy) = w[0];
-        let (ex, ey) = w[1];
-        let dist = (ex - sx).hypot(ey - sy);
-        let steps = ((dist / SHAPE_STEP_POINTS).ceil() as usize)
-            .clamp(1, DRAG_MAX_STEPS)
-            .min(budget.max(1));
-        budget = budget.saturating_sub(steps);
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            events.push(MouseMove {
-                x: sx + (ex - sx) * t,
-                y: sy + (ey - sy) * t,
-            });
-            events.push(Sleep { ms: SHAPE_STEP_MS });
-        }
-    }
-    events.push(Sleep { ms: 15 });
-    events.push(MouseUp { button: Button::Left });
-    Ok(events)
-}
-
 /// Events for a pixel line. Element lines go through accessibility instead.
 pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
     use PlannedEvent::*;

@@ -142,7 +142,6 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
             confirm: None,
-            auto_confirm_safe: false,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -155,7 +154,6 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
             confirm: None,
-            auto_confirm_safe: false,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

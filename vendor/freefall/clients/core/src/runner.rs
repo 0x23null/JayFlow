@@ -217,7 +217,6 @@ pub struct RunHooks {
     pub owner_token: Option<String>,
     /// Timed review hook for confirm.request; None = headless deny.
     pub confirm: Option<Box<dyn FnMut(&str, f64) -> bool + Send>>,
-    pub auto_confirm_safe: bool,
 }
 
 impl RunHooks {
@@ -230,7 +229,6 @@ impl RunHooks {
             consent: None,
             owner_token: None,
             confirm: None,
-            auto_confirm_safe: false,
         }
     }
 }
@@ -302,7 +300,6 @@ pub fn run_with_gui_consent(
     cfg.mode = a.mode;
     cfg.drive_consent = a.mode == Mode::Drive && gui_drive_consent;
     cfg.hide_password_managers = !a.show_password_managers;
-    cfg.auto_confirm_safe = hooks.auto_confirm_safe;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if picks_private_display(cfg.platform.as_deref()) {
@@ -375,9 +372,18 @@ pub fn run_with_gui_consent(
         // (public #2555). Nothing read here is acted on before the yes.
         gate.check(&recipients, &mut output, &mut || c.keep_alive(KEEP_ALIVE_READ))?;
     }
+    c.poll_user()?;
+    if c.stopped() {
+        output(USER_STOPPED_LOG.into());
+        return Err(USER_STOPPED.into());
+    }
+    let capture_start = Instant::now();
     output("stage: capturing first screen frame".into());
     let sent = c.capture_once().map_err(|e|format!("Screen capture failed: {e}"))?;
-    if sent {output("stage: first screen frame captured".into());}
+    if sent {
+        output("stage: first screen frame captured".into());
+        output(format!("timing: first_capture_ms={}", capture_start.elapsed().as_millis()));
+    }
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
     }
@@ -385,6 +391,11 @@ pub fn run_with_gui_consent(
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
+    }
+    c.poll_user()?;
+    if c.stopped() {
+        output(USER_STOPPED_LOG.into());
+        return Err(USER_STOPPED.into());
     }
     c.send_text(text).map_err(|e|format!("Could not send request to brain: {e}"))?;
     output("stage: request sent to AI".into());
@@ -489,7 +500,10 @@ fn wait_for_task_stream<T: Transport>(
     mut elapsed: impl FnMut() -> Duration,
     output: &mut dyn FnMut(String),
 ) -> Result<(), String> {
-    let mut last_frame = Duration::ZERO;
+    // Give Windows a paint cycle after input. Coalesce a burst of commands
+    // without delaying a pending capture or blocking Stop on a sleep.
+    let interval = if c.cfg.mode == Mode::Drive { Duration::from_millis(350) } else { Duration::from_secs(1) };
+    let mut due = interval;
     let mut count = 0usize;
     let mut last_error: Option<String> = None;
     loop {
@@ -499,7 +513,8 @@ fn wait_for_task_stream<T: Transport>(
         if c.stopped() {
             return Err(USER_STOPPED.into());
         }
-        let remaining = budget.saturating_sub(elapsed());
+        let before = elapsed();
+        let remaining = budget.saturating_sub(before);
         if remaining.is_zero() {
             break;
         }
@@ -508,14 +523,19 @@ fn wait_for_task_stream<T: Transport>(
             return Err(USER_STOPPED.into());
         }
         polled?;
-        let pumped = c.pump(remaining.min(Duration::from_millis(100)));
+        let pumped = c.pump(remaining.min(Duration::from_millis(25)).min(due.saturating_sub(before)));
         if c.stopped() {
             return Err(USER_STOPPED.into()); // Esc twice while a batch ran
         }
         let event = pumped?;
-        let fresh_action = c.results.len() > count;
+        let mut refresh = false;
         for result in c.results.iter().skip(count) {
-            output(format!("action: {}", if result.ok {"acknowledged"} else {"refused"}));
+            let via = result.observed.as_ref().and_then(|o| o.get("via")).and_then(|v| v.as_str());
+            if matches!(via, Some("noop" | "dry-run" | "ink")) {
+                continue;
+            }
+            refresh = true;
+            output(format!("action: {}", if result.ok { "acknowledged" } else { "refused" }));
             if let Some(c) = result.observed.as_ref().and_then(|o| o.get("cursor")).and_then(|c| c.as_array()) {
                 if let (Some(x), Some(y)) = (c.first().and_then(|v| v.as_f64()), c.get(1).and_then(|v| v.as_f64())) {
                     output(format!("cursor: {x:.0} {y:.0}"));
@@ -546,10 +566,16 @@ fn wait_for_task_stream<T: Transport>(
         if now >= budget {
             break;
         }
-        let interval = if c.cfg.mode == Mode::Drive {Duration::from_millis(350)}else{Duration::from_secs(1)};
-        if now.saturating_sub(last_frame) >= interval || (c.cfg.mode==Mode::Drive && fresh_action) {
-            c.capture_once().map_err(|e|format!("Screen refresh failed: {e}"))?;
-            last_frame = elapsed();
+        if refresh && matches!(c.cfg.mode, Mode::Drive | Mode::Background) {
+            due = due.min(now.saturating_add(Duration::from_millis(50)));
+        }
+        if now >= due {
+            c.poll_user()?;
+            if c.stopped() {
+                return Err(USER_STOPPED.into());
+            }
+            c.capture_once().map_err(|e| format!("Screen refresh failed: {e}"))?;
+            due = elapsed().saturating_add(interval);
         }
     }
     Err(last_error.unwrap_or_else(|| TASK_TIMEOUT.into()))
@@ -558,6 +584,32 @@ fn wait_for_task_stream<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_input_burst_gets_one_prompt_refresh_and_no_phantom_actions() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{mem_pair, Transport};
+        use serde_json::json;
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private { display: 1, binding: FAKE_TARGET, name: "fixture".into() };
+        let mut client = Client::new(cfg, transport, backends);
+        client.capture_once().unwrap();
+        for (i, line) in ["note hello", "click 100 100", "click 120 120", "say hello"].iter().enumerate() {
+            let cmd = json!({"cmds":[{"cmd_id":format!("c{i}"),"line":line,"frame_seq":1}]});
+            brain.send_text(encode(ev::COMMANDS, Some("s"), 0., i as u64, &cmd)).unwrap();
+        }
+        let task = json!({"task_id":1,"state":"done","title":"test"});
+        brain.send_text(encode(ev::TASK_UPDATED, Some("s"), 0., 5, &task)).unwrap();
+        let mut ticks = [0, 0, 10, 10, 20, 20, 60, 60, 60, 65].into_iter();
+        let mut messages = Vec::new();
+        wait_for_task_stream(&mut client, Duration::from_secs(1),
+            || Duration::from_millis(ticks.next().unwrap_or(1000)), &mut |s| messages.push(s)).unwrap();
+        assert_eq!(*h.grabs.borrow(), 2);
+        assert_eq!(messages.iter().filter(|m| *m == "action: acknowledged").count(), 2);
+    }
 
     #[test]
     fn gui_cancel_before_pump_never_reports_success() {

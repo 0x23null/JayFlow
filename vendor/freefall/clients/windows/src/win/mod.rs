@@ -53,8 +53,20 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    backends_with_capture(target, background, crate::frame::MAX_EDGE, 70)
+}
+
+/// Configure the actual Windows encoder. The server's capture config only
+/// controls frames that it captures itself.
+pub fn backends_with_capture(
+    target: Option<TargetBinding>,
+    background: bool,
+    max_edge: u32,
+    jpeg_quality: u8,
+) -> Result<Backends, String> {
+    let capture = capture::WinCapture::new(target)?.with_encoding(max_edge, jpeg_quality);
     Ok(Backends {
-        capture: Box::new(capture::WinCapture::new(target)?),
+        capture: Box::new(capture),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),

@@ -76,7 +76,14 @@ pub struct StartedBrain {
 impl StartedBrain {
     /// Start `cmd` and wait up to `wait` for it to listen at `addr`. The
     /// error says why it did not, with what the brain printed.
-    pub fn start(mut cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+    pub fn start(cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+        Self::start_until(cmd, addr, wait, || false)
+    }
+
+    pub fn start_until(mut cmd: Command, addr: SocketAddr, wait: Duration, cancelled: impl Fn() -> bool) -> Result<Self, String> {
+        if cancelled() {
+            return Err("Stopped by you.".into());
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -99,6 +106,9 @@ impl StartedBrain {
         let mut brain = StartedBrain { child, output, readers };
         let start = Instant::now();
         loop {
+            if cancelled() {
+                return Err("Stopped by you.".into()); // StartedBrain::drop stops the owned child
+            }
             if let Ok(Some(status)) = brain.child.try_wait() {
                 brain.stop();
                 return Err(format!(
@@ -118,7 +128,7 @@ impl StartedBrain {
                     brain.printed()
                 ));
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(30));
         }
     }
 

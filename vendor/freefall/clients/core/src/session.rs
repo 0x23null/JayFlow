@@ -5,7 +5,7 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -42,8 +42,6 @@ pub struct ClientConfig {
     /// Black out password manager windows in every frame (on by default;
     /// `--show-password-managers` turns it off).
     pub hide_password_managers: bool,
-    /// Auto-approve safe press return/space confirms (search/dialog default).
-    pub auto_confirm_safe: bool,
 }
 
 impl ClientConfig {
@@ -57,7 +55,6 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
-            auto_confirm_safe: false,
         }
     }
 }
@@ -138,137 +135,18 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
-const KEEP_FRAMES: usize = 64;
-const MAX_RECOVERIES: u32 = 6;
-/// Refusals the model can recover from with a fresh frame. Safety stops
-/// (secure field, consent, user stop, mode gate) are never recoverable.
-fn recoverable(error: &str) -> bool {
-    error == "no_frame_mapping"
-        || error.starts_with("unknown_element")
-        || error.starts_with("stale_element")
-        || error.starts_with("off_target_window")
-        || error.starts_with("bad_command:")
-            && !error.contains("stopped by the user")
-            && !error.contains("interrupted by the user")
-            && !error.contains("nothing is posted")
-}
-/// Safe auto-enter: press return/space only, never secure/destructive.
-fn safe_auto_confirm(summary: &str, secure_focus: bool) -> bool {
-    if secure_focus {
-        return false;
-    }
-    let s = summary.to_ascii_lowercase();
-    let key = s.starts_with("press return") || s.starts_with("press space");
-    let risky = [
-        "send",
-        "delete",
-        "pay",
-        "password",
-        "credential",
-        "purchase",
-        "transfer",
-        "remove",
-        "erase",
-        "submit payment",
-        "confirm order",
-    ]
-    .iter()
-    .any(|w| s.contains(w));
-    key && !risky
-}
+// Bound the lifetime of point mappings. Never substitute another frame.
+const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
-/// MiniSkydive `_detect_cycle` (agent/runtime.py): a repeating action
-/// signature cycle of length 1-3 means the agent is spinning (e.g. saved,
-/// then keeps saving). Returns the cycle length.
-fn detect_cycle(sigs: &[String]) -> Option<usize> {
-    (1..=3)
-        .find(|&len| sigs.len() >= 2 * len && sigs[sigs.len() - len..] == sigs[sigs.len() - 2 * len..sigs.len() - len])
-}
-
-/// Action signature: verb + coarse target, typed text excluded.
-fn action_signature(line: &str) -> String {
-    without_typed_text(line)
-}
-
-/// MiniSkydive visual diff (64x36 grayscale, ratio of changed cells),
-/// adapted to sampled JPEG bytes: identical/near-identical frames are
-/// reused instead of re-uploaded.
-fn frame_diff_ratio(a: &[u8], b: &[u8]) -> f64 {
-    if a == b {
-        return 0.0;
-    }
-    let n = a.len().max(b.len());
-    if n == 0 {
-        return 0.0;
-    }
-    let step = (n / 2304).max(1);
-    let (mut diff, mut total) = (0usize, 0usize);
-    let mut i = 0;
-    while i < n {
-        total += 1;
-        let x = a.get(i).copied().unwrap_or(0) as i32;
-        let y = b.get(i).copied().unwrap_or(0) as i32;
-        if (x - y).abs() >= 15 {
-            diff += 1;
-        }
-        i += step;
-    }
-    diff as f64 / total.max(1) as f64
-}
-
-/// Frame reuse gate (Paint flower 28 Dec: reuse skipped re-upload x100+,
-/// thin ink diff <1.5% blinded the model to its own drawing). Reuse is
-/// only for a truly idle screen: never after executed actions, never in
-/// a drawing task, never when a fresh frame was forced.
-fn frame_reuse_allowed(actions_since_frame: u64, drawing_task: bool, force_fresh: bool, drive_mode: bool) -> bool {
-    // Drive tasks: reuse still fired x13/x14 in the 101s flower run and
-    // starved the brain of post-action frames. Never reuse in Drive.
-    !drive_mode && actions_since_frame == 0 && !drawing_task && !force_fresh
-}
-
-/// No-op lines never enter cycle signatures and never reset streaks
-/// (flower 101s: click/wait/drag/wait loop, wait reset escalation).
-fn is_noop_line(line: &str) -> bool {
-    matches!(
-        lines::parse(line),
-        Ok(lines::Line::Wait { .. } | lines::Line::Move { .. })
-    )
-}
-
-/// Palette sweep: many clicks along one toolbar row at varying x means
-/// the model is hunting colors/tools one click at a time (flower run:
-/// ~40 clicks at y=84). Pick once, then draw.
-fn palette_sweep(clicks: &[(i64, i64)]) -> bool {
-    let Some(&(_, y)) = clicks.last() else { return false };
-    let mut xs: Vec<i64> = clicks
-        .iter()
-        .rev()
-        .take(10)
-        .filter(|(_, cy)| (cy - y).abs() <= 6)
-        .map(|(x, _)| *x)
-        .collect();
-    xs.sort_unstable();
-    xs.dedup();
-    xs.len() >= 6
-}
-
-/// Cycle escalation: 1st refusal feedback, 2nd-3rd force fresh frame +
-/// explicit replan/finish, 4th stop with honest partial instead of
-/// spinning for 100+ commands.
-fn cycle_escalation(streak: u32) -> u8 {
-    match streak {
-        0 | 1 => 0,
-        2 | 3 => 1,
-        _ => 2,
-    }
-}
-
-fn is_drawing_line(line: &str) -> bool {
-    matches!(
-        lines::parse(line),
-        Ok(lines::Line::Drag { .. } | lines::Line::Hold { .. })
-    ) || parse_shape_verb(line).is_some_and(|r| r.is_ok())
+/// Only compare successful pointer actions while the entire masked image
+/// stays identical. A new frame with visible changes resets the history.
+/// Text length, key sequences and toolbar position are not action identities.
+fn repeating_points(history: &[String]) -> bool {
+    (1..=3).any(|n| {
+        let end = history.len();
+        end >= 3 * n && history[end - 3 * n..end - n] == history[end - 2 * n..]
+    })
 }
 
 /// Overlay ink verbs (MiniSkydive prompts.py): zero OS clicks, TTL 2-20s.
@@ -276,85 +154,6 @@ fn is_drawing_line(line: &str) -> bool {
 fn ink_verb(line: &str) -> Option<(&str, &str)> {
     let (verb, rest) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
     matches!(verb, "ellipse" | "circle" | "label" | "caption" | "clear").then_some((verb, rest.trim()))
-}
-
-/// Client shape verbs (MiniSkydive circle/ellipse/stroke, flower4 log:
-/// model looped clicking the ellipse tool). Model emits via note lines:
-/// `note shape ellipse X1 Y1 X2 Y2`, `note shape line ...`,
-/// `note shape rect ...`, `note stroke X1 Y1 X2 Y2 ...` (bare forms too).
-/// Executed client-side as a paced freehand path; no toolbar click.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShapeVerb {
-    pub kind: String,
-    pub points: Vec<(i64, i64)>,
-}
-
-pub fn ellipse_points(x1: i64, y1: i64, x2: i64, y2: i64) -> Vec<(i64, i64)> {
-    let (cx, cy) = ((x1 + x2) as f64 / 2.0, (y1 + y2) as f64 / 2.0);
-    let (rx, ry) = (
-        ((x2 - x1) as f64 / 2.0).abs().max(1.0),
-        ((y2 - y1) as f64 / 2.0).abs().max(1.0),
-    );
-    (0..=48)
-        .map(|i| {
-            let t = i as f64 / 48.0 * std::f64::consts::TAU;
-            ((cx + rx * t.cos()).round() as i64, (cy + ry * t.sin()).round() as i64)
-        })
-        .collect()
-}
-
-pub fn parse_shape_verb(line: &str) -> Option<Result<ShapeVerb, String>> {
-    let t = line.trim().trim_matches('"');
-    let t = t.strip_prefix("note ").unwrap_or(t).trim().trim_matches('"');
-    let mut it = t.split_whitespace();
-    let first = it.next()?;
-    let (kind, rest): (String, Vec<&str>) = match first {
-        "shape" => {
-            let k = it.next()?;
-            (k.to_string(), it.collect())
-        }
-        "stroke" => ("stroke".into(), it.collect()),
-        _ => return None,
-    };
-    if !matches!(kind.as_str(), "ellipse" | "circle" | "line" | "rect" | "stroke") {
-        return Some(Err(format!("bad_command: unknown shape {kind}")));
-    }
-    let nums: Result<Vec<i64>, _> = rest.iter().map(|w| w.trim_matches(',').parse::<i64>()).collect();
-    let nums = match nums {
-        Ok(n) => n,
-        Err(_) => return Some(Err("bad_command: shape coordinates must be integers".into())),
-    };
-    if nums.len() % 2 != 0 || nums.len() < 4 {
-        return Some(Err("bad_command: shape needs X1 Y1 X2 Y2 [more points]".into()));
-    }
-    let pts: Vec<(i64, i64)> = nums.chunks(2).map(|c| (c[0], c[1])).collect();
-    let points = match kind.as_str() {
-        "ellipse" | "circle" => ellipse_points(pts[0].0, pts[0].1, pts[1].0, pts[1].1),
-        "rect" => {
-            let (x1, y1) = pts[0];
-            let (x2, y2) = pts[1];
-            vec![(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)]
-        }
-        _ => pts,
-    };
-    Some(Ok(ShapeVerb { kind, points }))
-}
-
-
-/// Flower checklist order for shape-ack / refusal feedback (flower5 log:
-/// model repeated the stem because nothing told it what was already done).
-pub const FLOWER_PARTS: [&str; 9] = [
-    "stem", "leaf-left", "leaf-right", "petal-top", "petal-upper-left",
-    "petal-upper-right", "petal-lower-left", "petal-lower-right", "center",
-];
-
-pub fn next_part_hint(executed: usize) -> String {
-    match FLOWER_PARTS.get(executed) {
-        Some(part) => format!(
-            "checklist progress {executed}/9 parts executed; NEXT part is {part} — draw it now with DIFFERENT coordinates, do not repeat a previous shape"
-        ),
-        None => "checklist complete 9/9; verify the flower is recognizable in the fresh screenshot and finish".into(),
-    }
 }
 
 const POINTER_REFUSAL_HINT: &str =
@@ -397,7 +196,6 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
-    recoveries: u32,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
@@ -415,13 +213,8 @@ pub struct Client<T: Transport> {
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
     /// GUI review hook for confirm.request (summary, countdown_s) -> approved.
-    /// None: headless policy (deny unless Approve). A denied/timed-out review
-    /// is logged; guidance tells the model to click explicitly instead.
+    /// None: use the headless policy (deny by default).
     confirm_hook: Option<Box<dyn FnMut(&str, f64) -> bool + Send>>,
-    /// Clicking Duyệt/Từ chối is not a takeover: ignore non-Esc user
-    /// input briefly after a confirm decision (Paint flower 28 Dec:
-    /// approve click NACKed cmd6 as interrupted-by-user, task died).
-    confirm_grace_until: Option<Instant>,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -437,24 +230,9 @@ pub struct Client<T: Transport> {
     /// cmd_id -> redacted command line, for full-log descriptions.
     pub cmd_lines: Vec<(String, String)>,
     wrong_process_streak: u32,
-    sig_history: VecDeque<String>,
-    cycle_refusals: u32,
+    points: Vec<String>,
     soft_pause: Arc<AtomicBool>,
     last_frame_jpeg: Vec<u8>,
-    last_frame_at: Option<Instant>,
-    results_at_last_frame: usize,
-    actions_executed: u64,
-    actions_at_last_frame: u64,
-    drawing_task: bool,
-    force_fresh_frame: bool,
-    cycle_streak: u32,
-    cycle_refusals_by_sig: HashMap<String, u32>,
-    drag_executions: HashMap<String, u32>,
-    shapes_executed: Vec<String>,
-    palette_clicks: VecDeque<(i64, i64)>,
-    toolbar_clicks_since_drag: u32,
-    last_cmd_line: String,
-    same_cmd_streak: u32,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
     /// What [`Client::keep_alive`] read and did not act on, oldest first;
@@ -478,7 +256,6 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
-            recoveries: 0,
             guard,
             tables: VecDeque::new(),
             last_table: None,
@@ -490,7 +267,6 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             confirm_hook: None,
-            confirm_grace_until: None,
             clicked: None,
             secure_focus: false,
             last_desktop_focus: None,
@@ -500,24 +276,9 @@ impl<T: Transport> Client<T> {
             results: Vec::new(),
             cmd_lines: Vec::new(),
             wrong_process_streak: 0,
-            sig_history: VecDeque::new(),
-            cycle_refusals: 0,
+            points: Vec::with_capacity(9),
             soft_pause: Arc::new(AtomicBool::new(false)),
             last_frame_jpeg: Vec::new(),
-            last_frame_at: None,
-            results_at_last_frame: 0,
-            actions_executed: 0,
-            actions_at_last_frame: 0,
-            drawing_task: false,
-            force_fresh_frame: false,
-            cycle_streak: 0,
-            cycle_refusals_by_sig: HashMap::new(),
-            drag_executions: HashMap::new(),
-            shapes_executed: Vec::new(),
-            palette_clicks: VecDeque::new(),
-            toolbar_clicks_since_drag: 0,
-            last_cmd_line: String::new(),
-            same_cmd_streak: 0,
             refusals: Vec::new(),
             unread: VecDeque::new(),
         }
@@ -682,28 +443,13 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
-        // Diff-gated frame reuse (MiniSkydive): unchanged screen + no new
-        // action since last frame => brain already has this exact frame;
-        // skip re-upload. Any fresh action forces a real frame.
-        if self.last_frame_jpeg.len() > 65536
-            && frame_reuse_allowed(
-                self.actions_executed - self.actions_at_last_frame,
-                self.drawing_task,
-                self.force_fresh_frame,
-                self.cfg.mode == Mode::Drive,
-            )
-            && self.results.len() == self.results_at_last_frame
-            && self.last_frame_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-            && frame_diff_ratio(&self.last_frame_jpeg, &frame.jpeg) < 0.015
+        // Compressed-byte sampling can hide a caret, digit or thin stroke.
+        // Always deliver the real frame, with fresh focus / element metadata.
+        if frame.jpeg != self.last_frame_jpeg
+            || !self.frames.back().is_some_and(|(_, m)| m.region == plan.region)
         {
-            self.log.push("frame reuse: screen unchanged, skipped re-upload".into());
-            return Ok(false);
+            self.points.clear();
         }
-        self.last_frame_jpeg = frame.jpeg.clone();
-        self.last_frame_at = Some(Instant::now());
-        self.results_at_last_frame = self.results.len();
-        self.actions_at_last_frame = self.actions_executed;
-        self.force_fresh_frame = false;
         // Send genuine foreground focus before the frame can cause the brain
         // to plan. The existing brain safety gate rejects missing/stale focus;
         // it must see an OS-derived report, not a guessed model target.
@@ -747,6 +493,7 @@ impl<T: Transport> Client<T> {
         let size = [frame.width, frame.height];
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+        self.last_frame_jpeg = frame.jpeg;
         let private = plan.keep.is_some();
         let meta = FrameMeta {
             seq,
@@ -779,7 +526,7 @@ impl<T: Transport> Client<T> {
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
+        if self.last_table.as_ref().is_some_and(|(prev, dims)| *prev == elements && *dims == size)
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
@@ -860,20 +607,14 @@ impl<T: Transport> Client<T> {
             BrainEvent::ConfirmRequest(r) => {
                 // Timed review pause: a GUI hook asks the user (approve /
                 // deny / countdown timeout). Headless keeps deny-by-default.
-                // Chess run 28 Dec: auto-deny of "press return (focused
-                // element unknown)" killed the task with no user chance.
-                let auto = self.cfg.auto_confirm_safe && safe_auto_confirm(&r.summary, self.secure_focus);
-                if auto {
-                    self.log
-                        .push(format!("auto-confirm safe action: {}", without_typed_text(&r.summary)));
-                }
-                let approved = !self.stopped
-                    && (auto
-                        || match self.confirm_hook.as_mut() {
-                            Some(hook) => hook(&without_typed_text(&r.summary), r.countdown_s),
-                            None => self.cfg.confirm == ConfirmPolicy::Approve,
-                        });
-                self.confirm_grace_until = Some(Instant::now() + Duration::from_millis(2500));
+                // An unknown target cannot be classified by inspecting the
+                // summary. Review every request, then consume the review
+                // click while idle, without suppressing later takeover.
+                let decision = !self.stopped && match self.confirm_hook.as_mut() {
+                    Some(hook) => hook(&without_typed_text(&r.summary), r.countdown_s),
+                    None => self.cfg.confirm == ConfirmPolicy::Approve,
+                };
+                let approved = decision && self.poll_user()? == Decision::Ignore && !self.stopped;
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -959,208 +700,9 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         self.cmd_lines.push((c.cmd_id.clone(), without_typed_text(&c.line)));
-        // Progress watchdog: identical command repeated = loop, log it so
-        // the full log shows where the task spun (Paint save, 28 Dec).
-        if c.line == self.last_cmd_line {
-            self.same_cmd_streak += 1;
-            if self.same_cmd_streak >= 3 {
-                self.log.push(format!(
-                    "watchdog: same command repeated {}x: {}",
-                    self.same_cmd_streak,
-                    without_typed_text(&c.line)
-                ));
-            }
-        } else {
-            self.last_cmd_line = c.line.clone();
-            self.same_cmd_streak = 1;
-        }
-        if !matches!(lines::parse(&c.line), Ok(lines::Line::Wait { .. })) {
-            self.actions_executed += 1;
-        }
-        if is_drawing_line(&c.line) {
-            self.drawing_task = true;
-        }
-        if is_drawing_line(&c.line) {
-            self.toolbar_clicks_since_drag = 0;
-        }
-        if let Ok(lines::Line::Click { x, y, .. }) = lines::parse(&c.line) {
-            // Toolbar guard (flower3 log: click 960,89 tool loop): after
-            // tool/color picked (2 toolbar clicks), forbid more toolbar
-            // clicks until a canvas drag proves a part was drawn.
-            if y <= 140 {
-                self.toolbar_clicks_since_drag += 1;
-                if self.toolbar_clicks_since_drag > 2 {
-                    self.force_fresh_frame = true;
-                    self.log.push(format!(
-                        "toolbar guard: refusing toolbar click #{} without canvas drag {}",
-                        self.toolbar_clicks_since_drag,
-                        without_typed_text(&c.line)
-                    ));
-                    return CommandResult {
-                        cmd_id: c.cmd_id.clone(),
-                        ok: true,
-                        at: self.now(),
-                        error: None,
-                        observed: Some(
-                            json!({"via":"toolbar-guard","hint":"tool/color already selected; toolbar clicks are blocked until you draw a part on the canvas with a drag at varied coordinates, then verify ink in the fresh screenshot. Checklist: stem, leaves, 5 petals, center — draw the next missing part now"}),
-                        ),
-                    };
-                }
-            }
-            self.palette_clicks.push_back((x, y));
-            while self.palette_clicks.len() > 12 {
-                self.palette_clicks.pop_front();
-            }
-            let clicks: Vec<(i64, i64)> = self.palette_clicks.iter().copied().collect();
-            if palette_sweep(&clicks) {
-                self.palette_clicks.clear();
-                self.force_fresh_frame = true;
-                self.log.push(format!(
-                    "palette sweep: refusing row-hunting click {}",
-                    without_typed_text(&c.line)
-                ));
-                return CommandResult {
-                    cmd_id: c.cmd_id.clone(),
-                    ok: true,
-                    at: self.now(),
-                    error: None,
-                    observed: Some(json!({
-                        "via": "palette-sweep",
-                        "hint": "you are clicking along the toolbar/palette row repeatedly; pick the color/tool ONCE from the fresh screenshot, then draw on the canvas; do not sweep the palette",
-                    })),
-                };
-            }
-        }
-        // Cycle detection length 1-3 (MiniSkydive): ABAB spinning is a
-        // loop even when no single command repeats 4x consecutively.
-        if !is_noop_line(&c.line) {
-            self.sig_history.push_back(action_signature(&c.line));
-            while self.sig_history.len() > 12 {
-                self.sig_history.pop_front();
-            }
-        }
-        let sigs: Vec<String> = self.sig_history.iter().cloned().collect();
-        if is_drawing_line(&c.line) {
-            let n = self.drag_executions.entry(action_signature(&c.line)).or_insert(0);
-            if *n >= 2 {
-                self.force_fresh_frame = true;
-                self.last_frame_jpeg.clear();
-                self.log.push(format!(
-                    "drag guard: refusing identical drag #{} {}",
-                    *n + 1,
-                    without_typed_text(&c.line)
-                ));
-                return CommandResult {
-                    cmd_id: c.cmd_id.clone(),
-                    ok: true,
-                    at: self.now(),
-                    error: None,
-                    observed: Some(
-                        json!({"via":"drag-guard","hint":format!("identical shape/drag already executed twice; that stroke exists. {}. Coordinates are screenshot FRAME PIXELS, not 0-1000: on a 1920x1080 frame the center is 960,540 (500 is left of center). Worked flower on 1920x1080: stem note shape line 960 860 960 600; petal-top note shape ellipse 900 360 1020 500; center note shape ellipse 920 500 1000 580 — scale proportionally to the actual screenshot size", next_part_hint(self.shapes_executed.len()))}),
-                    ),
-                };
-            }
-            *n += 1;
-        }
-        if self.same_cmd_streak < 4 && !is_noop_line(&c.line) && detect_cycle(&sigs).is_some() {
-            self.cycle_refusals += 1;
-            let key = action_signature(&c.line);
-            let cum = self.cycle_refusals_by_sig.entry(key).or_insert(0);
-            *cum += 1;
-            self.cycle_streak = (*cum).max(self.cycle_streak + 1);
-            let level = cycle_escalation(self.cycle_streak);
-            self.log.push(format!(
-                "cycle breaker: refusing cyclic repeat #{} of {}",
-                self.cycle_streak,
-                without_typed_text(&c.line)
-            ));
-            if level == 2 {
-                self.log
-                    .push("cycle breaker: stopping task with honest partial after repeated cycle".into());
-                return CommandResult {
-                    cmd_id: c.cmd_id.clone(), ok: false, at: self.now(),
-                    error: Some("cycle_breaker: repeated action cycle persisted after replan prompts; stopping with partial progress instead of spinning".into()),
-                    observed: None,
-                };
-            }
-            if level == 1 {
-                self.force_fresh_frame = true;
-                self.last_frame_jpeg.clear();
-            }
-            let state_summary = format!(
-                "STATE SUMMARY: {} commands executed, cycle refusals total {}, recent actions [{}]. Reflector: is the goal visibly achieved in the fresh screenshot? If yes finish; if no, name the missing part and do exactly that next with different coordinates/control.",
-                self.actions_executed,
-                self.cycle_refusals,
-                sigs.iter().rev().take(6).cloned().collect::<Vec<_>>().join(" | ")
-            );
-            let hint_owned;
-            let hint = if level == 1 {
-                hint_owned = format!(
-                    "STOP repeating: a fresh screenshot is forced next. Replan explicitly from it: either the goal is already visibly achieved and you finish now, or you choose a DIFFERENT control/point/strategy. Repeating this cycle again will stop the task with partial progress. {state_summary}"
-                );
-                &hint_owned
-            } else {
-                "your recent actions form a repeating cycle; reflect: verify whether the goal is already achieved and finish if so, otherwise switch strategy/control instead of repeating"
-            };
-            return CommandResult {
-                cmd_id: c.cmd_id.clone(),
-                ok: true,
-                at: self.now(),
-                error: None,
-                observed: Some(json!({ "via": "cycle-breaker", "hint": hint })),
-            };
-        }
-        // cycle_streak cumulative: wait/no-op/other never reset escalation.
-        if self.same_cmd_streak >= 4 {
-            // Loop breaker (Paint save 28 Dec: file saved, agent kept
-            // saving): refuse the repeat as recoverable feedback so the
-            // model verifies the goal state and finishes.
-            self.log.push(format!(
-                "loop breaker: refusing repeat #{} of {}",
-                self.same_cmd_streak,
-                without_typed_text(&c.line)
-            ));
-            self.force_fresh_frame = true;
-            return CommandResult {
-                cmd_id: c.cmd_id.clone(),
-                ok: true,
-                at: self.now(),
-                error: None,
-                observed: Some(json!({
-                    "via": "loop-breaker",
-                    "hint": "you already did this repeatedly; verify whether the goal is already achieved (e.g. dialog closed, title shows filename) and finish if so, otherwise choose a different action",
-                })),
-            };
-        }
-        let outcome = match self.run(c) {
-            Err(error) if recoverable(&error) && self.recoveries < MAX_RECOVERIES => {
-                // One refused command must not kill the whole task: the
-                // brain stops on any ok=false (maintainer runs 28 Dec 2026:
-                // off_target_window, no_frame_mapping). Convert recoverable
-                // refusals to feedback; the next frame shows the unchanged
-                // screen and the model can choose another action. Bounded,
-                // and safety refusals never take this path.
-                self.recoveries += 1;
-                self.log.push(format!(
-                    "recoverable refusal {}/{MAX_RECOVERIES}: {error}",
-                    self.recoveries
-                ));
-                Ok(json!({
-                    "via": "refused-recoverable",
-                    "refused": error,
-                    "hint": "that action did not happen; look at the fresh screenshot and choose a different action or point",
-                }))
-            }
-            other => other,
-        };
-        let mut outcome = outcome;
-        if let Ok(v) = &mut outcome {
-            if self.last_frame_at.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
-                if let Some(o) = v.as_object_mut() {
-                    o.insert("stale_frame_note".into(), json!("post-action frame may be stale; do NOT blindly repeat a toggle/save action, wait and re-check the fresh screenshot"));
-                }
-            }
-        }
+        // A result is a receipt. Freefall v0.3.1 only interprets error
+        // codes on failed commands; observed.hint is not planner feedback.
+        let outcome = self.run(c);
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -1170,20 +712,13 @@ impl<T: Transport> Client<T> {
                 error: None,
                 observed: Some(observed),
             },
-            Err(error) => {
-                self.log.push(format!(
-                    "recovery aborted: {error} (recoveries {}/{MAX_RECOVERIES}, recoverable={})",
-                    self.recoveries,
-                    recoverable(&error)
-                ));
-                CommandResult {
-                    cmd_id: c.cmd_id.clone(),
-                    ok: false,
-                    at,
-                    error: Some(error),
-                    observed: None,
-                }
-            }
+            Err(error) => CommandResult {
+                cmd_id: c.cmd_id.clone(),
+                ok: false,
+                at,
+                error: Some(error),
+                observed: None,
+            },
         }
     }
 
@@ -1191,43 +726,8 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
-        if let Some(shape) = parse_shape_verb(&c.line) {
-            let shape = shape?;
-            let target = self.binding();
-            safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
-            let seq = c.frame_seq.or(c.seq);
-            let mapping = seq
-                .and_then(|q| self.frames.iter().find(|(s, _)| *s == q).map(|(_, m)| *m))
-                .or_else(|| self.frames.back().map(|(_, m)| *m))
-                .ok_or("no_frame_mapping")?;
-            let events = plan::path_events(&mapping, &shape.points)?;
-            if self.cfg.mode == Mode::DryRun {
-                let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
-                return Ok(json!({"via":"dry-run","shape":shape.kind,"planned":planned}));
-            }
-            let via = self.post(&c.cmd_id, &events, target)?;
-            self.toolbar_clicks_since_drag = 0;
-            self.force_fresh_frame = true;
-            self.log.push(format!(
-                "shape: {} {} points executed client-side",
-                shape.kind,
-                shape.points.len()
-            ));
-            let (lx, ly) = *shape.points.last().unwrap();
-            let cursor = mapping.to_global(lx, ly).ok();
-            self.shapes_executed.push(shape.kind.clone());
-            let hint = format!(
-                "executed {} shape at frame-pixel coords (frame {}x{}; center {},{}). Ink should be visible in the fresh screenshot; if not, the brush may be too thin/white — pick a thicker dark brush ONCE, then continue. {}",
-                shape.kind,
-                mapping.frame[0], mapping.frame[1],
-                mapping.frame[0] / 2, mapping.frame[1] / 2,
-                next_part_hint(self.shapes_executed.len())
-            );
-            return Ok(match cursor {
-                Some((x, y)) => json!({"via":via,"shape":shape.kind,"cursor":[x,y],"hint":hint}),
-                None => json!({"via":via,"shape":shape.kind,"hint":hint}),
-            });
-        }
+        // A note is memory only. Native drawing uses gated drag or
+        // hold/move/release commands mapped by the provider.
         if let Some((verb, rest)) = ink_verb(&c.line) {
             // Overlay ink: rendering only, zero OS clicks. Absent ink in
             // the next screenshot is never a reason to retry (capture-
@@ -1257,17 +757,11 @@ impl<T: Transport> Client<T> {
         }
         let mapping = if plan::needs_mapping(&line) {
             let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-            // Chess run 28 Dec: cmd30 died no_frame_mapping after 29 ok —
-            // the named frame had aged out of the retained set. Fall back
-            // to the newest mapping (same display geometry in practice)
-            // instead of failing; recovery covers the rest.
-            let mapping = self
-                .frames
-                .iter()
-                .find(|(s, _)| *s == seq)
-                .map(|(_, m)| *m)
-                .or_else(|| self.frames.back().map(|(_, m)| *m))
-                .ok_or("no_frame_mapping")?;
+            let mapping = self.frames.iter().find(|(s, _)| *s == seq)
+                .map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+            if self.frames.back().is_none_or(|(_, newest)| *newest != mapping) {
+                return Err("no_frame_mapping".into());
+            }
             Some(mapping)
         } else {
             None
@@ -1306,7 +800,24 @@ impl<T: Transport> Client<T> {
         {
             return Err(privacy::SECURE_FIELD.into());
         }
-        let via = self.post(&c.cmd_id, &events, target)?;
+        let point = matches!(line, Line::Click { .. } | Line::Double { .. } | Line::Drag { .. });
+        if point {
+            if self.points.len() == 9 {
+                self.points.remove(0);
+            }
+            self.points.push(c.line.clone());
+            if repeating_points(&self.points) {
+                self.points.pop();
+                return Err("cycle_breaker: repeated pointer actions without a visible change".into());
+            }
+        } else if !matches!(line, Line::Move { .. }) {
+            self.points.clear();
+        }
+        let via = self.post(&c.cmd_id, &events, target).inspect_err(|_| {
+            if point {
+                self.points.pop();
+            }
+        })?;
         // JayFlow integration: report the global point this command acted
         // on so the GUI can animate a synthetic cursor there. Display only;
         // no permission or execution change.
@@ -1577,12 +1088,6 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let escape = matches!(e.kind, crate::safety::UserEventKind::KeyDown { escape: true });
-        if !escape && self.confirm_grace_until.is_some_and(|t| Instant::now() < t) {
-            self.log
-                .push("confirm grace: ignored user input right after confirm decision".into());
-            return Ok(Decision::Ignore);
-        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
@@ -1669,110 +1174,17 @@ mod tests {
     }
 
     #[test]
-    fn only_non_safety_refusals_are_recoverable() {
-        assert!(recoverable("no_frame_mapping"));
-        assert!(recoverable("off_target_window: JayFlow controls are protected"));
-        assert!(recoverable("bad_command: unknown line"));
-        assert!(!recoverable("bad_command: stopped by the user"));
-        assert!(!recoverable("secure_field"));
-        assert!(!recoverable("consent_denied"));
-        assert!(recoverable("unknown_element: #3"));
-        assert!(!recoverable("no_target_app"));
-        assert!(!recoverable("bad_command: interrupted by the user"));
-        assert!(safe_auto_confirm(
-            "press return (the focused element is unknown)",
-            false
-        ));
-        assert!(safe_auto_confirm("press space", false));
-        assert!(!safe_auto_confirm("press return to send message", false));
-        assert!(!safe_auto_confirm("press return (password field)", true));
-        assert!(!safe_auto_confirm("click delete", false));
+    fn point_cycles_require_three_identical_passes() {
+        let repeats = |xs: &[&str]| repeating_points(&xs.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert!(!repeats(&["a", "a"]));
+        assert!(repeats(&["a", "a", "a"]));
+        assert!(repeats(&["a", "b", "a", "b", "a", "b"]));
+        assert!(repeats(&["a", "b", "c", "a", "b", "c", "a", "b", "c"]));
+        assert!(!repeats(&["a", "b", "a", "b", "a", "c"]));
     }
 
     #[test]
-    fn cycle_detection_lengths_1_to_3() {
-        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(detect_cycle(&v(&["click 1 2", "click 1 2"])), Some(1));
-        assert_eq!(
-            detect_cycle(&v(&["click 1 2", "press ctrl+s", "click 1 2", "press ctrl+s"])),
-            Some(2)
-        );
-        assert_eq!(detect_cycle(&v(&["a", "b", "c", "a", "b", "c"])), Some(3));
-        assert_eq!(detect_cycle(&v(&["a", "b", "c", "d"])), None);
-    }
-    #[test]
-    fn flower_loop_guards() {
-        // Frame reuse: never after actions, drawing, or forced fresh.
-        assert!(frame_reuse_allowed(0, false, false, false));
-        assert!(!frame_reuse_allowed(0, false, false, true), "never reuse in Drive");
-        assert!(!frame_reuse_allowed(1, false, false, false));
-        assert!(!frame_reuse_allowed(0, true, false, false));
-        assert!(!frame_reuse_allowed(0, false, true, false));
-        assert!(is_drawing_line("drag 960 410 960 604"));
-        assert!(!is_drawing_line("click 960 540"));
-        // Palette sweep y=84 varying x (flower run).
-        let sweep: Vec<(i64, i64)> = (0..8).map(|i| (864 + i * 35, 84)).collect();
-        assert!(palette_sweep(&sweep));
-        assert!(!palette_sweep(&[(864, 84), (899, 84), (960, 540)]));
-        // Escalation: feedback, replan, stop.
-        assert_eq!(cycle_escalation(1), 0);
-        assert_eq!(cycle_escalation(2), 1);
-        assert_eq!(cycle_escalation(3), 1);
-        assert_eq!(cycle_escalation(4), 2);
-    }
-    #[test]
-    fn flower_101s_log_sequence_cycle() {
-        let seq = [
-            "click 796 88 left",
-            "wait 500",
-            "drag 960 324 960 756",
-            "wait 500",
-            "click 796 88 left",
-            "wait 500",
-            "drag 960 324 960 756",
-            "wait 500",
-        ];
-        let sigs: Vec<String> = seq
-            .iter()
-            .filter(|l| !is_noop_line(l))
-            .map(|l| action_signature(l))
-            .collect();
-        assert_eq!(sigs.len(), 4, "waits excluded from signatures");
-        assert_eq!(detect_cycle(&sigs), Some(2), "click/drag cycle detected despite waits");
-        assert!(is_noop_line("wait 500"));
-        assert!(!is_noop_line("click 796 88 left"));
-        assert_eq!(cycle_escalation(4), 2);
-    }
-    #[test]
-    fn shape_verbs_parse_and_path() {
-        let e = parse_shape_verb("note shape ellipse 900 300 1020 420")
-            .unwrap()
-            .unwrap();
-        assert_eq!(e.kind, "ellipse");
-        assert_eq!(e.points.len(), 49);
-        assert_eq!(e.points.first(), e.points.last(), "ellipse closed");
-        let l = parse_shape_verb("shape line 960 604 960 864").unwrap().unwrap();
-        assert_eq!(l.points, vec![(960, 604), (960, 864)]);
-        let st = parse_shape_verb("note stroke 1 2 3 4 5 6").unwrap().unwrap();
-        assert_eq!(st.points.len(), 3);
-        let r = parse_shape_verb("note shape rect 10 10 50 40").unwrap().unwrap();
-        assert_eq!(r.points.len(), 5);
-        assert!(parse_shape_verb("note PARTS: stem=PENDING").is_none());
-        assert!(parse_shape_verb("click 1 2").is_none());
-        assert!(parse_shape_verb("note shape ellipse 1 2 3").unwrap().is_err());
-        assert!(is_drawing_line("note shape ellipse 900 300 1020 420"));
-        // flower5: checklist feedback + frame-pixel center (not NORM1000)
-        assert!(next_part_hint(0).contains("NEXT part is stem"));
-        assert!(next_part_hint(1).contains("leaf-left"));
-        assert!(next_part_hint(9).contains("complete"));
-        let m = crate::plan::Mapping { region: [0.0, 0.0, 1920.0, 1080.0], frame: [1920, 1080] };
-        assert_eq!(m.to_global(960, 540).unwrap(), (960.5, 540.5));
-        assert!(m.to_global(500, 780).unwrap().0 < 960.0, "500 is left of center");
-    }
-    #[test]
-    fn frame_diff_and_ink_verbs() {
-        assert_eq!(frame_diff_ratio(&[1, 2, 3], &[1, 2, 3]), 0.0);
-        assert!(frame_diff_ratio(&vec![0u8; 4096], &vec![255u8; 4096]) > 0.9);
+    fn ink_verbs_are_overlay_only() {
         assert_eq!(ink_verb("ellipse 500 500 80 40"), Some(("ellipse", "500 500 80 40")));
         assert_eq!(ink_verb("click 1 2"), None);
     }

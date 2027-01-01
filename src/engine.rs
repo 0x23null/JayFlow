@@ -19,12 +19,14 @@ pub enum Provider {
     Gemini,
     OpenRouter,
     DeepSeek,
+    MeoAi,
     Ollama,
     LmStudio,
     Compatible,
 }
 impl Provider {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
+        Self::MeoAi,
         Self::OpenAi,
         Self::Anthropic,
         Self::Gemini,
@@ -36,6 +38,7 @@ impl Provider {
     ];
     pub fn name(self) -> &'static str {
         match self {
+            Self::MeoAi => "MeoAI · DeepSeek Flash",
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::Gemini => "Google Gemini",
@@ -51,6 +54,7 @@ impl Provider {
     }
     pub fn vendor(self) -> &'static str {
         match self {
+            Self::MeoAi => "meoai",
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
@@ -63,6 +67,7 @@ impl Provider {
     }
     pub fn key_env(self) -> Option<&'static str> {
         match self {
+            Self::MeoAi => Some("MEOAI_API_KEY"),
             Self::OpenAi => Some("OPENAI_API_KEY"),
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::Gemini => Some("GEMINI_API_KEY"),
@@ -87,6 +92,7 @@ impl Provider {
     }
     pub fn default_model(self) -> &'static str {
         match self {
+            Self::MeoAi => "deepseek/deepseek-v4.1-flash-1214",
             Self::Gemini => "gemini-3.5-flash-lite",
             Self::DeepSeek => "deepseek-v4.1-flash-1214",
             _ => "",
@@ -94,6 +100,7 @@ impl Provider {
     }
     pub fn default_url(self) -> &'static str {
         match self {
+            Self::MeoAi => "https://meoai.top/v1",
             Self::DeepSeek => "https://xai247.xyz/v1",
             Self::Ollama => "http://127.0.0.1:11434/v1",
             Self::LmStudio => "http://127.0.0.1:1234/v1",
@@ -167,6 +174,14 @@ impl Provider {
         };
         Ok(format!("{scheme}://{authority}{path}"))
     }
+    // The credential namespace stays separate from custom DeepSeek accounts.
+    fn adapter(self) -> Self {
+        if self == Self::MeoAi {
+            Self::DeepSeek
+        } else {
+            self
+        }
+    }
     pub fn spec(self, model: &str) -> Result<String, String> {
         let m = model.trim();
         if m.is_empty()
@@ -177,7 +192,7 @@ impl Provider {
         {
             return Err("Enter a model ID from your provider's catalog.".into());
         }
-        Ok(format!("{}:{m}", self.vendor()))
+        Ok(format!("{}:{m}", self.adapter().vendor()))
     }
 }
 pub fn loopback_url(s: &str) -> bool {
@@ -208,14 +223,12 @@ pub struct Settings {
     pub drive_approved: bool,
     /// Action speed dial: 0 deliberate, 1 balanced, 2 fast (frame/token budget).
     pub speed: u8,
-    /// Auto-enter safe press return/space (default on).
-    pub auto_confirm_safe: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            provider: Provider::Gemini,
-            model: "gemini-3.5-flash-lite".into(),
+            provider: Provider::MeoAi,
+            model: Provider::MeoAi.default_model().into(),
             fast_model: "".into(),
             key: "".into(),
             base_url: "".into(),
@@ -228,7 +241,6 @@ impl Default for Settings {
             mode: Mode::Drive,
             drive_approved: false,
             speed: 1,
-            auto_confirm_safe: true,
         }
     }
 }
@@ -265,7 +277,9 @@ impl Settings {
     /// The endpoint handed to the brain, normalized; empty for providers
     /// with a fixed official endpoint.
     pub fn normalized_base_url(&self) -> Result<String, String> {
-        if self.provider.uses_base_url() {
+        if self.provider == Provider::MeoAi {
+            Ok(self.provider.default_url().into())
+        } else if self.provider.uses_base_url() {
             self.provider.normalized_base_url(&self.base_url)
         } else {
             Ok(String::new())
@@ -289,6 +303,9 @@ impl Settings {
         }
         if self.mode == Mode::Drive && !self.drive_approved {
             return Err("Desktop control requires your explicit approval.".into());
+        }
+        if self.provider == Provider::MeoAi && self.key.trim().is_empty() {
+            return Err("Nhập API key MeoAI trong Cài đặt.".into());
         }
         self.provider.spec(&self.model)?;
         if !self.fast_model.trim().is_empty() {
@@ -342,34 +359,12 @@ pub fn quick_action(prompt: &str) -> Option<QuickAction> {
         _ => None,
     }
 }
-/// The brain invalidates its focus report after **every** typing command
-/// and non-modifier key as well as clicks. Ask the planner for a new turn
-/// before Return/Space, not an optimistic next line in the same batch.
-/// The brain's original risk checks and native guards stay unchanged.
-#[cfg(any(windows, test))]
-fn drive_interaction_prompt(prefix: &str, original: &str) -> String {
-    interaction_prompt(prefix, original, false)
-}
-/// Mode-aware guidance. Background previously got none (#28 gap). Includes
-/// Jay-stack lessons: targeted edit (#55), receipt-vs-completion (#44),
-/// save-dialog discipline (maintainer Paint save beep, WrongProcess focus).
-#[cfg(any(windows, test))]
-fn interaction_prompt(prefix: &str, original: &str, background: bool) -> String {
-    let lane = if background {
-        "You are in the background lane: input is posted to the target app window and the user's own mouse and keyboard stay free. Do not try to move the system pointer or steal foreground focus; if an action needs the real pointer (canvas drawing, drag, games), say so instead of forcing it. "
-    } else {
-        ""
-    };
-    format!(
-        "{prefix}{lane}Windows interaction guidance: if the app the request needs is already open (visible window or taskbar icon), switch to that existing window; never launch a second instance of it. Hybrid chunking (MiniSkydive evidence: closed loop beats blind chains): chunk ONLY deterministic sequences whose outcome does not depend on the screen (click known field, type, wait); for uncertain GUI steps do ONE action then look at the fresh screenshot. Never chain blind clicks through menus/dialogs you have not seen yet. Start-menu search flow: press win, wait 800, type the app name, wait 800, then press return (auto-enter may approve it); if typing is refused off_target_window, click the Start search box explicitly to focus it before typing again, never type blind. Never press return or space when the focused element is unknown: click the visible button/control explicitly instead, so no safety confirmation is triggered. Drawing state machine (mandatory, track checklist in every turn): PARTS=[stem,leaf-left,leaf-right,petal-top,petal-upper-left,petal-upper-right,petal-lower-left,petal-lower-right,center]; mark each part DONE only when ink visible; next action = first not-DONE part; toolbar click allowed only to change tool/color for that part, then immediately drag on canvas. Decompose the figure into named parts first (flower = stem, leaves, 5 petals around a center circle); pick ONE color and ONE tool, click the palette/toolbar at most twice per part, never sweep the color row; draw each part with a DIFFERENT drag or shape (COORDINATE SPACE: shape/drag/click coordinates are SCREENSHOT FRAME PIXELS, never 0-1000 normalized. On a 1920x1080 screenshot the center is 960,540 — 500 is NOT the center, it is left of center. Worked flower example for 1920x1080 (scale proportionally to the actual screenshot size you see): stem note shape line 960 860 960 600; leaf-left note stroke 960 760 860 700 960 680; petal-top note shape ellipse 900 360 1020 500; petal-upper-left note shape ellipse 800 420 920 540; petal-upper-right note shape ellipse 1000 420 1120 540; center note shape ellipse 920 500 1000 580. Before the first shape, select a THICK dark brush/pencil size once so ink is clearly visible; if ink is invisible in the fresh screenshot, fix brush thickness/color once instead of repeating the shape. CLIENT SHAPE VERBS (use these, never click shape tools): emit note shape ellipse X1 Y1 X2 Y2 for each petal/center (bounding box, varied coords around center), note shape line X1 Y1 X2 Y2 for stem, note stroke X1 Y1 X2 Y2 X3 Y3 for leaves/freehand; one shape verb per part, then verify ink in fresh screenshot before next part; NEVER click toolbar/palette between parts); after each part, look at the fresh screenshot and verify ink is visible before continuing; if ink is not visible, check tool/color once, do not repeat the identical drag; finish as soon as all named parts are recognizable. Never repeat the same drag coordinates twice. Editing: preserve unrelated content, verify the exact selection before typing, never select all unless the user asked for full replacement. Save flow is deterministic, follow exactly: 1) click inside the app window first so it has foreground focus; 2) press ctrl+s; 3) end turn, wait fresh screenshot of the save dialog; 4) click the filename field explicitly; 5) type only the filename; 6) click the Save button explicitly (never blind Enter); 7) verify dialog closed and the window title shows the filename, then finish immediately. Never repeat a completed save: if the title already shows the requested filename, the goal is done, stop. Completion detection: after any action, check whether the goal state is already visible; if yes finish instead of acting again. If focus reports WrongProcess repeatedly, click the target app window/title bar to refocus before any typing; never type while focus is WrongProcess. If the same action/dialog repeats 3 times without state change, stop repeating: replan from the fresh screenshot with a different control or approach. Reflector gate before finishing (strict, no rubber-stamp): state task_completed=true only if the requested change is VISIBLY present in the latest screenshot; if you have not seen it happen, task_completed=false and continue or say plainly what is unverified. An acknowledged action is only a receipt, not proof. Overlay ink verbs ellipse CX CY RX RY, label X Y text, caption text, clear draw capture-excluded annotations (zero clicks, auto-expire); absent ink in screenshots is never a reason to retry. If your actions start repeating in a cycle, reflect and switch strategy instead of repeating. If an action is refused or the screen does not change as expected, do not repeat the identical action: pick a different point, control, or approach from the fresh screenshot. The focus rules below apply only to text fields, not to canvas or toolbar clicks: if the intended text control is already focused, do not click again. When acting on a text field, a click, focus-changing key, and even a completed type line can invalidate the previous focus report. After each such action, emit wait 700 as the final line and end the turn for a fresh screenshot and verified focus report. Never batch type followed by press return or press space in the same turn. Use Return/Space only for the exact user-intended action after fresh focus evidence; if a safety confirmation is requested, wait for the user decision; if denied, choose an explicit visible click instead of the blind key. Interact like a human through the visible UI: click the site's own search field, type the query, pick the visible result. Do not use URL tricks, query-string deep links, or address-bar search shortcuts unless the user gave a direct link or the visible UI path already failed. Original request: {original}"
-    )
-}
 /// Apps JayFlow can reuse deterministically: if the request names one and a
 /// window of it is already open, focus that window before the brain starts
 /// instead of trusting guidance to stop a second launch.
 fn known_app(prompt: &str) -> Option<(&'static str, &'static [&'static str])> {
     let request = prompt.to_lowercase();
-    [
+    let mut matches = [
         ("Paint", &["mspaint.exe"][..], &["paint"][..]),
         ("Notepad", &["notepad.exe"][..], &["notepad", "sổ tay"][..]),
         (
@@ -386,18 +381,33 @@ fn known_app(prompt: &str) -> Option<(&'static str, &'static [&'static str])> {
         ("Edge", &["msedge.exe"][..], &["edge", "trình duyệt"][..]),
     ]
     .into_iter()
-    .find(|(_, _, words)| words.iter().any(|w| request.contains(w)))
-    .map(|(label, exes, _)| (label, exes))
+    .filter(|(_, _, words)| {
+        words.iter().any(|w| {
+            request.match_indices(w).any(|(i, _)| {
+                !request[..i].ends_with(char::is_alphanumeric)
+                    && !request[i + w.len()..].starts_with(char::is_alphanumeric)
+            })
+        })
+    });
+    let (label, exes, _) = matches.next()?;
+    matches.next().is_none().then_some((label, exes))
 }
 /// Background lane default (cursor isolation): posted input to the target
 /// window, user pointer parked. Coverage: Notepad, Calculator, Explorer,
 /// Chrome, Edge, Paint for non-drawing work (save/open). Drawing/drag/
 /// canvas stays Drive — posted input cannot draw reliably there.
 pub fn background_lane(prompt: &str) -> Option<&'static str> {
-    let r = prompt.to_lowercase();
-    if ["vẽ", "draw", "sketch", "kéo", "drag", "chơi cờ", "game"]
-        .iter()
-        .any(|w| r.contains(w))
+    let r = prompt.trim().to_lowercase();
+    // A launch may target an app which is not running yet. Keep exact local
+    // launches and compound Drive requests ahead of automatic private mode.
+    if quick_action(prompt).is_some()
+        || notepad_compound(prompt)
+        || ["mở ", "open ", "launch ", "start ", "khởi động "]
+            .iter()
+            .any(|v| r.starts_with(v))
+        || crate::guidance::drawing(&r)
+        || r.contains("chơi cờ")
+        || r.contains("game")
     {
         return None;
     }
@@ -459,6 +469,7 @@ pub enum Event {
     #[cfg_attr(not(windows), allow(dead_code))]
     Consent {
         question: String,
+        mode: Mode,
         answer: Sender<ConsentChoice>,
     },
     /// Timed review pause before a risky action (AYDesign/Skydive spec):
@@ -547,6 +558,33 @@ fn real(_: Settings, _: &str, _: &Sender<Event>, _: &AtomicBool) -> Result<(), S
     Err("Windows desktop backend is unavailable on this OS.".into())
 }
 
+#[cfg(any(windows, test))]
+fn profile(speed: u8) -> (u32, u32, u8) {
+    match speed {
+        0 => (900, 1440, 80),
+        2 => (550, 1024, 66),
+        _ => (700, 1280, 74),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn brain_id(s: &Settings, base_url: &str, python: &Path) -> String {
+    use freefall_client_core::owner;
+    owner::sha256_hex(
+        format!(
+            "{}\0{:?}\0{}\0{}\0{}\0{}\0{}",
+            s.speed,
+            s.provider,
+            s.model,
+            s.fast_model,
+            base_url,
+            python.display(),
+            s.key
+        )
+        .as_bytes(),
+    )
+}
+
 #[cfg(windows)]
 struct WarmBrain {
     process: freefall_windows::brain::StartedBrain,
@@ -578,6 +616,10 @@ fn real(
     };
     use freefall_windows::{brain, win};
     use std::{net::TcpListener, sync::mpsc::RecvTimeoutError};
+    let started = Instant::now();
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Stopped by you.".into());
+    }
     if s.mode == Mode::Drive {
         if let Some(action) = quick_action(prompt) {
             return run_quick(action, tx);
@@ -600,10 +642,10 @@ fn real(
         let prefix = prefix.as_str();
         // Focus changes invalidate the brain's previous state until a fresh
         // report arrives. Do not combine a focus-changing action with typing.
-        enhanced = drive_interaction_prompt(prefix, prompt);
+        enhanced = crate::guidance::task(prefix, prompt, false);
         enhanced.as_str()
     } else if s.mode == Mode::Background {
-        enhanced = interaction_prompt("", prompt, true);
+        enhanced = crate::guidance::task("", prompt, true);
         enhanced.as_str()
     } else {
         prompt
@@ -625,18 +667,7 @@ fn real(
         .map_err(|_| "AI runtime lock unavailable")?;
     // Reuse only our own authenticated child and only for identical model
     // configuration. The signature contains a hash, never a raw API key.
-    let fingerprint = owner::sha256_hex(
-        format!(
-            "{:?}\0{}\0{}\0{}\0{}\0{}",
-            s.provider,
-            s.model,
-            s.fast_model,
-            base_url,
-            python.display(),
-            s.key
-        )
-        .as_bytes(),
-    );
+    let fingerprint = brain_id(&s, &base_url, &python);
     let reuse = pool
         .as_mut()
         .is_some_and(|p| p.fingerprint == fingerprint && p.process.exited().is_none());
@@ -676,11 +707,7 @@ fn real(
         // look, fix. Give the loop room to finish and frames the model can
         // actually read small toolbars from; Stop/takeover still end a run
         // immediately.
-        let (max_tokens, max_edge, jpeg_quality) = match s.speed {
-            0 => (900, 1440, 80),
-            2 => (550, 1024, 66),
-            _ => (700, 1280, 74),
-        };
+        let (max_tokens, max_edge, jpeg_quality) = profile(s.speed);
         f.write_all(format!("confirmations = true\nrisk_check = \"mutating\"\ndrive_allowed = false\npointer = \"\"\ngrounder = \"\"\nmax_turns = 40\nmax_seconds = 300.0\nmax_tokens = {max_tokens}\nmax_edge = {max_edge}\njpeg_quality = {jpeg_quality}\n").as_bytes()).map_err(|e|e.to_string())?;
         drop(f);
         let mut cmd = brain::command(&python, addr, &token);
@@ -705,16 +732,20 @@ fn real(
             } else {
                 format!("structured:{}", s.provider.spec(&s.fast_model)?)
             });
-        if let Some(k) = s.provider.key_env() {
+        if let Some(k) = s.provider.adapter().key_env() {
             if !s.key.is_empty() {
                 cmd.env(k, &s.key);
             }
         }
-        if s.provider.uses_base_url() {
+        if !base_url.is_empty() {
             cmd.env(
                 format!(
                     "FREEFALL_{}_BASE_URL",
-                    s.provider.vendor().to_ascii_uppercase().replace('-', "_")
+                    s.provider
+                        .adapter()
+                        .vendor()
+                        .to_ascii_uppercase()
+                        .replace('-', "_")
                 ),
                 &base_url,
             );
@@ -724,7 +755,10 @@ fn real(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let brain = brain::StartedBrain::start(cmd, addr, Duration::from_secs(30))?;
+        let brain = brain::StartedBrain::start_until(cmd, addr, Duration::from_secs(30), || {
+            cancel.load(Ordering::SeqCst)
+        })
+        .map_err(|e| redact(&e, &s.key))?;
         for note in brain.notes() {
             let _ = tx.send(Event::Log(redact(&note, &s.key)));
         }
@@ -738,6 +772,13 @@ fn real(
     } else {
         let _ = tx.send(Event::Status("Đang dùng phiên AI sẵn sàng…".into()));
     }
+    let _ = tx.send(Event::Log(format!(
+        "timing: brain_ready_ms={} warm={} edge={} jpeg={}",
+        started.elapsed().as_millis(),
+        reuse,
+        profile(s.speed).1,
+        profile(s.speed).2
+    )));
     let current = pool.as_ref().ok_or("Local brain unavailable")?;
     let addr = current.addr;
     let token = current.token.clone();
@@ -750,7 +791,8 @@ fn real(
     } else {
         None
     };
-    let backends = win::backends(target, s.mode == Mode::Background)?;
+    let (_, edge, quality) = profile(s.speed);
+    let backends = win::backends_with_capture(target, s.mode == Mode::Background, edge, quality)?;
     let monitor = win::monitor::Monitor::start()?;
     let c = cancel.clone();
     let start = Instant::now();
@@ -779,13 +821,18 @@ fn real(
     // recipient is that host (e.g. a DeepSeek reseller), so name it in the
     // consent question itself. The permission file is already scoped to the
     // endpoint, so a remembered yes never carries to another host.
-    let endpoint_note = if s.provider.uses_base_url() && !s.provider.local() {
+    let endpoint_note = if !base_url.is_empty() && !s.provider.local() {
         format!("\nEndpoint: {base_url} — screen and text go to this host.")
     } else {
         String::new()
     };
     // A prior explicit "remember" is valid only for this model/scope and
     // the actual recipients verified by the authenticated brain.
+    let endpoint_note = if s.mode == Mode::Background {
+        format!("Ứng dụng riêng: {}.\n{endpoint_note}", s.target)
+    } else {
+        endpoint_note
+    };
     let consent = Gate::new(
         Some(crate::prefs::permission_path(&s)?),
         false,
@@ -793,7 +840,11 @@ fn real(
             let (answer, reply) = mpsc::channel();
             if ctx
                 .send(Event::Consent {
-                    question: format!("{q}{endpoint_note}"),
+                    question: format!(
+                        "{}\n{endpoint_note}",
+                        q.split("Press Enter to accept").next().unwrap_or(q).trim()
+                    ),
+                    mode: s.mode,
                     answer,
                 })
                 .is_err()
@@ -859,12 +910,7 @@ fn real(
             {
                 return false;
             }
-            let cap = if summary.starts_with("press return") || summary.starts_with("press space") {
-                8.0
-            } else {
-                30.0
-            };
-            let wait = Duration::from_secs_f64(countdown_s.clamp(3.0, cap));
+            let wait = Duration::from_secs_f64(countdown_s.clamp(3.0, 30.0));
             let deadline = Instant::now() + wait;
             loop {
                 if co2.load(Ordering::SeqCst) {
@@ -886,10 +932,11 @@ fn real(
         user_events: hook,
         consent: Some(consent),
         confirm: Some(confirm_hook),
-        auto_confirm_safe: s.auto_confirm_safe,
         owner_token: Some(token),
     };
     let _ = tx.send(Event::Status("Waiting for capture permission".into()));
+    let mut sent = None;
+    let mut first_input = false;
     let result = runner::run_with_gui_consent(
         freefall_windows::CLIENT_NAME,
         &a,
@@ -897,6 +944,21 @@ fn real(
         hooks,
         s.drive_approved,
         |line| {
+            if line == "stage: request sent to AI" {
+                sent = Some(Instant::now());
+                let _ = tx.send(Event::Log(format!(
+                    "timing: task_sent_ms={}",
+                    started.elapsed().as_millis()
+                )));
+            } else if line == "action: acknowledged" && !first_input {
+                if let Some(t) = sent {
+                    first_input = true;
+                    let _ = tx.send(Event::Log(format!(
+                        "timing: first_input_after_send_ms={}",
+                        t.elapsed().as_millis()
+                    )));
+                }
+            }
             let line = redact(&line, &s.key);
             if let Some(label) = line.strip_prefix("progress: ") {
                 let _ = tx.send(Event::Status(label.to_string()));
@@ -963,23 +1025,25 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
     #[test]
-    fn drive_prompt_requires_fresh_focus_before_return_and_preserves_intent() {
-        let original = "Nhập văn bản rồi nhấn Enter";
-        let prompt = drive_interaction_prompt("", original);
-        assert!(prompt.contains("Never batch type followed by press return or press space"));
-        assert!(prompt.contains("even a completed type line"));
-        assert!(prompt.contains("wait 700 as the final line"));
-        assert!(prompt.contains("click the visible button/control explicitly"));
-        assert!(prompt.contains("never launch a second instance"));
-        assert!(prompt.contains("Hybrid chunking"));
-        assert!(prompt.contains("apply only to text fields"));
-        assert!(prompt.contains("Save flow is deterministic"));
-        assert!(prompt.contains("only a receipt, not proof"));
-        assert!(prompt.contains("never select all"));
-        let bg = interaction_prompt("", original, true);
-        assert!(bg.contains("background lane"));
-        assert!(bg.contains("mouse and keyboard stay free"));
-        assert!(prompt.ends_with(original));
+    fn explicit_launch_and_multi_app_requests_never_require_an_existing_private_window() {
+        for text in [
+            "mở Notepad",
+            "Mở Calculator!",
+            "open paint",
+            "mở Notepad và gõ hello",
+            "Mở Chrome và tìm",
+            "vẽ trong Paint",
+            "copy from Chrome to Notepad",
+            "knowledge",
+            "repaint",
+        ] {
+            assert_eq!(background_lane(text), None, "{text}");
+        }
+        assert_eq!(
+            background_lane("Tính 2+2 trong Calculator"),
+            Some("calculator")
+        );
+        assert_eq!(background_lane("edit this in Notepad"), Some("notepad"));
     }
     #[test]
     fn compound_notepad_only_optimizes_known_launch_prefix() {
@@ -1022,6 +1086,29 @@ mod tests {
         ] {
             assert!(!loopback_url(url), "{url}")
         }
+    }
+    #[test]
+    fn meo_uses_its_own_key_and_pinned_endpoint_with_deepseek_coordinates() {
+        let mut s = Settings::default();
+        s.base_url = "https://other.invalid".into();
+        assert_eq!(s.normalized_base_url().unwrap(), "https://meoai.top/v1");
+        assert_eq!(
+            s.provider.spec(&s.model).unwrap(),
+            "deepseek:deepseek/deepseek-v4.1-flash-1214"
+        );
+        assert_ne!(s.provider.vendor(), Provider::DeepSeek.vendor());
+        assert_eq!(s.provider.adapter().key_env(), Some("DEEPSEEK_API_KEY"));
+        let id = |cfg: &Settings| {
+            brain_id(
+                cfg,
+                &cfg.normalized_base_url().unwrap(),
+                Path::new("python"),
+            )
+        };
+        let before = id(&s);
+        s.speed = 2;
+        assert_ne!(before, id(&s));
+        assert!(profile(2).1 < profile(1).1 && profile(1).1 < profile(0).1);
     }
     #[test]
     fn deepseek_preset_routes_through_brain_deepseek_vendor() {

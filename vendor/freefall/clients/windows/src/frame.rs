@@ -56,6 +56,7 @@ impl Bgra {
         Ok(Bgra { width, height, data })
     }
 
+    #[cfg(test)]
     fn px(&self, x: u32, y: u32) -> &[u8] {
         let i = (y as usize * self.width as usize + x as usize) * 4;
         &self.data[i..i + 4]
@@ -244,35 +245,55 @@ pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     resize(src, w, h)
 }
 
+// The horizontal source spans are identical in every row. Compute them
+// once. For desktop downscales up to 2:1 the common boxes use shifts
+// instead of four integer divisions per pixel. Keep the exact box filter.
 fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
     let mut data = vec![0u8; w as usize * h as usize * 4];
-    for y in 0..h {
-        let y0 = y as u64 * src.height as u64 / h as u64;
-        let y1 = ((y as u64 + 1) * src.height as u64 / h as u64).max(y0 + 1);
-        for x in 0..w {
-            let x0 = x as u64 * src.width as u64 / w as u64;
-            let x1 = ((x as u64 + 1) * src.width as u64 / w as u64).max(x0 + 1);
-            let mut acc = [0u64; 4];
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let p = src.px(sx as u32, sy as u32);
+    let stride = src.width as usize * 4;
+    let bounds: Vec<usize> = (0..=w)
+        .map(|x| (x as u64 * src.width as u64 / w as u64) as usize * 4)
+        .collect();
+    for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
+        let y0 = y * src.height as usize / h as usize;
+        let y1 = (y + 1) * src.height as usize / h as usize;
+        let top = &src.data[y0 * stride..y1 * stride];
+        for (px, span) in row.chunks_exact_mut(4).zip(bounds.windows(2)) {
+            let x = span[0];
+            let width = span[1] - x;
+            match (width, y1 - y0) {
+                (4, 1) => px.copy_from_slice(&top[x..x + 4]),
+                (8, 1) | (4, 2) => {
+                    let second = if width == 8 { x + 4 } else { x + stride };
                     for c in 0..4 {
-                        acc[c] += p[c] as u64;
+                        px[c] = ((top[x + c] as u16 + top[second + c] as u16) / 2) as u8;
+                    }
+                }
+                (8, 2) => {
+                    for c in 0..4 {
+                        let i = x + c;
+                        px[c] = ((top[i] as u16 + top[i + 4] as u16
+                            + top[i + stride] as u16 + top[i + stride + 4] as u16) / 4) as u8;
+                    }
+                }
+                _ => {
+                    let mut acc = [0u64; 4];
+                    for line in top.chunks_exact(stride) {
+                        for p in line[x..span[1]].chunks_exact(4) {
+                            for c in 0..4 {
+                                acc[c] += p[c] as u64;
+                            }
+                        }
+                    }
+                    let n = ((width / 4) * (y1 - y0)) as u64;
+                    for c in 0..4 {
+                        px[c] = (acc[c] / n) as u8;
                     }
                 }
             }
-            let n = (y1 - y0) * (x1 - x0);
-            let i = (y as usize * w as usize + x as usize) * 4;
-            for c in 0..4 {
-                data[i + c] = (acc[c] / n) as u8;
-            }
         }
     }
-    Bgra {
-        width: w,
-        height: h,
-        data,
-    }
+    Bgra { width: w, height: h, data }
 }
 
 /// 24-bit BGR rows (GUID_WICPixelFormat24bppBGR), each padded to 4 bytes.
@@ -759,6 +780,31 @@ mod tests {
         assert_eq!((d.width, d.height), (2, 1));
         assert_eq!(d.data[0], 50, "four pixels averaged");
         assert_eq!(downscale(b.clone(), 1920), b, "small frames untouched");
+    }
+
+    #[test]
+    fn optimized_resize_matches_every_channel_of_box_average() {
+        let src = Bgra { width: 17, height: 13, data: (0..17*13*4).map(|v| (v * 79 + 7) as u8).collect() };
+        for w in 1..=src.width {
+            for h in 1..=src.height {
+                let out = resize(src.clone(), w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut sum = [0u32; 4];
+                        let mut n = 0;
+                        for j in y * src.height / h..(y + 1) * src.height / h {
+                            for i in x * src.width / w..(x + 1) * src.width / w {
+                                for (s, value) in sum.iter_mut().zip(src.px(i, j)) {
+                                    *s += *value as u32;
+                                }
+                                n += 1;
+                            }
+                        }
+                        assert_eq!(out.px(x, y), sum.map(|s| (s / n) as u8));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

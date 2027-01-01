@@ -147,7 +147,8 @@ fn runner_distinguishes_a_connection_check_from_an_unfinished_request() {
     // A typed click has no pointer. The brain stops this instant task before it can act.
     args.text = Some("click".into());
     args.seconds = 5;
-    assert_eq!(request(&args).unwrap_err(), "task stopped");
+    let error = request(&args).unwrap_err();
+    assert!(error.starts_with("AI error [instant]:") && error.contains("pointer"), "{error}");
 }
 
 #[test]
@@ -269,7 +270,6 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
         consent: None,
         owner_token: None,
         confirm: None,
-            auto_confirm_safe: false,
         user_events: Box::new(move || {
             polls += 1;
             if polls == 2 { vec![esc(1.0), esc(1.3)] } else { vec![] }

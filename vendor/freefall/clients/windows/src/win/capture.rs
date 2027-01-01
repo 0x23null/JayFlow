@@ -322,6 +322,8 @@ fn monitors() -> Vec<Monitor> {
 pub struct WinCapture {
     d3d: D3d,
     jpeg: Jpeg,
+    max_edge: u32,
+    quality: f32,
     monitors: Vec<Monitor>,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
@@ -348,6 +350,8 @@ impl WinCapture {
         Ok(WinCapture {
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
+            max_edge: frame::MAX_EDGE,
+            quality: super::jpeg::QUALITY,
             monitors,
             streams: HashMap::new(),
             target,
@@ -405,10 +409,16 @@ impl WinCapture {
         self.streams.get_mut(&hwnd).unwrap().latest(d3d)
     }
 
+    pub fn with_encoding(mut self, edge: u32, quality: u8) -> Self {
+        self.max_edge = edge.clamp(1, frame::MAX_EDGE);
+        self.quality = quality.clamp(1, 100) as f32 / 100.0;
+        self
+    }
+
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::fit(img, frame::MAX_EDGE);
+        let img = frame::fit(img, self.max_edge);
         Ok(Frame {
-            jpeg: self.jpeg.encode(&img)?,
+            jpeg: self.jpeg.encode_at_quality(&img, self.quality)?,
             width: img.width,
             height: img.height,
             owner,

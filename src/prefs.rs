@@ -18,11 +18,6 @@ struct Preferences {
     target: String,
     #[serde(default = "default_speed")]
     speed: u8,
-    #[serde(default = "default_true")]
-    auto_confirm_safe: bool,
-}
-fn default_true() -> bool {
-    true
 }
 fn default_speed() -> u8 {
     1
@@ -60,7 +55,6 @@ pub fn load() -> (Settings, bool) {
                     s.base_url = p.base_url;
                     s.target = p.target;
                     s.speed = p.speed.min(2);
-                    s.auto_confirm_safe = p.auto_confirm_safe;
                     s.mode = match p.mode.as_str() {
                         "guide" => freefall_client_core::protocol::Mode::Guide,
                         "background" => freefall_client_core::protocol::Mode::Background,
@@ -93,7 +87,6 @@ pub fn save(s: &Settings, top: bool) -> Result<(), String> {
         },
         target: s.target.clone(),
         speed: s.speed,
-        auto_confirm_safe: s.auto_confirm_safe,
     };
     let raw = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
     write_atomic(&dir()?.join("preferences.json"), &raw)?;
@@ -231,7 +224,9 @@ fn permission_fingerprint(settings: &Settings) -> String {
         settings.provider.vendor(),
         settings.model,
         settings.fast_model,
-        settings.base_url,
+        settings
+            .normalized_base_url()
+            .unwrap_or_else(|_| settings.base_url.clone()),
         settings.mode.as_str(),
         scope,
         key
