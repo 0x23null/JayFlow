@@ -1,0 +1,26 @@
+name: Packaged pill acceptance
+on:
+  push:
+    branches: [codex/pill-acceptance]
+    paths: ['.github/workflows/pill-acceptance.yml', 'tools/pill-acceptance.py']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  notepad:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: JayFlow-AIO-windows-x64
+          path: ${{ runner.temp }}/candidate
+          run-id: '53214997473'
+          github-token: ${{ github.token }}
+      - name: Exercise Drive and Stop on the disposable desktop
+        env:
+          JAYFLOW_FRESH_VM: '1'
+        run: python -u tools/pill-acceptance.py "$env:RUNNER_TEMP/candidate/JayFlow-AIO-0.2.5.exe"
