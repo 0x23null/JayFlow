@@ -64,16 +64,20 @@ $env:JAYFLOW_RUNTIME_ZIP = (Resolve-Path .\brain.zip).Path
 $env:JAYFLOW_RUNTIME_SHA256 = "d40ab05e2a97a755a42055c84b4d99db9277c374a3cce2ae9f933520b213e91d"
 if ((Get-FileHash $env:JAYFLOW_RUNTIME_ZIP).Hash -ne $env:JAYFLOW_RUNTIME_SHA256) { throw "Wrong runtime" }
 rustup toolchain install 1.100.1 --profile minimal
-cargo +1.100.1 build --locked --release --features aio
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
+cargo +1.100.1 build --locked --release --features aio --target x86_64-pc-windows-msvc
 if ($LASTEXITCODE) { throw "Build failed" }
-cargo +1.100.1 test --locked --release --features aio -- --test-threads=1
+cargo +1.100.1 test --locked --release --features aio --target x86_64-pc-windows-msvc -- --test-threads=1
 if ($LASTEXITCODE) { throw "AIO checks failed" }
 $exe = "JayFlow-AIO-0.2.5.exe"
-Copy-Item .\target\release\jayflow.exe $exe
+Copy-Item .\target\x86_64-pc-windows-msvc\release\jayflow.exe $exe
 $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash  $exe" | Set-Content "$exe.sha256" -Encoding ascii
 ```
 
+The explicit MSVC target keeps static CRT flags off host build tools.
+The launcher must start without VCRUNTIME140.dll installed. The embedded
+Python interpreter retains its own original runtime DLLs.
 The checksum identifies one built EXE. Compiler, linker, SDK and runner
 updates can change the binary. Keep the source SHA and checksum together.
 The EXE embeds no developer credential. Never include settings, DPAPI

@@ -49,3 +49,7 @@
 ## Gói phát hành và kiểm tra lệnh cục bộ
 - Dựng lại ZIP lần hai, cmp trùng khớp, 2.543 tệp runtime khớp MSI. ZIP của runner Ubuntu có cùng digest. Cập nhật hướng dẫn tiếng Việt, phiên bản và lệnh tái tạo từ đầu. Linux fmt, test, check và core lib/session_fake/spec qua. Windows smoke 53213547342 qua gồm kiểm tra Esc trước khi drain.
 - Mở rộng smoke của EXE trên VM GitHub trống: đo phím tắt, kiểm tra đúng HWND có focus rồi gửi “open notepad”, chỉ xác nhận khi có cửa sổ Notepad mới. Chưa kết luận trước khi workflow chạy.
+
+## Bằng chứng khởi động và phụ thuộc trước giải nén
+- Run 53213343880 tại 8b26935, Windows Server 2025 x64: xác nhận OpenGL không khả dụng, DX12 hoạt động. Thấy cửa sổ sau 719 ms, runtime sẵn sàng sau 3479 ms, CLI nạp được. DPAPI dữ liệu giả qua. Guide qua loopback, dừng ở consent trước khi chụp, lượt nhớ quyền và dùng lại mất 275/114 ms. Đây là hai lượt có reply lập trình sẵn, không phải latency model.
+- Kiểm tra EXE tải về: SHA khớp, PE GUI x64, ZIP nhúng đúng từng byte. Bản thử còn import VCRUNTIME140.dll trước khi có thể giải nén. Chuyển launcher sang CRT tĩnh, giữ nguyên DLL riêng của Python. Chưa phát bản thử đó.
