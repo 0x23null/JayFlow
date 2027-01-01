@@ -27,3 +27,4 @@
 ## Đóng gói 0.2.5
 - Bản sửa tiếp theo tăng patch từ 0.2.4. Đã kiểm tra SHA256SUMS (ghim theo release), MSI và SBOM Freefall 0.3.1. Tách bằng msiextract, không chạy MSI. ZIP cục bộ `d40ab05e2a97a755a42055c84b4d99db9277c374a3cce2ae9f933520b213e91d` gồm brain, giấy phép và SBOM. ZIP cũ không có trên máy này.
 - Thêm quy trình build Windows x64, từ chối biến key cá nhân, kiểm tra AIO, mở chính EXE và nạp CLI từ runtime vừa giải nén. Chưa có kết quả Windows ở mốc này.
+- Đồng bộ hai job theo cùng SHA của nhánh, đặt ZIP trong workspace của job Windows để đường dẫn hợp lệ ngay khi đánh giá cấu hình.
