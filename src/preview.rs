@@ -20,7 +20,7 @@ pub fn render(path: &str) -> io::Result<()> {
         "pill" => (400., 58.),
         "idle" => (760., 58.),
         "running" => (470., 190.),
-        "bubble" => (400., 190.),
+        "bubble" | "retry" => (400., 238.),
         _ => (W as f32, H as f32),
     };
     let input = || egui::RawInput {
@@ -65,6 +65,13 @@ pub fn render(path: &str) -> io::Result<()> {
         });
         app.status = "Đang chờ cấp quyền điều khiển ứng dụng trên màn hình chính".into();
         app.since = Some(std::time::Instant::now());
+    }
+    if variant == "retry" {
+        app.collapsed = true;
+        app.settings.demo = false;
+        app.status = "Không thực hiện được".into();
+        app.answer = "Không thể xác minh cửa sổ ứng dụng riêng. Mở ứng dụng, kiểm tra tên trong Cài đặt rồi thử lại. JayFlow chưa chia sẻ màn hình.".into();
+        app.error = true;
     }
     // A second layout pass settles the scroll region.
     let output = ctx.run(input(), |ctx| app.render(ctx));

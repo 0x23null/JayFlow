@@ -53,3 +53,8 @@
 ## Bằng chứng khởi động và phụ thuộc trước giải nén
 - Run 53213343880 tại 8b26935, Windows Server 2025 x64: xác nhận OpenGL không khả dụng, DX12 hoạt động. Thấy cửa sổ sau 719 ms, runtime sẵn sàng sau 3479 ms, CLI nạp được. DPAPI dữ liệu giả qua. Guide qua loopback, dừng ở consent trước khi chụp, lượt nhớ quyền và dùng lại mất 275/114 ms. Đây là hai lượt có reply lập trình sẵn, không phải latency model.
 - Kiểm tra EXE tải về: SHA khớp, PE GUI x64, ZIP nhúng đúng từng byte. Bản thử còn import VCRUNTIME140.dll trước khi có thể giải nén. Chuyển launcher sang CRT tĩnh, giữ nguyên DLL riêng của Python. Chưa phát bản thử đó.
+
+## Phản hồi khi lỗi và kiểm tra phím tắt
+- Windows Server 2025, 53213922682 (b28a480): EXE mở được, phím tắt mở rộng pill và thấy cửa sổ Notepad mới 128 ms sau Enter. Mốc 1118 ms của phím tắt gồm cả chi phí SendWait, nên tách thời gian gọi và quan sát 5 lần đổi trạng thái. 53214209035 (Linux và Windows) và 53214209024 (native) qua trên d5a73ac.
+- App riêng kiểm tra đúng tiến trình trước khi chuẩn bị AI. Nếu không tìm được, không đổi sang Drive, không đưa tên cửa sổ khác vào thông báo. Cho sửa lệnh sau lỗi hoặc Dừng, không tự chạy lại. Lệnh local báo đã gửi yêu cầu tới Windows, không khẳng định kết quả AI. Tránh trả focus khi lệnh không hợp lệ. Test demo không cần cài runtime vào hồ sơ thật.
+- Linux test, AIO và MSVC cross-check với test qua trước cập nhật preview. Đã xem thẻ phục hồi ở 400 px. Xác minh cuối bằng workflow riêng cùng SHA với bản phát, ghi kết quả và mã băm trong PR #87.

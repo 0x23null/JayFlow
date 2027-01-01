@@ -121,6 +121,7 @@ struct App {
     last_foreground: Option<windows_ui::Foreground>,
     save_status: String,
     run_mode: Mode,
+    local_launch: bool,
     running_prompt: String,
     steer: Vec<String>,
 }
@@ -136,7 +137,7 @@ impl App {
             settings.demo = true;
         }
         let runtime_ready = runtime::detected().is_some();
-        let runtime_rx = if cfg!(windows) && !runtime_ready && runtime::embedded() {
+        let runtime_rx = if cfg!(windows) && !smoke && !runtime_ready && runtime::embedded() {
             let (tx, rx) = mpsc::channel();
             let c = ctx.clone();
             std::thread::spawn(move || {
@@ -186,6 +187,7 @@ impl App {
             last_foreground: windows_ui::external_foreground(),
             save_status: String::new(),
             run_mode: Mode::Drive,
+            local_launch: false,
             running_prompt: String::new(),
             steer: Vec::new(),
         };
@@ -214,7 +216,13 @@ impl App {
         // Selecting "Thao tác" and pressing its explicit action button is
         // followed by the actual-recipient + desktop-control consent screen.
         let mut settings = self.settings.clone();
-        if settings.mode == Mode::Drive {
+        self.local_launch = settings.mode == Mode::Drive
+            && !settings.demo
+            && engine::quick_action(&self.prompt).is_some();
+        if self.local_launch {
+            self.log
+                .push("Mở ứng dụng cục bộ · không gọi AI hoặc chia sẻ màn hình".into());
+        } else if settings.mode == Mode::Drive {
             if let Some(target) = engine::background_lane(&self.prompt) {
                 settings.mode = Mode::Background;
                 settings.target = target.into();
@@ -229,7 +237,12 @@ impl App {
         settings.drive_approved = settings.mode == Mode::Drive;
         self.run_mode = settings.mode;
         self.running_prompt = self.prompt.clone();
-        if settings.drive_approved && !settings.demo && !self.smoke {
+        if settings.drive_approved
+            && !settings.demo
+            && !self.smoke
+            && !self.local_launch
+            && settings.validate(&self.prompt).is_ok()
+        {
             if let Some(previous) = self.last_foreground {
                 windows_ui::restore_foreground(previous);
             }
@@ -451,6 +464,11 @@ impl App {
                         break;
                     }
                     match r {
+                        Ok(()) if self.local_launch => {
+                            self.status = "Đã gửi lệnh mở ứng dụng".into();
+                            self.answer = "Windows đã nhận lệnh. Kiểm tra cửa sổ vừa mở. Không gọi AI hoặc chia sẻ màn hình.".into();
+                            self.error = false;
+                        }
                         Ok(()) => {
                             self.status = completion_label(self.settings.demo).into();
                             self.error = false;
@@ -487,9 +505,10 @@ impl App {
             .collect::<Vec<_>>()
             .join("\n");
         format!(
-            "JayFlow {}\nmode={:?} demo={} error={} stopped={} actions={} duration_ms={}\n{}",
+            "JayFlow {}\nmode={:?} local_launch={} demo={} error={} stopped={} actions={} duration_ms={}\n{}",
             env!("CARGO_PKG_VERSION"),
             self.run_mode,
+            self.local_launch,
             self.settings.demo,
             self.error,
             self.status == CANCELLED_STATUS,
@@ -547,7 +566,11 @@ impl App {
                         PillState::Disconnected => {
                             let label = ui.add(
                                 egui::Label::new(
-                                    Rich::new("Nhập lệnh · thử “mở Notepad”").strong().size(14.),
+                                    Rich::new(if self.settings.mode == Mode::Drive {
+                                        "Nhập lệnh · thử “mở Notepad”"
+                                    } else {
+                                        "Nhập lệnh · cần thiết lập AI"
+                                    }).strong().size(14.),
                                 )
                                 .sense(egui::Sense::click()),
                             );
@@ -901,9 +924,27 @@ impl App {
                             );
                         });
                 }
-                if !self.log.is_empty() {
+                let can_edit = !self.busy()
+                    && (self.error || self.status == CANCELLED_STATUS)
+                    && self.prompt.is_empty()
+                    && !self.running_prompt.is_empty();
+                if !self.log.is_empty() || can_edit {
                     ui.add_space(4.);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if can_edit
+                            && ui
+                                .small_button("Sửa lệnh")
+                                .on_hover_text("Đưa lệnh cũ vào ô nhập để sửa. Không tự chạy lại.")
+                                .clicked()
+                        {
+                            self.prompt.clone_from(&self.running_prompt);
+                            self.collapsed = false;
+                            self.focus_prompt = true;
+                            self.bubble_dismissed = true;
+                        }
+                        if self.log.is_empty() {
+                            return;
+                        }
                         if ui
                             .small_button(if self.details {
                                 "Ẩn chi tiết"

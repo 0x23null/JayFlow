@@ -45,13 +45,20 @@ public static class JayFlowWindow {
         if (!$initial) { throw "Cannot locate JayFlow pill" }
         $prior = @(Get-Process -Name notepad -ErrorAction SilentlyContinue | ForEach-Object Id)
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        [System.Windows.Forms.SendKeys]::SendWait("^+ ")
-        while ([JayFlowWindow]::Width($hwnd) -lt 1.5 * $initial) {
-            if ($timer.Elapsed.TotalSeconds -gt 10) { throw "Shortcut did not expand the pill" }
-            Start-Sleep -Milliseconds 25
+        foreach ($pass in 1..5) {
+            $expand = ($pass % 2 -eq 1)
+            $timer.Restart()
+            [System.Windows.Forms.SendKeys]::SendWait("^+ ")
+            $sendMs = $timer.ElapsedMilliseconds
+            do {
+                $width = [JayFlowWindow]::Width($hwnd)
+                $ready = $width -gt 0 -and (($width -ge 1.5 * $initial) -eq $expand)
+                if ($timer.Elapsed.TotalSeconds -gt 10) { throw "Shortcut did not toggle the pill" }
+                if (!$ready) { Start-Sleep -Milliseconds 10 }
+            } until ($ready)
+            Write-Output "Shortcut pass=$pass expand=$expand send_ms=$sendMs observed_ms=$($timer.ElapsedMilliseconds)"
+            Start-Sleep -Milliseconds 250
         }
-        Write-Output "Shortcut expanded pill by $($timer.ElapsedMilliseconds)ms"
-        Start-Sleep -Milliseconds 250
         foreach ($keys in @("open notepad", "{ENTER}")) {
             if ([JayFlowWindow]::GetForegroundWindow() -ne $hwnd) { throw "JayFlow lost focus" }
             $timer.Restart()

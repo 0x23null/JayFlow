@@ -64,6 +64,26 @@ fn hosted_guide() {
         demo: false,
         ..Settings::default()
     };
+    // A missing private target must not start the brain, prompt for
+    // desktop access, or echo the titles of other windows.
+    let missing = Settings {
+        mode: Mode::Background,
+        target: "jayflow-missing-fixture".into(),
+        ..settings.clone()
+    };
+    let job = launch(missing, "Read the test window".into()).unwrap();
+    loop {
+        match job.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Status(s) if s == "Đang tìm cửa sổ ứng dụng…" => {}
+            Event::Finished(Err(e)) if e.starts_with("Không thể xác minh") && !e.contains('\n') =>
+            {
+                break;
+            }
+            _ => panic!("Missing private window must fail before runtime preparation"),
+        }
+    }
+    assert!(crate::runtime::detected().is_none());
+    println!("Missing Background target refused before extraction");
     let server = std::thread::spawn(move || serve(listener));
     for phase in ["stop", "remember", "reuse"] {
         let start = Instant::now();

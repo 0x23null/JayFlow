@@ -25,7 +25,8 @@ JAYFLOW AIO 0.2.5 — WINDOWS x64 (BETA)
 
 5. Bấm Dừng, hoặc nhấn Esc hai lần trong một giây. Khi JayFlow có focus,
    nhấn Esc một lần cũng dừng. Kiểm tra thao tác đã xảy ra trước khi
-   chạy lại. Sau khi kết thúc, xác minh trực tiếp kết quả trong ứng dụng.
+   chạy lại. Khi gặp lỗi hoặc dừng, bấm Sửa lệnh để sửa yêu cầu cũ mà
+   không tự chạy lại. Tự kiểm tra kết quả trong ứng dụng.
    Chi tiết → Sao chép chẩn đoán chỉ lấy thông tin giai đoạn và số đo.
 
 6. Chưa xác minh toàn bộ tác vụ nhiều bước với AI thật trên Windows 11,
