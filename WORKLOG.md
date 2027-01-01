@@ -33,3 +33,7 @@
 - Cho mở ô lệnh từ pill khi chưa có key. Chỉ lệnh chính xác trong danh sách có thể mở app cục bộ. Lỗi kiểm tra đầu vào giữ nguyên nội dung để sửa. Hiển thị riêng chế độ app riêng.
 - Không ghi prompt, câu trả lời, URL, dữ liệu focus hay log thô ra tệp khi sao chép chẩn đoán. Chỉ giữ mốc đã lọc và số đo. Dừng thắng kết quả đang chờ; nếu worker ngắt kênh, không tự phát lại tác vụ dang dở.
 - Linux: app và kiểm tra phục hồi mới qua. Bản trước thay đổi UI qua test AIO (gồm giải nén, tái dùng, phục hồi), core lib/session_fake/spec qua. Đã sửa tham chiếu workspace chưa hợp lệ ở cấu hình workflow đầu tiên. Cho job đang build chạy đến hết để giữ bằng chứng Windows.
+
+## Khởi động và bố cục
+- Actions 53212582782 build Windows MSVC và test AIO thành công nhưng EXE thoát mã 1 trước khi thấy cửa sổ. Chưa rõ nguyên nhân ở lần này. Giữ Glow mặc định, thử DX12 nếu khởi tạo OpenGL báo lỗi. Thêm chẩn đoán theo loại lỗi đồ họa trên máy ảo, không xuất stderr thô.
+- Renderer Linux cũ kiểm tra cứng số dòng log và sai kích cỡ. Đã tái hiện chữ chồng nút Dừng và Cài đặt, rút gọn nhãn và chuyển trạng thái dài xuống thẻ. Kiểm tra lại ảnh dựng egui ở 400/470/760 px. Chưa phải kiểm tra UI Windows.

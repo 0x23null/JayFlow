@@ -547,7 +547,7 @@ impl App {
                         PillState::Disconnected => {
                             let label = ui.add(
                                 egui::Label::new(
-                                    Rich::new("Nhập lệnh · mở app không cần key").strong().size(14.),
+                                    Rich::new("Nhập lệnh · thử “mở Notepad”").strong().size(14.),
                                 )
                                 .sense(egui::Sense::click()),
                             );
@@ -608,6 +608,10 @@ impl App {
                                             "Đang nghe…"
                                         } else if state == PillState::Paused {
                                             "Đang chờ bạn xác nhận"
+                                        } else if !self.steer.is_empty() {
+                                            "Đang chuyển sang lệnh bổ sung"
+                                        } else if self.status == "Đang dừng…" {
+                                            "Đang dừng…"
                                         } else {
                                             "JayFlow đang làm"
                                         })
@@ -616,24 +620,13 @@ impl App {
                                     );
                                     ui.label(
                                         Rich::new(format!(
-                                            "{} · {}s · {} thao tác · Esc×2 dừng",
-                                            self.status,
+                                            "{}s · {} thao tác · Esc×2 để dừng",
                                             self.since.map(|t| t.elapsed().as_secs()).unwrap_or(0),
                                             self.actions
                                         ))
                                         .size(10.)
                                         .color(MUTED),
                                     );
-                                    if !self.steer.is_empty() {
-                                        ui.label(
-                                            Rich::new(format!(
-                                                "Hàng đợi: {}",
-                                                self.steer.join(" · ")
-                                            ))
-                                            .size(10.)
-                                            .color(MINT),
-                                        );
-                                    }
                                 });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -818,22 +811,20 @@ impl App {
                     } else {
                         MUTED
                     };
-                    ui.label(Rich::new("●").size(9.).color(dot));
-                    ui.label(
-                        Rich::new(&self.status)
-                            .strong()
-                            .size(12.5)
-                            .color(status_tint(&self.status, self.error)),
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(9., 9.), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 3., dot);
+                    ui.add_sized(
+                        [ui.available_width() - 36., 18.],
+                        egui::Label::new(
+                            Rich::new(&self.status)
+                                .strong()
+                                .size(12.5)
+                                .color(status_tint(&self.status, self.error)),
+                        )
+                        .truncate()
+                        .halign(egui::Align::Min),
                     );
-                    if self.busy() {
-                        if let Some(t) = self.since {
-                            ui.label(
-                                Rich::new(format!("{:.0}s", t.elapsed().as_secs_f32()))
-                                    .size(11.)
-                                    .color(MUTED),
-                            );
-                        }
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.busy() && ui.small_button("×").on_hover_text("Ẩn").clicked() {
                             self.bubble_dismissed = true;
@@ -844,12 +835,16 @@ impl App {
                     let left = deadline.saturating_duration_since(Instant::now()).as_secs();
                     ui.add_space(4.);
                     ui.label(
-                        Rich::new(format!(
-                            "Hành động cần duyệt: {summary} — tự từ chối sau {left}s"
-                        ))
-                        .size(13.)
-                        .color(AMBER),
+                        Rich::new(format!("Hành động cần duyệt · tự từ chối sau {left}s"))
+                            .size(13.)
+                            .color(AMBER),
                     );
+                    egui::ScrollArea::vertical()
+                        .id_salt("confirmation_summary")
+                        .max_height(100.)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(summary).wrap());
+                        });
                     ui.horizontal(|ui| {
                         let mut decision = None;
                         if ui
@@ -1251,7 +1246,10 @@ impl App {
                 h += (editor_rows(&self.prompt) - 1) as f32 * 24.;
             }
             if card {
-                h += if self.details { 196. } else { 132. };
+                h += if self.confirm.is_some() { 260. } else { 180. };
+                if self.details {
+                    h += 120.;
+                }
             }
             if self.consent.is_some() || self.mic_question {
                 h = h.max(345.);
@@ -1494,6 +1492,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let native = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title(windows_ui::TITLE)
             .with_inner_size(if smoke { [600., 220.] } else { [400., 58.] })
@@ -1508,11 +1507,37 @@ fn main() -> eframe::Result<()> {
             .with_transparent(true),
         ..Default::default()
     };
-    eframe::run_native(
-        windows_ui::TITLE,
-        native,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, smoke)))),
-    )
+    let run = |options| {
+        eframe::run_native(
+            windows_ui::TITLE,
+            options,
+            Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, smoke)))),
+        )
+    };
+    #[cfg(not(windows))]
+    return run(native);
+    #[cfg(windows)]
+    match run(native.clone()) {
+        // A Windows VM or remote session can expose only legacy OpenGL.
+        // Retry graphics initialization, never an application or job error.
+        Err(
+            eframe::Error::NoGlutinConfigs(..)
+            | eframe::Error::Glutin(_)
+            | eframe::Error::OpenGL(_),
+        ) => {
+            eprintln!("JayFlow: OpenGL unavailable, trying DX12");
+            let mut fallback = native;
+            fallback.renderer = eframe::Renderer::Wgpu;
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) =
+                &mut fallback.wgpu_options.wgpu_setup
+            {
+                setup.instance_descriptor.backends = wgpu::Backends::DX12;
+                setup.trace_path = None;
+            }
+            run(fallback)
+        }
+        result => result,
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,9 @@ $env:LOCALAPPDATA = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid())
 $root = Join-Path $env:LOCALAPPDATA "JayFlow/runtime-$($env:JAYFLOW_RUNTIME_SHA256.Substring(0,16))"
 try {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $app = Start-Process $Exe -PassThru
+    $stderr = Join-Path $env:LOCALAPPDATA "startup.txt"
+    New-Item -ItemType Directory -Path $env:LOCALAPPDATA | Out-Null
+    $app = Start-Process $Exe -PassThru -RedirectStandardError $stderr
     do {
         Start-Sleep -Milliseconds 100
         $app.Refresh()
@@ -25,5 +27,12 @@ try {
     }
 } finally {
     if ($app -and !$app.HasExited) { $app.Kill() }
+    # Report only graphics categories from this fresh, credential-free launch.
+    if (Test-Path $stderr) {
+        $messages = Get-Content $stderr -Raw
+        foreach ($category in "OpenGL unavailable", "Glutin", "Wgpu", "Winit", "OpenGL", "panicked") {
+            if ($messages -match $category) { Write-Output "Startup diagnostic: $category" }
+        }
+    }
     $env:LOCALAPPDATA = $oldData
 }
