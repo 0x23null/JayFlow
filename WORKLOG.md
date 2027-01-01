@@ -37,3 +37,7 @@
 ## Khởi động và bố cục
 - Actions 53212582782 build Windows MSVC và test AIO thành công nhưng EXE thoát mã 1 trước khi thấy cửa sổ. Chưa rõ nguyên nhân ở lần này. Giữ Glow mặc định, thử DX12 nếu khởi tạo OpenGL báo lỗi. Thêm chẩn đoán theo loại lỗi đồ họa trên máy ảo, không xuất stderr thô.
 - Renderer Linux cũ kiểm tra cứng số dòng log và sai kích cỡ. Đã tái hiện chữ chồng nút Dừng và Cài đặt, rút gọn nhãn và chuyển trạng thái dài xuống thẻ. Kiểm tra lại ảnh dựng egui ở 400/470/760 px. Chưa phải kiểm tra UI Windows.
+
+## Kiểm tra tích hợp Windows ngoại tuyến
+- Thêm test chỉ chạy trên Windows VM dùng một lần. Dùng Guide thật, brain AIO và mock LM Studio chỉ tại 127.0.0.1, kiểm tra hình đã đến trong RAM rồi bỏ, không ghi ảnh hay nội dung. Dừng ở bước xin quyền, gửi lại có nhớ quyền và chạy lại với cùng phạm vi. Thử DPAPI bằng dữ liệu giả. Chưa đo model thật.
+- Linux cargo check --locked --target x86_64-pc-windows-msvc --features aio và kiểm tra với --tests đều qua. Đợi chạy native, không dùng cross-check làm bằng chứng chạy.

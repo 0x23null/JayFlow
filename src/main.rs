@@ -1696,3 +1696,6 @@ mod overlay_tests {
         assert_eq!(translate_status("Thinking"), "Đang suy nghĩ…");
     }
 }
+
+#[cfg(all(windows, test, feature = "aio"))]
+mod native_aio_tests;

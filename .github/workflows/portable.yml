@@ -73,9 +73,16 @@ jobs:
           $hash = (Get-FileHash "dist/$exe").Hash.ToLowerInvariant()
           "$hash  $exe" | Tee-Object -FilePath "dist/$exe.sha256"
       - name: Native AIO checks
+        id: aio_checks
         run: cargo +stable test --locked --release --features aio -- --test-threads=1
       - name: Launch the actual EXE and check its embedded Python
         run: ./tools/smoke-portable.ps1 (Get-Item dist/*.exe).FullName
+      - name: Isolated Guide, DPAPI, Stop and warm recovery on loopback
+        if: "!cancelled() && steps.aio_checks.outcome == 'success'"
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
+          $env:JAYFLOW_FRESH_VM = '1'
+          cargo +stable test --locked --release --features aio native_aio_tests::hosted_guide -- --ignored --exact --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: JayFlow-AIO-windows-x64
