@@ -63,3 +63,4 @@
 - Giữ nguyên PR #87 và EXE 0.2.5 từ f41a9ba, artifact 18431497253 (SHA-256 9f591a8db332fa63745df846bb509ed9561fb12a560a789778d3c39622b9f8e9). Tạo nhánh riêng để đo từ bên ngoài, không build lại nếu ứng dụng không đổi.
 - Windows runner không có cách cấp key MeoAI riêng trong một phiên tương tác. Dùng endpoint mô phỏng trên loopback, chỉ dữ liệu giả. Mục tiêu: một lệnh mở Notepad và gõ, đọc lại độc lập, dừng lượt riêng rồi thử lại. Không dùng kết quả này để đánh giá trí tuệ model.
 - Thêm phép đo ngoài ứng dụng trên VM Windows sạch. Kiểm tra hash EXE, runtime, gửi lệnh qua Ctrl+Shift+Space, chỉ cấp quyền một lần, dùng WM_GETTEXT kiểm tra ô Edit trước/sau. Giữ phản hồi ở lượt Dừng để kiểm tra hủy, sau đó dùng cùng tiến trình để thử lại. Chưa có kết quả ở checkpoint này.
+- 53218196810: bộ đo bắt HWND tạm lúc 81 ms, mất cửa sổ này khi khởi tạo đồ họa. Đợi cửa sổ hiện và tìm lại HWND đúng PID sau khi runtime sẵn sàng. Chưa kết luận lỗi ứng dụng.

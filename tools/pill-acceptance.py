@@ -43,6 +43,7 @@ def wait(label, test, seconds=12):
         if value:
             return value
         sleep(.01)
+    log(f"timeout {label} observed_size={size()} focused={u.GetForegroundWindow() == pill}")
     raise RuntimeError("timeout " + label)
 
 
@@ -251,13 +252,21 @@ def main():
         app = subprocess.Popen([exe], cwd=root, env=dict(os.environ, LOCALAPPDATA=str(root)),
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            pill = wait("app", lambda: u.FindWindowW(None, "JayFlow AIO"), 30)
+            # OpenGL probes may create a transient window before DX12 starts.
+            def visible_pill():
+                hwnd = u.FindWindowW(None, "JayFlow AIO")
+                if hwnd and pid(hwnd) == app.pid and u.IsWindowVisible(hwnd):
+                    return hwnd
+
+            pill = wait("visible app", visible_pill, 30)
             check(pid(pill) == app.pid and u.GetDpiForWindow(pill) == 96, "wrong app or DPI")
             log(f"app PID={app.pid} window_ms={ms(t)}")
             verified = root / "JayFlow" / ("runtime-" + RUNTIME[:16]) / ".verified"
             wait("runtime", verified.exists, 90)
             check(verified.read_text().strip() == RUNTIME, "runtime mismatch")
             log(f"runtime_verified_ms={ms(t)}")
+            pill = wait("ready window", visible_pill)
+            check(size() == (400, 58) and u.GetDpiForWindow(pill) == 96, "initial layout")
             runs = []
             for name in ("task", "stop", "recovery"):
                 server.run = Run(name)
@@ -272,6 +281,7 @@ def main():
             check(app.wait(10) == 0, "unclean exit")
             log("clean exit")
         finally:
+            server.shutdown()
             if app.poll() is None:
                 app.kill()
 
