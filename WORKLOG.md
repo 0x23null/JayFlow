@@ -23,3 +23,7 @@
 - Đã fetch và đối chiếu main tại `6ba5bf4682587c94d61c969927ef2eb287207038` (20 tệp của Cris, 0.2.4). Giữ nguyên mốc này làm gốc.
 - GitHub Actions 53210612807 (Linux và Windows) và 53210612829 (native Windows smoke) đều thành công. Smoke kiểm tra chụp màn hình, focus/Unicode, từ chối ô mật khẩu, nhập nền và Esc hai lần trên fixture. Chưa build hoặc chạy EXE AIO trong các job này.
 - Máy mới chạy Linux, không có runtime đã đóng gói. Tiếp theo kiểm tra MSI và SBOM 0.3.1, đóng gói lại theo tools/README-portable.md, kiểm tra khởi động Windows và phục hồi khi dừng. Không dùng key hay dịch vụ AI thật.
+
+## Đóng gói 0.2.5
+- Bản sửa tiếp theo tăng patch từ 0.2.4. Đã kiểm tra SHA256SUMS (ghim theo release), MSI và SBOM Freefall 0.3.1. Tách bằng msiextract, không chạy MSI. ZIP cục bộ `d40ab05e2a97a755a42055c84b4d99db9277c374a3cce2ae9f933520b213e91d` gồm brain, giấy phép và SBOM. ZIP cũ không có trên máy này.
+- Thêm quy trình build Windows x64, từ chối biến key cá nhân, kiểm tra AIO, mở chính EXE và nạp CLI từ runtime vừa giải nén. Chưa có kết quả Windows ở mốc này.
