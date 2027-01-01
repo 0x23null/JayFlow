@@ -546,7 +546,8 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_ESCAPE,
     };
-    let monitor = win::monitor::Monitor::start().unwrap();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let monitor = win::monitor::Monitor::start_with_cancel(Some(cancel.clone())).unwrap();
     let esc = |extra: usize| {
         let key = |flags| INPUT {
             r#type: INPUT_KEYBOARD,
@@ -569,14 +570,18 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     esc(freefall_windows::keys::EXTRA_INFO);
     esc(freefall_windows::keys::EXTRA_INFO);
     std::thread::sleep(Duration::from_millis(200));
+    assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
     let mut a = InputArbiter::new();
     let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
     assert!(!decisions.is_empty(), "the hooks saw nothing");
     assert!(decisions.iter().all(|d| *d == Decision::Ignore), "{decisions:?}");
     // The same keys untagged (as if the user pressed them): Esc twice stops everything.
     esc(0);
+    assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
     esc(0);
     std::thread::sleep(Duration::from_millis(200));
+    // A worker blocked in the consent prompt has not drained yet.
+    assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
     let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
     assert!(decisions.contains(&Decision::KillAll), "{decisions:?}");
 }

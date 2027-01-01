@@ -625,6 +625,9 @@ fn real(
             return run_quick(action, tx);
         }
     }
+    // Keep global double-Esc active during extraction, startup and consent,
+    // before the runner can poll for input.
+    let monitor = win::monitor::Monitor::start_with_cancel(Some(cancel.clone()))?;
     let enhanced;
     let prompt = if s.mode == Mode::Drive {
         let prefix = if notepad_compound(prompt) {
@@ -653,11 +656,11 @@ fn real(
     let base_url = s.normalized_base_url()?;
     let _ = tx.send(Event::Status("Chuẩn bị runtime AI…".into()));
     let python = if crate::runtime::embedded() {
-        crate::runtime::ensure()?
+        crate::runtime::ensure_until(|| cancel.load(Ordering::SeqCst))?
     } else if Path::new(&s.python).is_file() {
         PathBuf::from(&s.python)
     } else {
-        crate::runtime::ensure()?
+        crate::runtime::ensure_until(|| cancel.load(Ordering::SeqCst))?
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("Stopped before capture.".into());
@@ -793,7 +796,6 @@ fn real(
     };
     let (_, edge, quality) = profile(s.speed);
     let backends = win::backends_with_capture(target, s.mode == Mode::Background, edge, quality)?;
-    let monitor = win::monitor::Monitor::start()?;
     let c = cancel.clone();
     let start = Instant::now();
     let mut stopping = false;
@@ -917,7 +919,7 @@ fn real(
                     return false;
                 }
                 match reply.recv_timeout(Duration::from_millis(50)) {
-                    Ok(v) => return v && !co2.load(Ordering::SeqCst),
+                    Ok(v) => return v && Instant::now() < deadline && !co2.load(Ordering::SeqCst),
                     Err(RecvTimeoutError::Timeout) => {
                         if Instant::now() >= deadline {
                             return false;

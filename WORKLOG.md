@@ -41,3 +41,7 @@
 ## Kiểm tra tích hợp Windows ngoại tuyến
 - Thêm test chỉ chạy trên Windows VM dùng một lần. Dùng Guide thật, brain AIO và mock LM Studio chỉ tại 127.0.0.1, kiểm tra hình đã đến trong RAM rồi bỏ, không ghi ảnh hay nội dung. Dừng ở bước xin quyền, gửi lại có nhớ quyền và chạy lại với cùng phạm vi. Thử DPAPI bằng dữ liệu giả. Chưa đo model thật.
 - Linux cargo check --locked --target x86_64-pc-windows-msvc --features aio và kiểm tra với --tests đều qua. Đợi chạy native, không dùng cross-check làm bằng chứng chạy.
+
+## Dừng trước khi có khung hình
+- Trước đây hook chỉ hoạt động sau khi brain sẵn sàng, worker không đọc sự kiện khi đợi câu trả lời. Bản vá nhỏ vendor Windows dùng InputArbiter hiện có để báo KillAll ngay trên hook, vẫn chuyển nguyên sự kiện cho core. Không đổi quy tắc takeover, phân biệt phím của agent và phím người dùng hay giao thức. Test native kiểm tra cờ trước khi drain. Kiểm tra lại thời hạn khi nhận quyết định.
+- Có thể hủy lúc chờ khóa hoặc đang giải nén. Linux AIO đã kiểm tra hủy sau vài mục trong ZIP, dọn staging, cài lại, dùng lại và phục hồi. Cross-check MSVC với --tests qua. Chờ xác minh native.
