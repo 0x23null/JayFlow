@@ -28,3 +28,8 @@
 - Bản sửa tiếp theo tăng patch từ 0.2.4. Đã kiểm tra SHA256SUMS (ghim theo release), MSI và SBOM Freefall 0.3.1. Tách bằng msiextract, không chạy MSI. ZIP cục bộ `d40ab05e2a97a755a42055c84b4d99db9277c374a3cce2ae9f933520b213e91d` gồm brain, giấy phép và SBOM. ZIP cũ không có trên máy này.
 - Thêm quy trình build Windows x64, từ chối biến key cá nhân, kiểm tra AIO, mở chính EXE và nạp CLI từ runtime vừa giải nén. Chưa có kết quả Windows ở mốc này.
 - Đồng bộ hai job theo cùng SHA của nhánh, đặt ZIP trong workspace của job Windows để đường dẫn hợp lệ ngay khi đánh giá cấu hình.
+
+## Luồng lần đầu, chẩn đoán và phục hồi
+- Cho mở ô lệnh từ pill khi chưa có key. Chỉ lệnh chính xác trong danh sách có thể mở app cục bộ. Lỗi kiểm tra đầu vào giữ nguyên nội dung để sửa. Hiển thị riêng chế độ app riêng.
+- Không ghi prompt, câu trả lời, URL, dữ liệu focus hay log thô ra tệp khi sao chép chẩn đoán. Chỉ giữ mốc đã lọc và số đo. Dừng thắng kết quả đang chờ; nếu worker ngắt kênh, không tự phát lại tác vụ dang dở.
+- Linux: app và kiểm tra phục hồi mới qua. Bản trước thay đổi UI qua test AIO (gồm giải nén, tái dùng, phục hồi), core lib/session_fake/spec qua. Đã sửa tham chiếu workspace chưa hợp lệ ở cấu hình workflow đầu tiên. Cho job đang build chạy đến hết để giữ bằng chứng Windows.

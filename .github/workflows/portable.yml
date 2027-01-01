@@ -13,7 +13,7 @@ permissions:
   contents: read
 concurrency:
   group: portable-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   runtime:
     runs-on: ubuntu-24.04
