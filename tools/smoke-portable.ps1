@@ -22,6 +22,52 @@ try {
     Write-Output "First window observed at ${windowMs}ms, runtime ready by $($watch.ElapsedMilliseconds)ms"
     & "$root/brain/python/python.exe" -I -B -m freefall.cli serve --help | Out-Null
     if ($LASTEXITCODE) { throw "Bundled CLI could not load" }
+    # Hosted VM only. Prove that a fresh user can actually launch a local app
+    # through the shipping UI. Never type unless this process has focus.
+    if ($env:RUNNER_ENVIRONMENT -eq "github-hosted") {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class JayFlowWindow {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect { public int Left, Top, Right, Bottom; }
+    public static int Width(IntPtr hwnd) {
+        Rect r;
+        return GetWindowRect(hwnd, out r) ? r.Right - r.Left : 0;
+    }
+}
+'@
+        $hwnd = $app.MainWindowHandle
+        $initial = [JayFlowWindow]::Width($hwnd)
+        if (!$initial) { throw "Cannot locate JayFlow pill" }
+        $prior = @(Get-Process -Name notepad -ErrorAction SilentlyContinue | ForEach-Object Id)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        [System.Windows.Forms.SendKeys]::SendWait("^+ ")
+        while ([JayFlowWindow]::Width($hwnd) -lt 1.5 * $initial) {
+            if ($timer.Elapsed.TotalSeconds -gt 10) { throw "Shortcut did not expand the pill" }
+            Start-Sleep -Milliseconds 25
+        }
+        Write-Output "Shortcut expanded pill by $($timer.ElapsedMilliseconds)ms"
+        Start-Sleep -Milliseconds 250
+        foreach ($keys in @("open notepad", "{ENTER}")) {
+            if ([JayFlowWindow]::GetForegroundWindow() -ne $hwnd) { throw "JayFlow lost focus" }
+            $timer.Restart()
+            [System.Windows.Forms.SendKeys]::SendWait($keys)
+            Start-Sleep -Milliseconds 50
+        }
+        do {
+            $editor = Get-Process -Name notepad -ErrorAction SilentlyContinue |
+                Where-Object { $_.Id -notin $prior -and $_.MainWindowHandle -ne 0 } |
+                Select-Object -First 1
+            if ($timer.Elapsed.TotalSeconds -gt 15) { throw "No new Notepad window" }
+            if (!$editor) { Start-Sleep -Milliseconds 50 }
+        } until ($editor)
+        Write-Output "Keyless local launch: Notepad window observed by $($timer.ElapsedMilliseconds)ms after Enter"
+        [void] $editor.CloseMainWindow()
+    }
     if (!$app.Responding -or !$app.CloseMainWindow() -or !$app.WaitForExit(10000) -or $app.ExitCode) {
         throw "JayFlow did not close cleanly"
     }

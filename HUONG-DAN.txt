@@ -1,30 +1,32 @@
-JAYFLOW AIO 0.2.3 — WINDOWS x64 (BETA)
+JAYFLOW AIO 0.2.5 — WINDOWS x64 (BETA)
 ====================================
-Chỉ cần một EXE. Không cần giải nén ZIP, không cần cài Freefall hay Python.
-Lần mở đầu app tự chuẩn bị runtime trong thư mục riêng của người dùng.
 
-1. Chạy JayFlow AIO. Một viên điều khiển nhỏ xuất hiện ở giữa mép trên
-   màn hình. Bấm để mở ô nhập text, hoặc Ctrl+Shift+Space.
-2. Chọn Thao tác. Thử nhập "mở Notepad" (lệnh Windows trực tiếp).
-3. Tiếp theo nhập "Gõ Xin chào vào Notepad" để test AI thật. Đọc popup
-   hỏi quyền chia sẻ màn hình chính và quyền điều khiển. Chỉ cho phép
-   nếu đúng provider và mục tiêu. Chọn Chỉ lần này hoặc Cho phép & ghi nhớ.
-   Có thể xóa quyền đã lưu trong Cài đặt. Ấn Dừng hoặc Esc hai lần khi cần.
-4. Hướng dẫn = đọc/giải thích mà không click. Nói là tùy chọn:
-   bấm Nói, đồng ý phiên âm qua Gemini, bấm Xong; đọc lại text rồi chạy.
-5. Cài đặt bằng nút Cài đặt; đổi provider, model, API key, chế độ app riêng.
-   Khóa API lưu mã hóa trên Windows. Bản test cá nhân có key bootstrap
-   bên trong EXE, có thể trích xuất nếu chia sẻ. KHÔNG chia sẻ EXE riêng này.
-   Mã nguồn không có key.
-6. Chưa ký số, chưa chạy thực tế trên Windows từ máy Jay. Các tính năng
-   native cần bạn thử, đặc biệt quyền screen capture, chuột, bàn phím, mic.
-   Dùng Notepad với nội dung giả; không mở dữ liệu hoặc mật khẩu cá nhân.
-   Chưa đạt toàn bộ Skydive: chưa có vẽ annotation native, live voice
-   liên tục, chỉnh lệnh giữa tác vụ, đa màn hình và benchmark tốc độ.
+1. Kiểm tra SHA-256 trong PowerShell bằng lệnh
+   Get-FileHash .\JayFlow-AIO-0.2.5.exe -Algorithm SHA256
+   So sánh với mã đi kèm. EXE chưa ký số. Không cần quyền quản trị,
+   cài Freefall, Python hay Rust. Lần đầu mở, app tự chuẩn bị runtime.
 
-Cập nhật 0.2.1: khi tác vụ kết thúc, cửa sổ chụp màn hình được. Nếu lỗi, bấm Sao chép lỗi để lấy chẩn đoán. Kiểm tra nội dung rồi gửi. Bản cập nhật dùng key mã hóa đã lưu trước đó; không nhúng key mới vào EXE.
+2. Bấm dòng chữ trên thanh nhỏ giữa mép trên màn hình hoặc nhấn
+   Ctrl+Shift+Space. Ở chế độ Thao tác, nhập “mở Notepad” rồi nhấn Enter.
+   Lệnh mở ứng dụng có trong danh sách không cần API key hay ảnh màn hình.
 
-Cập nhật 0.2.2: sửa kiểm tra focus khi AI gõ vào ô nhập văn bản Windows; vẫn chặn trường mật khẩu hoặc focus không xác minh được. Chọn Cho phép & ghi nhớ để không phải xác nhận liên tục với cùng phạm vi. Thử lại "Mở Notepad và nhập xin chào".
-Bong bóng phản hồi bên dưới pill hiện trạng thái và lời AI khi làm việc. Bấm Mở để xem chi tiết, Dừng để huỷ, hoặc × để ẩn kết quả.
+3. Để dùng AI, mở Cài đặt AI và chọn nhà cung cấp, model, tốc độ.
+   Bản mới cài mặc định dùng MeoAI qua meoai.top với key riêng.
+   Nếu cần, nhập key trực tiếp trong Cài đặt rồi lưu. Windows mã hóa
+   key bằng DPAPI cho tài khoản hiện tại. Không gửi key qua chat.
+   Bản EXE này không có sẵn key. Các thiết lập đã lưu có thể được dùng lại.
 
-0.2.3: gửi focus thật cho brain, tự trả focus khi cấp quyền, ghi log trạng thái focus. Nếu vẫn lỗi, thử riêng Hướng dẫn, Ứng dụng riêng (Notepad đã mở), rồi Thao tác. Runtime sửa lỗi được dùng lại; không tự xóa dữ liệu cũ.
+4. Đóng tài liệu riêng tư. Chỉ thử với dữ liệu giả. Hướng dẫn chỉ đọc.
+   App riêng cần cửa sổ đã mở. Thao tác có thể chọn App riêng khi tác vụ
+   chỉ dùng một ứng dụng, hoặc điều khiển chuột và bàn phím trên màn hình
+   chính. Kiểm tra đúng nơi nhận và phạm vi trước khi đồng ý.
+   Chọn Chỉ lần này hoặc Cho phép & ghi nhớ. Xóa quyền đã nhớ ở Cài đặt.
+   Từ chối nếu nội dung yêu cầu duyệt không rõ.
+
+5. Bấm Dừng, hoặc nhấn Esc hai lần trong một giây. Khi JayFlow có focus,
+   nhấn Esc một lần cũng dừng. Kiểm tra thao tác đã xảy ra trước khi
+   chạy lại. Sau khi kết thúc, xác minh trực tiếp kết quả trong ứng dụng.
+   Chi tiết → Sao chép chẩn đoán chỉ lấy thông tin giai đoạn và số đo.
+
+6. Chưa xác minh toàn bộ tác vụ nhiều bước với AI thật trên Windows 11,
+   microphone, nhiều màn hình, các mức DPI và độ trễ trên máy của bạn.

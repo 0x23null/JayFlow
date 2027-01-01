@@ -1,6 +1,6 @@
 # Project context for AI agents
 
-**Current baseline:** JayFlow AIO v0.2.3, Windows x64. This document is the
+**Current baseline:** JayFlow AIO v0.2.5, Windows x64. This document is the
 handoff context for humans and agents working in the same repository.
 Maintain it as facts change. Do not include the user's private conversations,
 credentials, account records or private paths.
@@ -47,7 +47,7 @@ Compact egui GUI / global hotkey / optional microphone
   compatible requests; configuration changes restart it.
 - Provider: OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek (custom
   endpoint), Ollama, LM Studio, OpenAI-compatible (custom endpoint).
-  Gemini Flash-Lite is a default, not a dependency of planner architecture.
+  New installs default to MeoAI with a separate DPAPI credential and the DeepSeek adapter.
   A fast-decision model is optional. Do not assume any service/model is
   free or available without checking.
 - Custom endpoints (maintainer-assigned, 27 Dec 2026): DeepSeek and generic
@@ -71,7 +71,7 @@ Compact egui GUI / global hotkey / optional microphone
   GUI verifies actual recipients every real session. User can explicitly
   allow once or remember permission for the same provider/model/credential/
   scope; recipients still must match. Settings can clear permission files.
-  High-risk confirmations are denied. Common explicit allowlisted launch requests
+  Confirmation requests require user review and default to denial on timeout. Common explicit allowlisted launch requests
   use Windows system executables; no arbitrary command shell.
 - Credentials: Windows DPAPI for saved keys, environment for brain child,
   never public credential artifacts or CI secrets. Personal bootstrap
@@ -127,7 +127,7 @@ The 0.2.2 patch adds desktop-focus attestation and a once/remember consent
 choice without weakening secure-field protection. The
 GUI controls capture exclusion only for active sessions.
 
-## Current next task
+## Historical next task after 0.2.3
 The maintainer confirmed v0.2.3 opened Notepad and typed successfully on native Windows. Next,
 repeat after choosing remember and run Guide/Notepad private-app tiers per issue #3; verify no
 new consent prompt appears for unchanged scope. Confirm password/unknown
@@ -211,3 +211,15 @@ old+new cursor rects instead of the full screen every 16ms. Guidance:
 verify end state before done, never repeat an identical refused action.
 Live latency/verification still need maintainer Windows runs; offline
 numbers only.
+
+
+## Stabilization on 2 January 2027 ICT
+
+The 0.2.4 recovery commit 6ba5bf4 supersedes the December tuning notes.
+Keep its short guidance, speed profiles and honest command failures.
+The 0.2.5 changes add keyless local entry, stage-only diagnostic copying,
+a Windows graphics fallback and interruptible startup. The small Windows
+monitor patch mirrors the core kill decision to the cancellation flag while
+the worker is blocked. Original events still go to the session for takeover
+and held-input release. See WORKLOG.md for current evidence and
+tools/README-portable.md for the pinned release inputs.

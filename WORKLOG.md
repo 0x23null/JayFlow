@@ -45,3 +45,7 @@
 ## Dừng trước khi có khung hình
 - Trước đây hook chỉ hoạt động sau khi brain sẵn sàng, worker không đọc sự kiện khi đợi câu trả lời. Bản vá nhỏ vendor Windows dùng InputArbiter hiện có để báo KillAll ngay trên hook, vẫn chuyển nguyên sự kiện cho core. Không đổi quy tắc takeover, phân biệt phím của agent và phím người dùng hay giao thức. Test native kiểm tra cờ trước khi drain. Kiểm tra lại thời hạn khi nhận quyết định.
 - Có thể hủy lúc chờ khóa hoặc đang giải nén. Linux AIO đã kiểm tra hủy sau vài mục trong ZIP, dọn staging, cài lại, dùng lại và phục hồi. Cross-check MSVC với --tests qua. Chờ xác minh native.
+
+## Gói phát hành và kiểm tra lệnh cục bộ
+- Dựng lại ZIP lần hai, cmp trùng khớp, 2.543 tệp runtime khớp MSI. ZIP của runner Ubuntu có cùng digest. Cập nhật hướng dẫn tiếng Việt, phiên bản và lệnh tái tạo từ đầu. Linux fmt, test, check và core lib/session_fake/spec qua. Windows smoke 53213547342 qua gồm kiểm tra Esc trước khi drain.
+- Mở rộng smoke của EXE trên VM GitHub trống: đo phím tắt, kiểm tra đúng HWND có focus rồi gửi “open notepad”, chỉ xác nhận khi có cửa sổ Notepad mới. Chưa kết luận trước khi workflow chạy.
