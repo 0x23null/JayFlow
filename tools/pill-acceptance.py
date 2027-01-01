@@ -87,11 +87,15 @@ def click(expected, x, y):
     left, top, width, height = rect()
     check((width, height) == expected, "unexpected pill state")
     point = w.POINT(left + x, top + y)
+    # A second dialog may open directly under a stationary cursor. Generate
+    # a real mouse move inside the resized window before pressing the button.
+    u.SetCursorPos(point.x - 10, point.y - 3)
+    sleep(.09)
     u.SetCursorPos(point.x, point.y)
     sleep(.2)
     check(size() == expected and u.WindowFromPoint(point) == pill, "button obscured")
     u.mouse_event(2, 0, 0, 0, 0)
-    sleep(.06)
+    sleep(.12)
     u.mouse_event(4, 0, 0, 0, 0)
     return now()
 
@@ -184,6 +188,14 @@ class Run:
         self.allowed = True
         consent = click((760, 345), 219, 240)  # Only once, pinned 100% DPI build
         log("clicked Only once")
+        for _ in range(45):
+            if size() != (760, 345):
+                break
+            sleep(.01)
+        if size() == (760, 345) and not self.calls and not self.failed:
+            log("same consent still open, retrying once")
+            consent = click((760, 345), 219, 240)
+        wait("consent dismissed", lambda: size() != (760, 345), 3)
         if self.name == "stop":
             wait("pending request", self.pending.is_set)
             log(f"held request after_consent_ms={ms(consent)}")
