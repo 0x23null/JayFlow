@@ -58,3 +58,7 @@
 - Windows Server 2025, 53213922682 (b28a480): EXE mở được, phím tắt mở rộng pill và thấy cửa sổ Notepad mới 128 ms sau Enter. Mốc 1118 ms của phím tắt gồm cả chi phí SendWait, nên tách thời gian gọi và quan sát 5 lần đổi trạng thái. 53214209035 (Linux và Windows) và 53214209024 (native) qua trên d5a73ac.
 - App riêng kiểm tra đúng tiến trình trước khi chuẩn bị AI. Nếu không tìm được, không đổi sang Drive, không đưa tên cửa sổ khác vào thông báo. Cho sửa lệnh sau lỗi hoặc Dừng, không tự chạy lại. Lệnh local báo đã gửi yêu cầu tới Windows, không khẳng định kết quả AI. Tránh trả focus khi lệnh không hợp lệ. Test demo không cần cài runtime vào hồ sơ thật.
 - Linux test, AIO và MSVC cross-check với test qua trước cập nhật preview. Đã xem thẻ phục hồi ở 400 px. Xác minh cuối bằng workflow riêng cùng SHA với bản phát, ghi kết quả và mã băm trong PR #87.
+
+## Kiểm tra UX từ pill 02/01/2027 ICT — codex/pill-acceptance
+- Giữ nguyên PR #87 và EXE 0.2.5 từ f41a9ba, artifact 18431497253 (SHA-256 9f591a8db332fa63745df846bb509ed9561fb12a560a789778d3c39622b9f8e9). Tạo nhánh riêng để đo từ bên ngoài, không build lại nếu ứng dụng không đổi.
+- Windows runner không có cách cấp key MeoAI riêng trong một phiên tương tác. Dùng endpoint mô phỏng trên loopback, chỉ dữ liệu giả. Mục tiêu: một lệnh mở Notepad và gõ, đọc lại độc lập, dừng lượt riêng rồi thử lại. Không dùng kết quả này để đánh giá trí tuệ model.
