@@ -18,3 +18,8 @@
 - Đã tái hiện **14/40 test session_fake thất bại trên core cũ**. Bản cũ biến cả lỗi Guide và sai cửa sổ thành thành công, lấy tọa độ ảnh khác thay ảnh hết hạn, đồng nhất các chuỗi gõ cùng độ dài. Runtime MSI bỏ qua observed.hint. Đã trả lỗi thật cho brain, không cho note tạo input, giữ lệnh vẽ chuẩn, bỏ phê duyệt Enter/Space bằng chuỗi và khoảng bỏ qua người dùng 2,5 s. Chỉ kiểm tra lặp tọa độ khi ảnh vẫn như cũ, giữ guard của brain. Gộp chụp sau thao tác trong khoảng 50 ms, duy trì ảnh định kỳ.
 - Thử lại MeoAI thật với ảnh giả 3 nút + lặp xen kẽ cả hai cấu hình. Cũ 6/6 trúng, mới 6/6 trúng. TTFT giây, cũ [3.721,2.346,2.349,2.716,1.764,2.020], mới [1.291,2.072,0.969,1.125,0.970,1.759]. Mỗi lượt 3266 → 1660 token. Dùng phần prompt và provider của MSI, ảnh JPEG giả lập 1920x1080/70 hoặc 1280x720/74 bằng PIL, LineParser đối chiếu vùng nút. Không chạy thao tác OS. Mạng/cache có thể ảnh hưởng.
 - Tiếp theo kiểm tra test và cross-build lần cuối. Mã thử tạm không chứa key ở /workspace/scratch/{trial,paired}.py, không được lưu key vào file hoặc tham số.
+
+## Tiếp quản 02/01/2027 ICT — codex/portable-stabilization
+- Đã fetch và đối chiếu main tại `6ba5bf4682587c94d61c969927ef2eb287207038` (20 tệp của Cris, 0.2.4). Giữ nguyên mốc này làm gốc.
+- GitHub Actions 53210612807 (Linux và Windows) và 53210612829 (native Windows smoke) đều thành công. Smoke kiểm tra chụp màn hình, focus/Unicode, từ chối ô mật khẩu, nhập nền và Esc hai lần trên fixture. Chưa build hoặc chạy EXE AIO trong các job này.
+- Máy mới chạy Linux, không có runtime đã đóng gói. Tiếp theo kiểm tra MSI và SBOM 0.3.1, đóng gói lại theo tools/README-portable.md, kiểm tra khởi động Windows và phục hồi khi dừng. Không dùng key hay dịch vụ AI thật.
