@@ -9,13 +9,14 @@ import json
 import os
 from pathlib import Path
 import secrets
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 from time import perf_counter as now, sleep
 
-EXE_SHA = "9f591a8db332fa63745df846bb509ed9561fb12a560a789778d3c39622b9f8e9"
+EXE_SHA = "49e1625092fd071cc3a653dc7e1bf98801a9197e734615a8b1eb21f55f0c5b3e"
 RUNTIME = "d40ab05e2a97a755a42055c84b4d99db9277c374a3cce2ae9f933520b213e91d"
 u = c.windll.user32
 u.SetProcessDPIAware()
@@ -118,13 +119,25 @@ class Endpoint(BaseHTTPRequestHandler):
             check(self.path == "/v1/chat/completions" and 0 < length < 8 << 20
                   and "Authorization" not in self.headers, "unexpected request")
             body = self.rfile.read(length)
-            check(run.allowed and b"data:image/" in body and run.marker.encode() in body,
+            check(run.allowed and b"data:image/" in body and run.marker in json.dumps(json.loads(body), ensure_ascii=False),
                   "missing consent, frame or task marker")
             del body
             run.calls += 1
             check(run.calls <= 3, "unexpected retry")
             log(f"{run.name} loopback POST {run.calls} with frame and marker")
-            if run.name == "stop":
+            if run.name == "paint":
+                check(u.GetForegroundWindow() == run.paint, "Paint not foreground")
+                if run.calls == 1:
+                    run.lines = paint_pattern(run.paint)
+                    check(sum(read_strokes(run)) == 0, "expected empty canvas")
+                    log("blank Paint patch verified, returning six real drag commands")
+                    reply = "\n".join(f"drag {a} {b} {d} {e}" for (a,b),(d,e) in run.lines)
+                else:
+                    hits = read_strokes(run)
+                    log(f"Paint before done samples={hits}")
+                    check(min(hits) >= 16, "no visible ink before done")
+                    reply = 'done "House drawn"'
+            elif run.name == "stop":
                 run.pending.set()
                 check(run.release.wait(15), "held response timeout")
                 reply = 'done "Held response"'
@@ -156,6 +169,147 @@ class Endpoint(BaseHTTPRequestHandler):
             self.send_error(400)
 
 
+def submit(prompt):
+    t = now()
+    keys(17, 16, 32)
+    wait("shortcut", lambda: size()[0] == 760 and u.GetForegroundWindow() == pill)
+    log(f"focused_pill_ms={ms(t)}")
+    sleep(.25)
+    # Paste the literal Vietnamese request through the focused textbox.
+    kernel = c.windll.kernel32
+    kernel.GlobalAlloc.restype = kernel.GlobalLock.restype = c.c_void_p
+    data = (prompt + "\0").encode("utf-16-le")
+    handle = c.c_void_p(kernel.GlobalAlloc(2, len(data)))
+    ptr = kernel.GlobalLock(handle)
+    check(ptr, "clipboard allocation")
+    c.memmove(ptr, data, len(data))
+    kernel.GlobalUnlock(handle)
+    check(u.OpenClipboard(pill), "clipboard busy")
+    try:
+        check(u.EmptyClipboard() and u.SetClipboardData(13, handle), "paste setup")
+    finally:
+        u.CloseClipboard()
+    check(u.GetForegroundWindow() == pill, "prompt lost focus")
+    keys(17, 86)
+    sleep(.25)
+    check(u.GetForegroundWindow() == pill, "submit lost focus")
+    enter = now()
+    keys(13)
+    return enter
+
+
+def consent(run, enter):
+    wait("Drive consent", lambda: size() == (760, 345), 40)
+    log(f"consent observed enter_ms={ms(enter)}")
+    sleep(.45)
+    check(not run.calls and not run.failed, "unexpected pre-consent request")
+    run.allowed = True
+    grant = click((760, 345), 219, 240)
+    log("clicked Only once")
+    wait("consent dismissed", lambda: size() != (760, 345), 3)
+    return grant
+
+
+def paint_pattern(hwnd):
+    # Require a blank patch inside the actual visible classic Paint view.
+    view = u.FindWindowExW(hwnd, 0, "MSPaintView", None)
+    r = w.RECT()
+    check(view and u.GetWindowRect(view, c.byref(r)), "no Paint view")
+    x, y = max(30, r.left + 60), max(285, r.top + 50)
+    check(x + 160 < min(r.right, 1024) and y + 145 < min(r.bottom, 768), "small view")
+    pts = [(x, y+60), (x+70, y), (x+140, y+60), (x+140, y+135),
+           (x, y+135), (x, y+60), (x+140, y+60)]
+    return list(zip(pts, pts[1:]))
+
+
+def read_strokes(run):
+    # Copy just the test patch into an in-memory DC. Never persist desktop pixels.
+    g = c.windll.gdi32
+    x, y = run.lines[0][0][0] - 5, run.lines[0][1][1] - 5
+    dc = u.GetDC(0)
+    mem = g.CreateCompatibleDC(dc)
+    bmp = g.CreateCompatibleBitmap(dc, 150, 145)
+    prev = g.SelectObject(mem, bmp)
+    try:
+        check(g.BitBlt(mem, 0, 0, 150, 145, dc, x, y, 0x00CC0020), "cannot inspect Paint")
+        hits = []
+        for (a, b), (d, e) in run.lines:
+            n = 0
+            for i in range(1, 20):
+                px, py = round(a+(d-a)*i/20), round(b+(e-b)*i/20)
+                check(pid(u.WindowFromPoint(w.POINT(px, py))) == pid(run.paint), "canvas covered")
+                if any(0 <= g.GetPixel(mem, px-x+dx, py-y+dy) < 0x808080
+                       for dx in (-2,-1,0,1,2) for dy in (-2,-1,0,1,2)):
+                    n += 1
+            hits.append(n)
+        return hits
+    finally:
+        g.SelectObject(mem, prev)
+        g.DeleteObject(bmp)
+        g.DeleteDC(mem)
+        u.ReleaseDC(0, dc)
+
+
+def draw(run):
+    check(not u.FindWindowW("MSPaintApp", None), "unexpected existing Paint")
+    run.marker = "Hãy mở paint và vẽ 1 gì đó"
+    t = submit(run.marker)
+    log("Paint submitted")
+    run.paint = wait("visible Paint", lambda: u.FindWindowW("MSPaintApp", None)
+                     if u.IsWindowVisible(u.FindWindowW("MSPaintApp", None)) else 0)
+    log(f"Paint visible PID={pid(run.paint)} enter_ms={ms(t)}")
+    grant = consent(run, t)
+    wait("first draw request", lambda: run.calls or run.failed)
+    check(not run.failed, "invalid drawing request")
+    log(f"draw request after_consent_ms={ms(grant)}")
+    wait("first ink", lambda: run.failed or (hasattr(run, "lines") and max(read_strokes(run)) >= 8))
+    check(not run.failed, "stroke failure")
+    log(f"first ink enter_ms={ms(t)} after_consent_ms={ms(grant)}")
+    wait("draw result", lambda: size() == (400, 238))
+    log(f"Paint result enter_ms={ms(t)} after_consent_ms={ms(grant)}")
+    sleep(.3)
+    hits = read_strokes(run)
+    log(f"Paint visible house samples per line of 19={hits} posts={run.calls}")
+    check(min(hits) >= 16 and run.calls == 2 and not run.failed, "incomplete drawing")
+    diagnostics(False)
+    # Remove the pointer from the drawing then force Paint to repaint its own content.
+    u.SetCursorPos(10, 10)
+    u.InvalidateRect(run.paint, None, True)
+    sleep(.3)
+    check(min(read_strokes(run)) >= 16, "drawing disappeared")
+    log("Paint PASS retained after repaint")
+
+
+def browse(run):
+    t = submit("mở youtube")
+    log("YouTube submitted")
+    def edge():
+        h = u.GetForegroundWindow()
+        cls = c.create_unicode_buffer(80)
+        u.GetClassNameW(h, cls, 80)
+        return h if cls.value == "Chrome_WidgetWin_1" else 0
+    h = wait("browser window", edge, 25)
+    log(f"browser foreground enter_ms={ms(t)}")
+    title = c.create_unicode_buffer(256)
+    def youtube_title():
+        u.GetWindowTextW(h, title, 256)
+        return "youtube" in title.value.lower()
+    wait("YouTube tab", youtube_title, 35)
+    log(f"YouTube tab title enter_ms={ms(t)}")
+    check(u.GetForegroundWindow() == h and not run.calls and not run.failed, "browser focus")
+    keys(17, 76)
+    sleep(.3)
+    check(u.GetForegroundWindow() == h, "address bar focus")
+    seq = u.GetClipboardSequenceNumber()
+    keys(17, 67)
+    wait("address copied", lambda: u.GetClipboardSequenceNumber() != seq)
+    url = clipboard()
+    check(url.rstrip("/") in ("https://www.youtube.com", "https://youtube.com"), "wrong host")
+    log(f"browser address verified https YouTube root enter_ms={ms(t)} loopback_calls={run.calls}")
+    keys(27)
+    log("YouTube PASS")
+
+
 class Run:
     def __init__(self, name):
         self.name = name
@@ -172,53 +326,27 @@ class Run:
 
     def exercise(self):
         old = notepads()
-        t = now()
-        keys(17, 16, 32)
-        wait("shortcut", lambda: size()[0] == 760 and u.GetForegroundWindow() == pill)
-        log(f"{self.name} shortcut_to_focused_pill_ms={ms(t)}")
-        sleep(.25)
         prompt = "open notepad and type " + self.marker
         if self.name == "review":
             prompt += " then press return"
-        for ch in prompt:
-            check(u.GetForegroundWindow() == pill, "prompt lost focus")
-            keys(ord(ch.upper()))
-            sleep(.015)
-        sleep(.12)
-        check(u.GetForegroundWindow() == pill, "submit lost focus")
-        enter = now()
-        keys(13)
+        enter = submit(prompt)
         log(f"{self.name} Enter marker={self.marker}")
         fresh = wait("new Notepad", lambda: notepads() - old)
         check(len(fresh) == 1, "ambiguous editor")
         self.editor = fresh.pop()
         check(document(self.editor) == "", "expected blank editor")
         log(f"new Notepad PID={pid(self.editor)} Edit blank enter_ms={ms(enter)}")
-        wait("Drive consent", lambda: size() == (760, 345), 40)
-        log(f"consent enter_ms={ms(enter)}")
-        sleep(.45)
-        check(not self.calls and not self.failed, "unexpected pre-consent request")
-        self.allowed = True
-        consent = click((760, 345), 219, 240)  # Only once, pinned 100% DPI build
-        log("clicked Only once")
-        for _ in range(45):
-            if size() != (760, 345):
-                break
-            sleep(.01)
-        if size() == (760, 345) and not self.calls and not self.failed:
-            log("same consent still open, retrying once")
-            consent = click((760, 345), 219, 240)
-        wait("consent dismissed", lambda: size() != (760, 345), 3)
+        grant = consent(self, enter)
         if self.name == "stop":
             wait("pending request", self.pending.is_set)
-            log(f"held request after_consent_ms={ms(consent)}")
+            log(f"held request after_consent_ms={ms(grant)}")
             wait("running", lambda: size() == (470, 238))
             stop = click((470, 238), 423, 27)
             log("clicked Stop")
             wait("cancel card", lambda: size() == (400, 238), 8)
             log(f"result card stop_ms={ms(stop)} reply_still_held=true")
             sleep(.3)
-            verify_stop()
+            diagnostics(True)
             self.release.set()
             sleep(1)
             check(document(self.editor) == "" and self.calls == 1, "unexpected edit or retry")
@@ -227,7 +355,7 @@ class Run:
             wait("exact text", lambda: document(self.editor) == self.marker or self.failed)
             check(not self.failed, "endpoint rejected request")
             log(f"WM_GETTEXT exact={self.marker} enter_ms={ms(enter)} "
-                f"after_consent_ms={ms(consent)} after_type_reply_ms={ms(self.sent)}")
+                f"after_consent_ms={ms(grant)} after_type_reply_ms={ms(self.sent)}")
             if self.name == "review":
                 wait("Return proposed", self.pending.is_set)
                 wait("review visible", lambda: size() == (760, 318))
@@ -239,23 +367,37 @@ class Run:
                 log(f"Return review click foreground_editor={u.GetForegroundWindow() == self.editor} "
                     f"foreground_pill={u.GetForegroundWindow() == pill} elapsed_ms={ms(agreed)}")
             wait("result card", lambda: size() == (400, 238))
-            log(f"result card enter_ms={ms(enter)} after_consent_ms={ms(consent)}")
+            log(f"result card enter_ms={ms(enter)} after_consent_ms={ms(grant)}")
             if self.name == "review":
                 newline = document(self.editor) == self.expected()
                 log(f"Return independently observed={newline} calls={self.calls}")
-                if EXE_SHA.startswith("9f591a8"):
-                    check(document(self.editor) in [self.marker, self.expected()], "unexpected baseline edit")
-                    return
+                sleep(.3)
+                diagnostics(False)
             check(self.calls == (3 if self.name == "review" else 2)
                   and document(self.editor) == self.expected(), "incomplete turn")
         check(not self.failed, "endpoint failure")
         sleep(.4)
 
 
-def verify_stop():
+def diagnostics(stopped):
     seq = u.GetClipboardSequenceNumber()
-    click((400, 238), 232, 159)  # Copy diagnostics, two-line cancellation message
-    wait("cancel diagnostics", lambda: u.GetClipboardSequenceNumber() != seq, 2)
+    # Summary can wrap to a second row in this fixed-size result card.
+    click((400, 238), 208, 159 if stopped else 140)
+    sleep(.4)
+    if not stopped and u.GetClipboardSequenceNumber() == seq:
+        click((400, 238), 208, 159)
+    wait("diagnostics", lambda: u.GetClipboardSequenceNumber() != seq, 2)
+    diag = clipboard()
+    check(diag.startswith("JayFlow 0.2.6") and "error=false" in diag, "invalid diagnostics")
+    if stopped:
+        check("stopped=true actions=0" in diag, "missing cancellation evidence")
+        log("JayFlow diagnostics stopped=true actions=0")
+    for line in diag.splitlines():
+        if re.fullmatch(r"timing: (?:[a-z_]+=(?:[0-9]+|true|false|approved) ?)+", line):
+            log(line)
+
+
+def clipboard():
     kernel = c.windll.kernel32
     u.GetClipboardData.restype = kernel.GlobalLock.restype = c.c_void_p
     check(u.OpenClipboard(0), "clipboard busy")
@@ -264,10 +406,7 @@ def verify_stop():
         ptr = kernel.GlobalLock(handle)
         check(ptr, "no diagnostics")
         try:
-            diag = c.wstring_at(ptr)
-            check(diag.startswith("JayFlow 0.2.5") and "stopped=true actions=0" in diag,
-                  "missing cancellation evidence")
-            log("JayFlow diagnostics stopped=true actions=0")
+            return c.wstring_at(ptr)
         finally:
             kernel.GlobalUnlock(handle)
     finally:
@@ -276,6 +415,7 @@ def verify_stop():
 
 def main():
     global pill
+    check(sys.argv[2] in ("paint","review","stop","youtube"), "bad case")
     check(os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
           and os.getenv("JAYFLOW_FRESH_VM") == "1" and not notepads(), "need fresh VM")
     exe = Path(sys.argv[1]).resolve()
@@ -310,11 +450,16 @@ def main():
             pill = wait("ready window", visible_pill)
             check(size() == (400, 58) and u.GetDpiForWindow(pill) == 96, "initial layout")
             runs = []
-            for name in ("review",):
+            case = sys.argv[2]
+            if case == "paint":
+                server.run = Run("paint")
+                draw(server.run)
+            if case == "youtube":
+                server.run = Run("youtube")
+                browse(server.run)
+            for name in {"review": ["review"], "stop": ["stop", "recovery"]}.get(case, []):
                 server.run = Run(name)
                 server.run.exercise()
-                if EXE_SHA.startswith("9f591a8"):
-                    break
                 runs.append(server.run)
                 check(app.poll() is None and pid(pill) == app.pid, "app exited")
                 for run in runs:

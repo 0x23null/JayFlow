@@ -8,6 +8,10 @@ permissions:
   contents: read
 jobs:
   desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [paint, review, stop, youtube]
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
@@ -18,9 +22,9 @@ jobs:
         with:
           name: JayFlow-AIO-windows-x64
           path: ${{ runner.temp }}/candidate
-          run-id: '53214997473'
+          run-id: '53309165253'
           github-token: ${{ github.token }}
-      - name: Exercise Drive review on the disposable desktop
+      - name: Exercise the packaged pill on the disposable desktop
         env:
           JAYFLOW_FRESH_VM: '1'
-        run: python -u tools/pill-acceptance.py "$env:RUNNER_TEMP/candidate/JayFlow-AIO-0.2.5.exe"
+        run: python -u tools/pill-acceptance.py "$env:RUNNER_TEMP/candidate/JayFlow-AIO-0.2.6.exe" "${{ matrix.case }}"
