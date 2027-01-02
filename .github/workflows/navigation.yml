@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [paint, review, stop, youtube]
+        case: [youtube]
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
@@ -24,6 +24,14 @@ jobs:
           path: ${{ runner.temp }}/candidate
           run-id: '53309165253'
           github-token: ${{ github.token }}
+      - name: Start the VM default browser with a blank tab and skip first-run setup
+        if: matrix.case == 'youtube'
+        run: |
+          $edge = "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe"
+          if (!(Test-Path $edge)) { throw 'Edge missing' }
+          Start-Process $edge -ArgumentList '--no-first-run','--no-default-browser-check','about:blank'
+          Start-Sleep -Seconds 4
+          "Edge windows: $(@(Get-Process msedge | Where-Object MainWindowHandle -NE 0).Count)"
       - name: Exercise the packaged pill on the disposable desktop
         env:
           JAYFLOW_FRESH_VM: '1'

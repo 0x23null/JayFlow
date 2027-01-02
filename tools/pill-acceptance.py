@@ -281,6 +281,8 @@ def draw(run):
 
 
 def browse(run):
+    browser = u.FindWindowW("Chrome_WidgetWin_1", None)
+    log(f"browser present before prompt={bool(browser)}")
     t = submit("mở youtube")
     log("YouTube submitted")
     def edge():
@@ -290,6 +292,11 @@ def browse(run):
         return h if cls.value == "Chrome_WidgetWin_1" else 0
     h = wait("browser window", edge, 25)
     log(f"browser foreground enter_ms={ms(t)}")
+    def title_category(hwnd):
+        value = c.create_unicode_buffer(256)
+        u.GetWindowTextW(hwnd, value, 256)
+        return [v for v in ("youtube","edge","welcome","set up","new tab","error","first run","security","blank","profile","sign in","browser")
+                if v in value.value.lower()]
     title = c.create_unicode_buffer(256)
     def youtube_title():
         h = 0
@@ -304,6 +311,15 @@ def browse(run):
     until = now() + 12
     while not youtube_title() and now() < until:
         sleep(.05)
+    w0 = 0
+    while True:
+        w0 = u.FindWindowExW(0, w0, "Chrome_WidgetWin_1", None)
+        if not w0:
+            break
+        if u.IsWindowVisible(w0):
+            r = w.RECT()
+            u.GetWindowRect(w0, c.byref(r))
+            log(f"browser PID={pid(w0)} active={w0==edge()} width={r.right-r.left} categories={title_category(w0)}")
     h = youtube_title() or edge()
     check(h, "browser lost")
     u.GetWindowTextW(h, title, 256)
