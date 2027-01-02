@@ -1,0 +1,27 @@
+name: Windows navigation acceptance
+on:
+  push:
+    branches: [codex/navigation-recovery]
+    paths: ['.github/workflows/navigation.yml', 'tools/navigation.py']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  desktop:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Check Windows desktop capabilities
+        run: |
+          "Paint available: $(Test-Path $env:SystemRoot/System32/mspaint.exe)"
+          "Paint package: $([bool](Get-AppxPackage *paint*))"
+          "HTTPS handler: $((Get-ItemProperty 'HKCU:/Software/Microsoft/Windows/Shell/Associations/UrlAssociations/https/UserChoice' -EA Ignore).ProgId)"
+          Add-Type -AssemblyName System.Windows.Forms
+          [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          if (Test-Path $env:SystemRoot/System32/mspaint.exe) {
+            $p = Start-Process "$env:SystemRoot/System32/mspaint.exe" -PassThru
+            Start-Sleep 2
+            $p.Refresh()
+            "Paint visible: $($p.MainWindowHandle -ne 0)"
+            python -c "import ctypes as c; u=c.windll.user32; w=u.FindWindowW('MSPaintApp', None); print('classic Paint:',bool(w),'canvas:',bool(u.FindWindowExW(w,0,'MSPaintView',None)))"
+          }

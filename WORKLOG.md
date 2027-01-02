@@ -76,3 +76,4 @@
 ## 02/01/2027 ICT — codex/navigation-recovery
 - Bắt đầu từ 2b99fb3, kế thừa EXE f41a9ba (kiểm lại SHA-256 9f591a8db332fa63745df846bb509ed9561fb12a560a789778d3c39622b9f8e9). Giữ nguyên PR #87 và main 6ba5bf4.
 - MeoAI thực trên máy người dùng: Paint dừng sau hai thao tác (35731 ms), YouTube bốn thao tác rồi bị từ chối (20285 ms). Chưa đủ log để kết luận lỗi mạng hoặc phím Enter. Kiểm tra đường duyệt, focus, thời gian và kết quả thực trên desktop trước khi phát bản mới.
+- Xác định phạm vi kiểm tra trên runner Windows: cần Paint có cửa sổ thực và trình duyệt HTTPS để đo kết quả hai lệnh. Chạy bước kiểm tra môi trường trước khi chọn phương pháp đọc lại.
