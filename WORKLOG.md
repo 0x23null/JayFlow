@@ -94,3 +94,4 @@
 - “mở youtube”: kiểm tiêu đề và địa chỉ HTTPS đúng sau 815 ms (Edge mở sẵn), 1920 ms (chưa chạy Edge, ẩn onboarding bằng chính sách VM). Không gọi AI. Không tự xử lý onboarding của người dùng.
 - Duyệt 839 ms trong 940 ms dispatch, header loopback 7 ms. Notepad giữ focus, WM_GETTEXT có CRLF sau Duyệt khác với 0.2.5. Dừng khi giữ phản hồi 51 ms, không có thao tác, phục hồi cùng PID gõ đúng sau 1453 ms. Thời gian đơn lẻ gồm chờ bấm quyền theo kịch bản.
 - Xác minh PE GUI x64, ZIP nhúng đúng byte, không cần CRT động. Không có kênh cấp key một phiên cho Windows hosted runner. Chưa đo chất lượng MeoAI thật, Windows 11 Paint hay DPI khác. Không gộp nhánh.
+- Theo yêu cầu giao từng tệp, bổ sung workflow phân phối riêng, tải đúng artifact 18470572229 của 8d9dedc, đối chiếu hash cố định trước khi tải lên hai tệp không nén. Kiểm tra lại trên runner độc lập. Không checkout, không biên dịch, không tạo GitHub Release.

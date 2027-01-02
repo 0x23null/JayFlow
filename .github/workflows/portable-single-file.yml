@@ -1,0 +1,61 @@
+name: Verified 0.2.6 single files
+on:
+  push:
+    branches: [codex/navigation-desktop]
+    paths: ['.github/workflows/portable-single-file.yml']
+permissions:
+  actions: read
+  contents: read
+env:
+  EXE: JayFlow-AIO-0.2.6.exe
+  SHA: 49e1625092fd071cc3a653dc7e1bf98801a9197e734615a8b1eb21f55f0c5b3e
+jobs:
+  distribute:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # No checkout or compilation. Only the tested artifact from 8d9dedc.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          run-id: '53309165253'
+          artifact-ids: '18470572229'
+          github-token: ${{ github.token }}
+          path: tested
+          merge-multiple: true
+      - name: Pin EXE and separate checksum to the tested bytes
+        working-directory: tested
+        run: |
+          echo "$SHA  $EXE" | sha256sum -c -
+          test "$(tr -d '\r' < "$EXE.sha256")" = "$SHA  $EXE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: tested/JayFlow-AIO-0.2.6.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: tested/JayFlow-AIO-0.2.6.exe.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+  verify:
+    needs: distribute
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: JayFlow-AIO-0.2.6.exe
+          skip-decompress: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: JayFlow-AIO-0.2.6.exe.sha256
+          skip-decompress: true
+      - name: Verify both raw downloads on a fresh runner
+        run: |
+          echo "$SHA  $EXE" | sha256sum -c -
+          test "$(tr -d '\r' < "$EXE.sha256")" = "$SHA  $EXE"
+          sha256sum -c "$EXE.sha256"
+          sha256sum "$EXE"
+          stat -c '%s bytes' "$EXE"
