@@ -271,13 +271,13 @@ def draw(run):
     hits = read_strokes(run)
     log(f"Paint visible house samples per line of 19={hits} posts={run.calls}")
     check(min(hits) >= 16 and run.calls == 2 and not run.failed, "incomplete drawing")
-    diagnostics(False)
     # Remove the pointer from the drawing then force Paint to repaint its own content.
     u.SetCursorPos(10, 10)
     u.InvalidateRect(run.paint, None, True)
     sleep(.3)
     check(min(read_strokes(run)) >= 16, "drawing disappeared")
     log("Paint PASS retained after repaint")
+    diagnostics(False)
 
 
 def browse(run):
@@ -292,10 +292,24 @@ def browse(run):
     log(f"browser foreground enter_ms={ms(t)}")
     title = c.create_unicode_buffer(256)
     def youtube_title():
-        u.GetWindowTextW(h, title, 256)
-        return "youtube" in title.value.lower()
-    wait("YouTube tab", youtube_title, 35)
-    log(f"YouTube tab title enter_ms={ms(t)}")
+        h = 0
+        while True:
+            h = u.FindWindowExW(0, h, "Chrome_WidgetWin_1", None)
+            if not h:
+                return 0
+            if u.IsWindowVisible(h):
+                u.GetWindowTextW(h, title, 256)
+                if "youtube" in title.value.lower():
+                    return h
+    until = now() + 12
+    while not youtube_title() and now() < until:
+        sleep(.05)
+    h = youtube_title() or edge()
+    check(h, "browser lost")
+    u.GetWindowTextW(h, title, 256)
+    categories = [v for v in ("youtube","edge","welcome","set up","new tab","error","first run","security")
+                  if v in title.value.lower()]
+    log(f"tab title categories={categories} enter_ms={ms(t)}")
     check(u.GetForegroundWindow() == h and not run.calls and not run.failed, "browser focus")
     keys(17, 76)
     sleep(.3)
@@ -304,6 +318,8 @@ def browse(run):
     keys(17, 67)
     wait("address copied", lambda: u.GetClipboardSequenceNumber() != seq)
     url = clipboard()
+    log(f"address contains youtube={'youtube.com' in url.lower()} setup={'edge://' in url.lower()}")
+    check("youtube" in categories, "no YouTube title")
     check(url.rstrip("/") in ("https://www.youtube.com", "https://youtube.com"), "wrong host")
     log(f"browser address verified https YouTube root enter_ms={ms(t)} loopback_calls={run.calls}")
     keys(27)
@@ -381,11 +397,22 @@ class Run:
 
 def diagnostics(stopped):
     seq = u.GetClipboardSequenceNumber()
-    # Summary can wrap to a second row in this fixed-size result card.
-    click((400, 238), 208, 159 if stopped else 140)
-    sleep(.4)
-    if not stopped and u.GetClipboardSequenceNumber() == seq:
-        click((400, 238), 208, 159)
+    # Find the footer row on the idle result card regardless of summary wrapping.
+    # At 96 DPI the copy button crosses both x=180 and x=210.
+    left, top, _, _ = rect()
+    dc = u.GetDC(0)
+    try:
+        rows = [y for y in range(128, 225)
+                if all(0x262626 < c.windll.gdi32.GetPixel(dc,left+x,top+y) < 0x666666
+                       for x in [180, 210])]
+    finally:
+        u.ReleaseDC(0, dc)
+    log(f"footer rows={rows}")
+    for y in ([rows[-1]-7] if rows else []) + [159, 140, 176, 195, 213]:
+        if u.GetClipboardSequenceNumber() != seq:
+            break
+        click((400,238), 190, y)
+        sleep(.35)
     wait("diagnostics", lambda: u.GetClipboardSequenceNumber() != seq, 2)
     diag = clipboard()
     check(diag.startswith("JayFlow 0.2.6") and "error=false" in diag, "invalid diagnostics")
