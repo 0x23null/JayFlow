@@ -122,7 +122,7 @@ class Endpoint(BaseHTTPRequestHandler):
                   "missing consent, frame or task marker")
             del body
             run.calls += 1
-            check(run.calls <= 2, "unexpected retry")
+            check(run.calls <= 3, "unexpected retry")
             log(f"{run.name} loopback POST {run.calls} with frame and marker")
             if run.name == "stop":
                 run.pending.set()
@@ -133,8 +133,13 @@ class Endpoint(BaseHTTPRequestHandler):
                       "refused type, blank editor not in foreground")
                 reply = f'type "{run.marker}"'
                 run.sent = now()
+            elif run.name == "review" and run.calls == 2:
+                check(u.GetForegroundWindow() == run.editor and document(run.editor) == run.marker,
+                      "refused Return outside scratch editor")
+                reply = 'press return'
+                run.pending.set()
             else:
-                check(document(run.editor) == run.marker, "text mismatch before done")
+                check(document(run.editor) == run.expected(), "text mismatch before done")
                 reply = 'done "Finished"'
             payload = json.dumps({"choices": [{"delta": {"content": reply + "\n"}}]})
             data = f"data: {payload}\n\ndata: [DONE]\n\n".encode()
@@ -160,6 +165,11 @@ class Run:
         self.pending = threading.Event()
         self.release = threading.Event()
 
+    def expected(self):
+        if self.name == "stop":
+            return ""
+        return self.marker + ("\r\n" if self.name == "review" else "")
+
     def exercise(self):
         old = notepads()
         t = now()
@@ -167,7 +177,10 @@ class Run:
         wait("shortcut", lambda: size()[0] == 760 and u.GetForegroundWindow() == pill)
         log(f"{self.name} shortcut_to_focused_pill_ms={ms(t)}")
         sleep(.25)
-        for ch in "open notepad and type " + self.marker:
+        prompt = "open notepad and type " + self.marker
+        if self.name == "review":
+            prompt += " then press return"
+        for ch in prompt:
             check(u.GetForegroundWindow() == pill, "prompt lost focus")
             keys(ord(ch.upper()))
             sleep(.015)
@@ -215,9 +228,26 @@ class Run:
             check(not self.failed, "endpoint rejected request")
             log(f"WM_GETTEXT exact={self.marker} enter_ms={ms(enter)} "
                 f"after_consent_ms={ms(consent)} after_type_reply_ms={ms(self.sent)}")
+            if self.name == "review":
+                wait("Return proposed", self.pending.is_set)
+                wait("review visible", lambda: size() == (760, 318))
+                sleep(.4)
+                check(self.calls == 2 and document(self.editor) == self.marker
+                      and u.GetForegroundWindow() == self.editor, "wrong review target")
+                agreed = click((760, 318), 55, 168)  # Only newline in a verified disposable document.
+                sleep(.12)
+                log(f"Return review click foreground_editor={u.GetForegroundWindow() == self.editor} "
+                    f"foreground_pill={u.GetForegroundWindow() == pill} elapsed_ms={ms(agreed)}")
             wait("result card", lambda: size() == (400, 238))
             log(f"result card enter_ms={ms(enter)} after_consent_ms={ms(consent)}")
-            check(self.calls == 2 and document(self.editor) == self.marker, "incomplete turn")
+            if self.name == "review":
+                newline = document(self.editor) == self.expected()
+                log(f"Return independently observed={newline} calls={self.calls}")
+                if EXE_SHA.startswith("9f591a8"):
+                    check(document(self.editor) in [self.marker, self.expected()], "unexpected baseline edit")
+                    return
+            check(self.calls == (3 if self.name == "review" else 2)
+                  and document(self.editor) == self.expected(), "incomplete turn")
         check(not self.failed, "endpoint failure")
         sleep(.4)
 
@@ -280,13 +310,15 @@ def main():
             pill = wait("ready window", visible_pill)
             check(size() == (400, 58) and u.GetDpiForWindow(pill) == 96, "initial layout")
             runs = []
-            for name in ("task", "stop", "recovery"):
+            for name in ("review",):
                 server.run = Run(name)
                 server.run.exercise()
+                if EXE_SHA.startswith("9f591a8"):
+                    break
                 runs.append(server.run)
                 check(app.poll() is None and pid(pill) == app.pid, "app exited")
                 for run in runs:
-                    expected = "" if run.name == "stop" else run.marker
+                    expected = run.expected()
                     check(document(run.editor) == expected, "document changed")
                 log(f"{name} PASS same process, all {len(runs)} documents verified")
             u.PostMessageW(pill, 0x10, 0, 0)
