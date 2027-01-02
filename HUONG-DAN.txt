@@ -10,6 +10,10 @@ JAYFLOW AIO 0.2.6 — WINDOWS x64 (BETA)
    Ctrl+Shift+Space. Ở chế độ Thao tác, nhập “mở Notepad” rồi nhấn Enter.
    Lệnh mở ứng dụng có trong danh sách không cần API key hay ảnh màn hình.
 
+   “mở YouTube” mở trang chính qua trình duyệt mặc định, có kết nối mạng.
+   “Hãy mở Paint và vẽ 1 gì đó” mở hoặc dùng lại Paint. Phần vẽ cần AI.
+   Đóng tài liệu riêng và cất bản vẽ đang làm trước khi thử.
+
 3. Để dùng AI, mở Cài đặt AI và chọn nhà cung cấp, model, tốc độ.
    Bản mới cài mặc định dùng MeoAI qua meoai.top với key riêng.
    Nếu cần, nhập key trực tiếp trong Cài đặt rồi lưu. Windows mã hóa

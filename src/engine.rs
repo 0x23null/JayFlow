@@ -524,7 +524,7 @@ pub enum Event {
     /// user approves/denies in the bubble; timeout or Stop denies.
     Confirm {
         summary: String,
-        countdown_s: f64,
+        deadline: std::time::Instant,
         answer: Sender<bool>,
     },
     Finished(Result<(), String>),
@@ -968,32 +968,45 @@ fn real(
     let confirm_hook: Box<dyn FnMut(&str, f64) -> bool + Send> =
         Box::new(move |summary: &str, countdown_s: f64| {
             let (answer, reply) = mpsc::channel::<bool>();
+            let begin = Instant::now();
+            let deadline = begin + Duration::from_secs_f64(countdown_s.clamp(0., 30.));
+            let before = crate::windows_ui::external_foreground();
             if ctx2
                 .send(Event::Confirm {
                     summary: summary.to_string(),
-                    countdown_s,
+                    deadline,
                     answer,
                 })
                 .is_err()
             {
                 return false;
             }
-            let wait = Duration::from_secs_f64(countdown_s.clamp(3.0, 30.0));
-            let deadline = Instant::now() + wait;
-            loop {
+            let outcome = loop {
                 if co2.load(Ordering::SeqCst) {
                     return false;
                 }
-                match reply.recv_timeout(Duration::from_millis(50)) {
-                    Ok(v) => return v && Instant::now() < deadline && !co2.load(Ordering::SeqCst),
-                    Err(RecvTimeoutError::Timeout) => {
-                        if Instant::now() >= deadline {
-                            return false;
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return false,
+                let response = reply.recv_timeout(Duration::from_millis(50));
+                if Instant::now() >= deadline {
+                    break "expired";
                 }
-            }
+                match response {
+                    Ok(true)
+                        if s.mode == Mode::Drive
+                            && (before.is_none()
+                                || before != crate::windows_ui::external_foreground()) =>
+                    {
+                        break "focus_changed";
+                    }
+                    Ok(true) => break "approved",
+                    Ok(false) | Err(RecvTimeoutError::Disconnected) => break "denied",
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            };
+            let _ = ctx2.send(Event::Log(format!(
+                "timing: review_ms={} review={outcome}",
+                begin.elapsed().as_millis()
+            )));
+            outcome == "approved" && !co2.load(Ordering::SeqCst)
         });
     let hooks = RunHooks {
         target: target.unwrap_or(runner::FAKE_TARGET),
@@ -1013,6 +1026,7 @@ fn real(
         s.drive_approved,
         |line| {
             if line == "stage: request sent to AI" {
+                let _ = tx.send(Event::Status("Đang chờ AI lên kế hoạch…".into()));
                 sent = Some(Instant::now());
                 let _ = tx.send(Event::Log(format!(
                     "timing: task_sent_ms={}",

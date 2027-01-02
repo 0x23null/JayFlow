@@ -25,7 +25,11 @@ AI startup and consent. A task ending does not prove the desktop outcome.
   (remember for the same model, recipients and scope). Settings can clear
   saved permissions. Common exact commands such as “mở Notepad” launch the named
   system application directly without AI (not a shell). A compound
-  Notepad-open-and-type request launches Notepad locally, then AI handles
+  Paint drawing request opens or reuses Paint first and uses detailed
+  captures for the AI drawing steps. “mở YouTube” asks the default
+  HTTPS browser to navigate directly to https://www.youtube.com/.
+  The browser contacts the site. JayFlow sends no screenshot for that
+  exact command. A Notepad-open-and-type request launches Notepad locally, then AI handles
   the actual typing after the focused editor is verified.
 - After submitting text, the small pill displays a separate scrollable
   response bubble with model text and live status. Open it for chat details
