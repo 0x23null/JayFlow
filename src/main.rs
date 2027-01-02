@@ -466,7 +466,13 @@ impl App {
                     match r {
                         Ok(()) if self.local_launch => {
                             self.status = "Đã gửi lệnh mở ứng dụng".into();
-                            self.answer = "Windows đã nhận lệnh. Kiểm tra cửa sổ vừa mở. Không gọi AI hoặc chia sẻ màn hình.".into();
+                            self.answer = if engine::quick_action(&self.running_prompt)
+                                == Some(engine::QuickAction::YouTube)
+                            {
+                                "Đã gửi yêu cầu mở YouTube đến trình duyệt mặc định. Kiểm tra thẻ vừa mở.".into()
+                            } else {
+                                "Windows đã nhận lệnh. Kiểm tra cửa sổ vừa mở. Không gọi AI hoặc chia sẻ màn hình.".into()
+                            };
                             self.error = false;
                         }
                         Ok(()) => {

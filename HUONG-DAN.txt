@@ -1,8 +1,8 @@
-JAYFLOW AIO 0.2.5 — WINDOWS x64 (BETA)
+JAYFLOW AIO 0.2.6 — WINDOWS x64 (BETA)
 ====================================
 
 1. Kiểm tra SHA-256 trong PowerShell bằng lệnh
-   Get-FileHash .\JayFlow-AIO-0.2.5.exe -Algorithm SHA256
+   Get-FileHash .\JayFlow-AIO-0.2.6.exe -Algorithm SHA256
    So sánh với mã đi kèm. EXE chưa ký số. Không cần quyền quản trị,
    cài Freefall, Python hay Rust. Lần đầu mở, app tự chuẩn bị runtime.
 

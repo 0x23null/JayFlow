@@ -1,4 +1,4 @@
-# JayFlow AIO v0.2.5 — Windows proof of concept
+# JayFlow AIO v0.2.6 — Windows proof of concept
 
 **New contributor or AI agent?** Start with [AGENTS.md](AGENTS.md), [project context](docs/PROJECT_CONTEXT.md), [roadmap](docs/ROADMAP.md) and [contributing](CONTRIBUTING.md).
 
@@ -83,7 +83,7 @@ verifies focus again before and during typing. The maintainer reported one succe
 The Windows CI fixtures and build checks are described in the portable instructions.
 Unsigned development EXEs may trigger Windows SmartScreen or Smart App
 Control. Verify the SHA-256 from the artifact delivery with
-`Get-FileHash .\JayFlow-AIO-0.2.5.exe -Algorithm SHA256`.
+`Get-FileHash .\JayFlow-AIO-0.2.6.exe -Algorithm SHA256`.
 Live AI latency and real task accuracy remain unverified.
 Multiple monitor selection and continuous voice interaction remain future work.
 Corrections stop the previous worker before starting another task. Never
