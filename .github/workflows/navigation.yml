@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [youtube]
+        case: [paint, review, stop, youtube, cold]
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
@@ -24,6 +24,13 @@ jobs:
           path: ${{ runner.temp }}/candidate
           run-id: '53309165253'
           github-token: ${{ github.token }}
+      - name: Suppress Edge onboarding on the empty VM without starting the browser
+        if: matrix.case == 'cold'
+        run: |
+          $key = 'HKCU:/Software/Policies/Microsoft/Edge'
+          New-Item $key -Force | Out-Null
+          New-ItemProperty $key -Name HideFirstRunExperience -PropertyType DWord -Value 1 | Out-Null
+          if (Get-Process msedge -ErrorAction SilentlyContinue) { throw 'Not a cold session' }
       - name: Start the VM default browser with a blank tab and skip first-run setup
         if: matrix.case == 'youtube'
         run: |

@@ -275,7 +275,9 @@ def draw(run):
     u.SetCursorPos(10, 10)
     u.InvalidateRect(run.paint, None, True)
     sleep(.3)
-    check(min(read_strokes(run)) >= 16, "drawing disappeared")
+    retained = read_strokes(run)
+    log(f"after repaint samples={retained}")
+    check(min(retained) >= 16, "drawing disappeared")
     log("Paint PASS retained after repaint")
     diagnostics(False)
 
@@ -423,7 +425,6 @@ def diagnostics(stopped):
                        for x in [180, 210])]
     finally:
         u.ReleaseDC(0, dc)
-    log(f"footer rows={rows}")
     for y in ([rows[-1]-7] if rows else []) + [159, 140, 176, 195, 213]:
         if u.GetClipboardSequenceNumber() != seq:
             break
@@ -458,7 +459,7 @@ def clipboard():
 
 def main():
     global pill
-    check(sys.argv[2] in ("paint","review","stop","youtube"), "bad case")
+    check(sys.argv[2] in ("paint","review","stop","youtube","cold"), "bad case")
     check(os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
           and os.getenv("JAYFLOW_FRESH_VM") == "1" and not notepads(), "need fresh VM")
     exe = Path(sys.argv[1]).resolve()
@@ -497,7 +498,7 @@ def main():
             if case == "paint":
                 server.run = Run("paint")
                 draw(server.run)
-            if case == "youtube":
+            if case in ("youtube","cold"):
                 server.run = Run("youtube")
                 browse(server.run)
             for name in {"review": ["review"], "stop": ["stop", "recovery"]}.get(case, []):
