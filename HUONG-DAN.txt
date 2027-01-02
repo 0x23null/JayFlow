@@ -1,14 +1,18 @@
-JAYFLOW AIO 0.2.5 — WINDOWS x64 (BETA)
+JAYFLOW AIO 0.2.6 — WINDOWS x64 (BETA)
 ====================================
 
 1. Kiểm tra SHA-256 trong PowerShell bằng lệnh
-   Get-FileHash .\JayFlow-AIO-0.2.5.exe -Algorithm SHA256
+   Get-FileHash .\JayFlow-AIO-0.2.6.exe -Algorithm SHA256
    So sánh với mã đi kèm. EXE chưa ký số. Không cần quyền quản trị,
    cài Freefall, Python hay Rust. Lần đầu mở, app tự chuẩn bị runtime.
 
 2. Bấm dòng chữ trên thanh nhỏ giữa mép trên màn hình hoặc nhấn
    Ctrl+Shift+Space. Ở chế độ Thao tác, nhập “mở Notepad” rồi nhấn Enter.
    Lệnh mở ứng dụng có trong danh sách không cần API key hay ảnh màn hình.
+
+   “mở YouTube” mở trang chính qua trình duyệt mặc định, có kết nối mạng.
+   “Hãy mở Paint và vẽ 1 gì đó” mở hoặc dùng lại Paint. Phần vẽ cần AI.
+   Đóng tài liệu riêng và cất bản vẽ đang làm trước khi thử.
 
 3. Để dùng AI, mở Cài đặt AI và chọn nhà cung cấp, model, tốc độ.
    Bản mới cài mặc định dùng MeoAI qua meoai.top với key riêng.

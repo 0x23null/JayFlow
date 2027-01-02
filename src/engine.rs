@@ -342,13 +342,23 @@ pub enum QuickAction {
     Paint,
     Explorer,
     Settings,
+    YouTube,
 }
-pub fn quick_action(prompt: &str) -> Option<QuickAction> {
+fn launch_request(prompt: &str) -> String {
     let request = prompt
         .trim()
         .trim_end_matches(['.', '!', '?'])
         .to_lowercase();
-    match request.as_str() {
+    for prefix in ["hãy ", "please "] {
+        if let Some(rest) = request.strip_prefix(prefix) {
+            return rest.to_string();
+        }
+    }
+    request
+}
+pub fn quick_action(prompt: &str) -> Option<QuickAction> {
+    match launch_request(prompt).as_str() {
+        "mở youtube" | "open youtube" => Some(QuickAction::YouTube),
         "open notepad" | "mở notepad" | "mở sổ tay" => Some(QuickAction::Notepad),
         "open calculator" | "mở calculator" | "mở máy tính" => Some(QuickAction::Calculator),
         "open paint" | "mở paint" => Some(QuickAction::Paint),
@@ -424,7 +434,7 @@ pub fn background_lane(prompt: &str) -> Option<&'static str> {
 /// Recognize only the safe common "open Notepad and type text" prefix;
 /// the model still plans and performs the remaining screen interactions.
 fn notepad_compound(prompt: &str) -> bool {
-    let request = prompt.trim().to_lowercase();
+    let request = launch_request(prompt);
     [
         "mở notepad và nhập ",
         "mở notepad và gõ ",
@@ -432,6 +442,21 @@ fn notepad_compound(prompt: &str) -> bool {
     ]
     .iter()
     .any(|p| request.starts_with(p) && request.len() > p.len())
+}
+#[cfg(any(windows, test))]
+fn paint_drawing(prompt: &str) -> bool {
+    let request = launch_request(prompt);
+    [
+        "mở paint và vẽ",
+        "open paint and draw",
+        "open paint and sketch",
+    ]
+    .iter()
+    .any(|prefix| {
+        request
+            .strip_prefix(prefix)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
+    })
 }
 #[cfg(windows)]
 fn run_quick(action: QuickAction, tx: &Sender<Event>) -> Result<(), String> {
@@ -443,6 +468,29 @@ fn run_quick(action: QuickAction, tx: &Sender<Event>) -> Result<(), String> {
         QuickAction::Calculator => (root.join("System32/calc.exe"), vec![], "Calculator"),
         QuickAction::Paint => (root.join("System32/mspaint.exe"), vec![], "Paint"),
         QuickAction::Explorer => (root.join("explorer.exe"), vec![], "File Explorer"),
+        QuickAction::YouTube => {
+            use windows_sys::{
+                Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+                core::w,
+            };
+            let _ = tx.send(Event::Status("Đang mở YouTube…".into()));
+            // Only this literal destination reaches the registered HTTPS handler.
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    w!("open"),
+                    w!("https://www.youtube.com/"),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            return if result as isize > 32 {
+                Ok(())
+            } else {
+                Err("Không mở được YouTube. Kiểm tra trình duyệt mặc định cho HTTPS.".into())
+            };
+        }
         QuickAction::Settings => (root.join("explorer.exe"), vec!["ms-settings:"], "Settings"),
     };
     let _ = tx.send(Event::Status(format!("Mở {label}")));
@@ -476,7 +524,7 @@ pub enum Event {
     /// user approves/denies in the bubble; timeout or Stop denies.
     Confirm {
         summary: String,
-        countdown_s: f64,
+        deadline: std::time::Instant,
         answer: Sender<bool>,
     },
     Finished(Result<(), String>),
@@ -603,7 +651,7 @@ pub fn shutdown_warm() {
 
 #[cfg(windows)]
 fn real(
-    s: Settings,
+    mut s: Settings,
     prompt: &str,
     tx: &Sender<Event>,
     cancel: &Arc<AtomicBool>,
@@ -644,7 +692,17 @@ fn real(
     }
     let enhanced;
     let prompt = if s.mode == Mode::Drive {
-        let prefix = if notepad_compound(prompt) {
+        // Preserve canvas detail and room for a complete stroke sequence, even on Fast.
+        if crate::guidance::drawing(&prompt.to_lowercase()) {
+            s.speed = 0;
+        }
+        let prefix = if paint_drawing(prompt) {
+            if !crate::windows_ui::focus_existing_app(&["mspaint.exe"]) {
+                run_quick(QuickAction::Paint, tx)?;
+            }
+            let _ = tx.send(Event::Status("Đang chuẩn bị nét vẽ trong Paint…".into()));
+            "Paint was requested locally. Inspect the canvas first. Do not use Start or Search. Preserve existing work. If no subject is specified, choose a simple recognizable sketch and draw it with real strokes. ".to_string()
+        } else if notepad_compound(prompt) {
             run_quick(QuickAction::Notepad, tx)?;
             "Notepad has already been launched locally. Inspect the actual screen and use a blank editor; do not overwrite existing text. ".to_string()
         } else if let Some((label, _exes)) =
@@ -910,32 +968,45 @@ fn real(
     let confirm_hook: Box<dyn FnMut(&str, f64) -> bool + Send> =
         Box::new(move |summary: &str, countdown_s: f64| {
             let (answer, reply) = mpsc::channel::<bool>();
+            let begin = Instant::now();
+            let deadline = begin + Duration::from_secs_f64(countdown_s.clamp(0., 30.));
+            let before = crate::windows_ui::external_foreground();
             if ctx2
                 .send(Event::Confirm {
                     summary: summary.to_string(),
-                    countdown_s,
+                    deadline,
                     answer,
                 })
                 .is_err()
             {
                 return false;
             }
-            let wait = Duration::from_secs_f64(countdown_s.clamp(3.0, 30.0));
-            let deadline = Instant::now() + wait;
-            loop {
+            let outcome = loop {
                 if co2.load(Ordering::SeqCst) {
                     return false;
                 }
-                match reply.recv_timeout(Duration::from_millis(50)) {
-                    Ok(v) => return v && Instant::now() < deadline && !co2.load(Ordering::SeqCst),
-                    Err(RecvTimeoutError::Timeout) => {
-                        if Instant::now() >= deadline {
-                            return false;
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return false,
+                let response = reply.recv_timeout(Duration::from_millis(50));
+                if Instant::now() >= deadline {
+                    break "expired";
                 }
-            }
+                match response {
+                    Ok(true)
+                        if s.mode == Mode::Drive
+                            && (before.is_none()
+                                || before != crate::windows_ui::external_foreground()) =>
+                    {
+                        break "focus_changed";
+                    }
+                    Ok(true) => break "approved",
+                    Ok(false) | Err(RecvTimeoutError::Disconnected) => break "denied",
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            };
+            let _ = ctx2.send(Event::Log(format!(
+                "timing: review_ms={} review={outcome}",
+                begin.elapsed().as_millis()
+            )));
+            outcome == "approved" && !co2.load(Ordering::SeqCst)
         });
     let hooks = RunHooks {
         target: target.unwrap_or(runner::FAKE_TARGET),
@@ -955,6 +1026,7 @@ fn real(
         s.drive_approved,
         |line| {
             if line == "stage: request sent to AI" {
+                let _ = tx.send(Event::Status("Đang chờ AI lên kế hoạch…".into()));
                 sent = Some(Instant::now());
                 let _ = tx.send(Event::Log(format!(
                     "timing: task_sent_ms={}",
@@ -1065,6 +1137,20 @@ mod tests {
     #[test]
     fn quick_actions_are_exact_not_shell() {
         assert_eq!(quick_action("MỞ NOTEPAD!"), Some(QuickAction::Notepad));
+        assert_eq!(quick_action("Hãy mở YouTube!"), Some(QuickAction::YouTube));
+        for other in [
+            "mở youtube.com.evil",
+            "mở youtube và đăng nhập",
+            "open youtube & calc",
+        ] {
+            assert_eq!(quick_action(other), None);
+        }
+        let paint = "Hãy mở paint và vẽ 1 gì đó";
+        assert_eq!(quick_action(paint), None);
+        assert!(paint_drawing(paint));
+        assert_eq!(background_lane(paint), None);
+        assert!(!paint_drawing("đừng mở paint và vẽ"));
+        assert!(!paint_drawing("open paint and drawbridge"));
         assert_eq!(quick_action("open notepad && calc"), None);
         assert_eq!(quick_action("open powershell"), None);
     }

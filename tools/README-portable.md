@@ -1,4 +1,4 @@
-# Rebuild JayFlow AIO 0.2.5 for Windows x64
+# Rebuild JayFlow AIO 0.2.6 for Windows x64
 
 The portable app is a single unsigned EXE. The build uses the official
 [Freefall v0.3.1](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1)
@@ -69,7 +69,7 @@ cargo +1.100.1 build --locked --release --features aio --target x86_64-pc-window
 if ($LASTEXITCODE) { throw "Build failed" }
 cargo +1.100.1 test --locked --release --features aio --target x86_64-pc-windows-msvc -- --test-threads=1
 if ($LASTEXITCODE) { throw "AIO checks failed" }
-$exe = "JayFlow-AIO-0.2.5.exe"
+$exe = "JayFlow-AIO-0.2.6.exe"
 Copy-Item .\target\x86_64-pc-windows-msvc\release\jayflow.exe $exe
 $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash  $exe" | Set-Content "$exe.sha256" -Encoding ascii

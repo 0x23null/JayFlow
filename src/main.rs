@@ -107,7 +107,7 @@ struct App {
     details: bool,
     hotkey: Option<windows_ui::Hotkey>,
     excluded: bool,
-    click_through: bool,
+    pill_input: (bool, bool),
     voice: Option<voice::VoiceJob>,
     mic_question: bool,
     voice_approved: bool,
@@ -173,7 +173,7 @@ impl App {
                 Some(windows_ui::Hotkey::new(ctx.clone()))
             },
             excluded: false,
-            click_through: false,
+            pill_input: (false, false),
             voice: None,
             mic_question: false,
             voice_approved: false,
@@ -420,7 +420,7 @@ impl App {
                 }
                 Event::Confirm {
                     summary,
-                    countdown_s,
+                    deadline,
                     answer,
                 } => {
                     self.page = Page::Home;
@@ -430,8 +430,7 @@ impl App {
                         let _ = answer.send(false);
                     } else {
                         self.status = "Chờ bạn duyệt".into();
-                        let wait = std::time::Duration::from_secs_f64(countdown_s.clamp(3.0, 30.0));
-                        self.confirm = Some((summary, Instant::now() + wait, answer));
+                        self.confirm = Some((summary, deadline, answer));
                     }
                 }
                 Event::Finished(r) => {
@@ -466,7 +465,13 @@ impl App {
                     match r {
                         Ok(()) if self.local_launch => {
                             self.status = "Đã gửi lệnh mở ứng dụng".into();
-                            self.answer = "Windows đã nhận lệnh. Kiểm tra cửa sổ vừa mở. Không gọi AI hoặc chia sẻ màn hình.".into();
+                            self.answer = if engine::quick_action(&self.running_prompt)
+                                == Some(engine::QuickAction::YouTube)
+                            {
+                                "Đã gửi yêu cầu mở YouTube đến trình duyệt mặc định. Kiểm tra thẻ vừa mở.".into()
+                            } else {
+                                "Windows đã nhận lệnh. Kiểm tra cửa sổ vừa mở. Không gọi AI hoặc chia sẻ màn hình.".into()
+                            };
                             self.error = false;
                         }
                         Ok(()) => {
@@ -485,7 +490,13 @@ impl App {
                         Err(e) => {
                             let e = engine::rebrand(&e);
                             self.status = "Không thực hiện được".into();
-                            self.answer = e;
+                            self.answer = match self.log.iter().rev().find(|s| s.contains("review=") || s.contains("refusal=") || s.ends_with("action: acknowledged")).map(String::as_str) {
+                                Some(s) if s.ends_with("review=focus_changed") || s.ends_with("refusal=off_target_window") => "Cửa sổ đích đã thay đổi. Kiểm tra lại cửa sổ trước khi thử lại.".into(),
+                                Some(s) if s.ends_with("review=expired") => "Hết giờ duyệt. Hành động đã bị hủy.".into(),
+                                Some(s) if s.ends_with("review=denied") => "Bạn đã từ chối hành động.".into(),
+                                Some(s) if s.ends_with("refusal=secure_field") => "Ô nhập đang được bảo vệ hoặc không thể xác minh. Hãy kiểm tra ô đang chọn.".into(),
+                                _ => e,
+                            };
                             self.error = true;
                         }
                     }
@@ -855,7 +866,10 @@ impl App {
                     });
                 });
                 if let Some((summary, deadline, _)) = &self.confirm {
-                    let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+                    let left = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f32()
+                        .ceil() as u32;
                     ui.add_space(4.);
                     ui.label(
                         Rich::new(format!("Hành động cần duyệt · tự từ chối sau {left}s"))
@@ -894,15 +908,13 @@ impl App {
                         if let Some(v) = decision {
                             if let Some((_, _, answer)) = self.confirm.take() {
                                 let _ = answer.send(v);
-                                self.log.push(format!(
-                                    "confirm decision: {}",
-                                    if v {
-                                        "approved by user"
-                                    } else {
-                                        "denied by user"
-                                    }
-                                ));
-                                self.status = "Đang thao tác…".into();
+                                self.collapsed = true;
+                                self.status = if v {
+                                    "Đang kiểm tra lại mục tiêu…"
+                                } else {
+                                    "Đã từ chối"
+                                }
+                                .into();
                             }
                         }
                     });
@@ -1178,6 +1190,8 @@ impl App {
             &self.live_message
         } else if self.voice.is_some() {
             "Bạn đang nói. Bấm Xong để chuyển thành văn bản."
+        } else if self.actions > 0 {
+            "Đã gửi thao tác. Đang chờ bước tiếp theo…"
         } else {
             "Đang xử lý yêu cầu của bạn…"
         }
@@ -1265,8 +1279,10 @@ impl App {
             && !self.mic_question
             && self.page != Page::Settings
             && !self.smoke;
-        if self.click_through != through && windows_ui::set_click_through(through) {
-            self.click_through = through;
+        let reviewing = self.confirm.is_some() && self.run_mode == Mode::Drive;
+        if self.pill_input != (through, reviewing) && windows_ui::set_pill_input(through, reviewing)
+        {
+            self.pill_input = (through, reviewing);
         }
         let state = self.pill_state();
         let card = self.page == Page::Home
@@ -1443,7 +1459,29 @@ fn safe_stage(s: &str) -> bool {
             };
             match name {
                 "warm" => matches!(value, "true" | "false"),
-                "brain_ready_ms"
+                "review" => matches!(value, "approved" | "denied" | "expired" | "focus_changed"),
+                "refusal" => matches!(
+                    value,
+                    "off_target_window"
+                        | "secure_field"
+                        | "no_frame_mapping"
+                        | "bad_command"
+                        | "interrupted"
+                        | "stale_target"
+                        | "cycle_breaker"
+                        | "other"
+                ),
+                "review_ms"
+                | "obs_ms"
+                | "net_ms"
+                | "inf_ms"
+                | "line_ms"
+                | "disp_ms"
+                | "app_ms"
+                | "fb_ms"
+                | "cmd"
+                | "at_ms"
+                | "brain_ready_ms"
                 | "edge"
                 | "jpeg"
                 | "first_capture_ms"
@@ -1461,6 +1499,8 @@ fn translate_status(s: &str) -> String {
         "Working in selected app" | "Working" => "Đang thao tác…".into(),
         "Listening" => "Đang nhận yêu cầu…".into(),
         "Thinking" => "Đang suy nghĩ…".into(),
+        "Planning" => "Đang lên kế hoạch…".into(),
+        "Acting" => "Đang thao tác…".into(),
         "Waiting for you" => "Đang chờ bạn…".into(),
         "Speaking" => "Đang trả lời…".into(),
         _ => s.into(),
@@ -1645,6 +1685,10 @@ mod overlay_tests {
             "reply: private reply",
             "private focus",
             "timing: edge=1 private=data",
+            "timing: review=private",
+            "timing: refusal=private",
+            "timing: cmd=2 net_ms=34 disp_ms=68",
+            "timing: review_ms=122 review=approved",
             "timing: first_capture_ms=28",
         ] {
             tx.send(Event::Log(line.into())).unwrap();
@@ -1655,6 +1699,8 @@ mod overlay_tests {
         assert!(!app.log.join("").contains("private"));
         assert!(!app.diagnostics().contains("private"));
         assert!(app.diagnostics().contains("first_capture_ms=28"));
+        assert!(app.diagnostics().contains("review=approved"));
+        assert!(app.diagnostics().contains("net_ms=34"));
     }
 
     #[test]

@@ -461,6 +461,7 @@ pub enum BrainEvent {
     Label(LabelUpdated),
     Commands(Commands),
     ConfirmRequest(ConfirmRequest),
+    Clock(brain::ClockReport),
     Say(Say),
     Error(ErrorEvent),
     AxQuery(AxQuery),
@@ -488,6 +489,9 @@ impl BrainEvent {
                 }
                 BrainEvent::Commands(batch)
             }
+            // Optional telemetry must never prevent execution on a newer payload.
+            ev::CLOCK_REPORT => data(&env).map(BrainEvent::Clock)
+                .unwrap_or_else(|_| BrainEvent::Other(env.kind.clone())),
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
@@ -547,8 +551,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(BrainEvent::parse(r#"{"type":"nope","data":{}}"#).is_err());
+        assert!(matches!(
+            BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c","disp":123}}"#).unwrap(),
+            BrainEvent::Clock(c) if c.disp == Some(123.0)
+        ));
         assert_eq!(
-            BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
+            BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c","extra":1}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
         );
     }

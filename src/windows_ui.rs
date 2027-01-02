@@ -131,10 +131,10 @@ pub fn set_capture_protection(_enabled: bool) -> bool {
 /// Esc twice and the global hotkey, which expands the window and turns this
 /// off. Consent/settings are never click-through.
 #[cfg(windows)]
-pub fn set_click_through(enabled: bool) -> bool {
+pub fn set_pill_input(enabled: bool, reviewing: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW,
-        WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
     let name: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
     unsafe {
@@ -150,6 +150,12 @@ pub fn set_click_through(enabled: bool) -> bool {
         let style = GetWindowLongPtrW(w, GWL_EXSTYLE);
         let bits = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
         let next = if enabled { style | bits } else { style & !bits };
+        // Clicking a review must not dismiss Search or redirect Return to JayFlow.
+        let next = if reviewing {
+            next | WS_EX_NOACTIVATE as isize
+        } else {
+            next & !(WS_EX_NOACTIVATE as isize)
+        };
         if next == style {
             return true;
         }
@@ -157,7 +163,7 @@ pub fn set_click_through(enabled: bool) -> bool {
     }
 }
 #[cfg(not(windows))]
-pub fn set_click_through(_enabled: bool) -> bool {
+pub fn set_pill_input(_enabled: bool, _reviewing: bool) -> bool {
     true
 }
 
@@ -178,7 +184,7 @@ pub fn initial_position(_: f32) -> eframe::egui::Pos2 {
 
 // Only restore the most recently observed external foreground window, never
 // choose an arbitrary app or synthesize keys to defeat foreground restrictions.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Foreground {
     hwnd: isize,
     pid: u32,

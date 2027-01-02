@@ -528,13 +528,25 @@ fn wait_for_task_stream<T: Transport>(
             return Err(USER_STOPPED.into()); // Esc twice while a batch ran
         }
         let event = pumped?;
+        let now = elapsed();
         let mut refresh = false;
-        for result in c.results.iter().skip(count) {
+        for (index, result) in c.results.iter().enumerate().skip(count) {
             let via = result.observed.as_ref().and_then(|o| o.get("via")).and_then(|v| v.as_str());
             if matches!(via, Some("noop" | "dry-run" | "ink")) {
                 continue;
             }
             refresh = true;
+            let mut stamp = format!("timing: cmd={} at_ms={}", index + 1, now.as_millis());
+            if !result.ok {
+                // Only fixed categories, never the raw error, command or target.
+                let category = match result.error.as_deref().unwrap_or("").split(':').next() {
+                    Some(code @ ("secure_field" | "off_target_window" | "no_frame_mapping" | "interrupted"
+                        | "stale_target" | "bad_command" | "cycle_breaker")) => code,
+                    _ => "other",
+                };
+                stamp.push_str(&format!(" refusal={category}"));
+            }
+            output(stamp);
             output(format!("action: {}", if result.ok { "acknowledged" } else { "refused" }));
             if let Some(c) = result.observed.as_ref().and_then(|o| o.get("cursor")).and_then(|c| c.as_array()) {
                 if let (Some(x), Some(y)) = (c.first().and_then(|v| v.as_f64()), c.get(1).and_then(|v| v.as_f64())) {
@@ -544,6 +556,21 @@ fn wait_for_task_stream<T: Transport>(
         }
         count = c.results.len();
         match event {
+            Some(BrainEvent::Clock(report)) => {
+                // A later report for the same command can add app and feedback times.
+                if let Some(index) = c.results.iter().position(|r| r.cmd_id == report.cmd_id) {
+                    let mut stamp = format!("timing: cmd={}", index + 1);
+                    for (key, value) in [
+                        ("obs", report.obs), ("net", report.net), ("inf", report.inf),
+                        ("line", report.line), ("disp", report.disp), ("app", report.app), ("fb", report.fb),
+                    ] {
+                        if let Some(ms) = value.filter(|ms| *ms >= 0.0 && *ms <= u32::MAX as f64) {
+                            stamp.push_str(&format!(" {key}_ms={ms:.0}"));
+                        }
+                    }
+                    output(stamp);
+                }
+            }
             Some(BrainEvent::Label(label)) => output(format!("progress: {}", label.label)),
             Some(BrainEvent::Say(say)) => output(format!("reply: {}", say.text)),
             Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
@@ -562,7 +589,6 @@ fn wait_for_task_stream<T: Transport>(
             _ => {}
         }
         // A read can cross both the refresh interval and the task timeout.
-        let now = elapsed();
         if now >= budget {
             break;
         }
