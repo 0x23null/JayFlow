@@ -72,3 +72,7 @@
 - Lượt riêng mở Notepad trống sau 92 ms. Giữ phản hồi đầu ở loopback, bấm Dừng. Thẻ kết quả sau 52 ms từ nhả chuột, chẩn đoán stopped=true actions=0 khi vẫn giữ phản hồi. Kết nối đóng, không có chữ sau khi thả phản hồi. Không thử ngắt giữa lúc đang gõ.
 - Lệnh mới `open notepad and type jf74402f02`, không khởi động lại. Sau Enter thấy Notepad trống và hộp quyền ở 90 ms, đúng chuỗi ở 1457 ms (482 ms sau cấp quyền), thẻ ở 1570 ms. Kiểm tra lại cả ba ô Edit đều đúng, ứng dụng thoát sạch.
 - Một lần đo ở 96 DPI trên VM. Thời gian từ Enter gồm chờ và bấm cấp quyền theo kịch bản (~0,88 s). Endpoint chỉ trả lệnh định sẵn, không đánh giá MeoAI, TTFT thật hay khả năng lập kế hoạch. Không có cơ chế cấp key chỉ trong phiên trên runner. Không thấy lỗi ứng dụng cần sửa trong phạm vi này. Giữ nguyên EXE, PR #87 và main.
+
+## 02/01/2027 ICT — codex/navigation-recovery
+- Bắt đầu từ 2b99fb3, kế thừa EXE f41a9ba (kiểm lại SHA-256 9f591a8db332fa63745df846bb509ed9561fb12a560a789778d3c39622b9f8e9). Giữ nguyên PR #87 và main 6ba5bf4.
+- MeoAI thực trên máy người dùng: Paint dừng sau hai thao tác (35731 ms), YouTube bốn thao tác rồi bị từ chối (20285 ms). Chưa đủ log để kết luận lỗi mạng hoặc phím Enter. Kiểm tra đường duyệt, focus, thời gian và kết quả thực trên desktop trước khi phát bản mới.
